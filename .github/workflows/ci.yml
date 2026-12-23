@@ -50,8 +50,8 @@ jobs:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: stm32mx-windows-x64.exe, exe: stm32mx.exe }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: stm32mx-linux-x64, exe: stm32mx }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: stm32mx-macos-arm64, exe: stm32mx }
-          - { os: macos-latest, target: x86_64-apple-darwin, name: stm32mx-macos-x64, exe: stm32mx }
+          - { os: macos-26-intel, target: aarch64-apple-darwin, name: stm32mx-macos-arm64, exe: stm32mx }
+          - { os: macos-26-intel, target: x86_64-apple-darwin, name: stm32mx-macos-x64, exe: stm32mx }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
