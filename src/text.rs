@@ -500,6 +500,17 @@ mod tests {
     }
 
     #[test]
+    fn the_published_example_is_what_its_plan_says() {
+        let ioc = Ioc::parse(include_str!("../examples/DroneFC/DroneFC.ioc"));
+        let irqs = [("EXTI Line0 interrupt", "EXTI0_IRQn"), ("USART2 global interrupt", "USART2_IRQn"), ("USART3 global interrupt", "USART3_IRQn"), ("USB OTG FS global interrupt", "OTG_FS_IRQn")].map(|(a, b)| (a.to_string(), b.to_string()));
+        let steps = parse_plan(include_str!("../examples/DroneFC/plan.txt")).unwrap();
+        assert!(steps.len() > 40);
+        for s in &steps {
+            assert_eq!(not_in_file(&ioc, s, &irqs), "", "{}", s.line);
+        }
+    }
+
+    #[test]
     fn a_plan_is_put_in_the_order_that_avoids_rework() {
         let s = parse_plan(
             "save C:/practice/a b/a b.ioc\nclock hse=8; hclk=180\nUSART2: Mode=Asynchronous; Baud Rate=57600\n# a remark\nirq USART2 global interrupt; priority=5\npin PA5=GPIO_Output; label=LED\nRCC: HSE=Crystal\ngenerate\nnew STM32F446RET6",

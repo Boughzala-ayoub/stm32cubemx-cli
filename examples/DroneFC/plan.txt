@@ -1,0 +1,42 @@
+new STM32U575ZIT6Q; trustzone=off; mpu=no
+RCC: CRS SYNC=CRS SYNC Source USB
+SYS: Debug=Serial Wire; Timebase Source=TIM6
+PWR: Power Regulator=SMPS
+ICACHE: Mode=1-way
+pin PA5=SPI1_SCK
+pin PA6=SPI1_MISO
+pin PA7=SPI1_MOSI
+pin PA4=GPIO_Output; label=IMU_CS; level=High; speed=High
+pin PB0=GPIO_EXTI0; edge=rising; label=IMU_INT
+SPI1: Mode=Full-Duplex Master; Data Size=8 Bits; Prescaler=16; Clock Polarity (CPOL)=High; Clock Phase (CPHA)=2 Edge
+pin PA2=USART2_TX; label=GPS_TX
+pin PA3=USART2_RX; label=GPS_RX
+USART2: Mode=Asynchronous; Baud Rate=9600
+pin PD8=USART3_TX; label=RC_TX
+pin PD9=USART3_RX; label=RC_RX
+USART3: Mode=Asynchronous; Baud Rate=420000
+pin PC6=TIM3_CH1; label=MOTOR1
+pin PC7=TIM3_CH2; label=MOTOR2
+pin PC8=TIM3_CH3; label=MOTOR3
+pin PC9=TIM3_CH4; label=MOTOR4
+TIM3: Clock Source=Internal Clock; Channel1=PWM Generation CH1; Channel2=PWM Generation CH2; Channel3=PWM Generation CH3; Channel4=PWM Generation CH4; Prescaler=159; Counter Period=2499
+TIM3: PWM Generation Channel 1 > Pulse=1000; PWM Generation Channel 2 > Pulse=1000; PWM Generation Channel 3 > Pulse=1000; PWM Generation Channel 4 > Pulse=1000
+pin PC0=ADC1_IN1; label=VBAT_SENSE
+pin PC1=ADC1_IN2; label=IBAT_SENSE
+ADC1: IN1=IN1 Single-ended; IN2=IN2 Single-ended; Number Of Conversion=2; Low Power Auto Wait=Enabled; Rank 1 > Channel=Channel 1; Rank 2 > Channel=Channel 2; Rank 1 > Sampling Time=391; Rank 2 > Sampling Time=391
+pin PA11=USB_OTG_FS_DM
+pin PA12=USB_OTG_FS_DP
+USB_OTG_FS: Mode=Device_Only
+pin PB7=GPIO_Output; label=STATUS_LED
+dma SPI1_RX; Priority=High
+dma SPI1_TX
+dma USART2_RX
+dma USART3_RX; Priority=High
+irq EXTI0; priority=5
+irq USART2 global interrupt; priority=8
+irq USART3 global interrupt; priority=6
+irq USB OTG FS global interrupt; priority=10
+clock pll=HSI; source=PLL; sysclk=160; hclk=160
+toolchain CMake
+save C:/work/DroneFC/DroneFC.ioc
+build
