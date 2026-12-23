@@ -119,9 +119,109 @@ public final class MxHelper {
     /** isModalBlocked is not public. CubeMX opens java.awt itself on Windows; this does it on every system. */
     private static void openAwt(Instrumentation inst) {
         try {
-            inst.redefineModule(Window.class.getModule(), Set.of(), Map.of(),
+            inst.redefineModule(Window.class.getModule(), Set.of(), Map.of("sun.awt", Set.of(MxHelper.class.getModule()), "java.awt.peer", Set.of(MxHelper.class.getModule())),
                     Map.of("java.awt", Set.of(MxHelper.class.getModule())), Set.of(), Map.of());
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static volatile long startedNs = System.nanoTime();
+
+    private static boolean atWork() {
+        return System.nanoTime() < startedNs || !signText.isEmpty();
+    }
+
+    /** Java believes that a CubeMX window has the keyboard, but Windows gives it to another program. */
+    private static volatile boolean pretends = false;
+    private static boolean lettingGo = false;
+    private static volatile java.util.concurrent.Callable<Object> inFront = () -> null;
+
+    private static boolean behind() {
+        try {
+            return inFront.call() == null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private interface Hook {
+        Object call(java.lang.reflect.Method method, Object[] args) throws Throwable;
+    }
+
+    private static Object wrap(Class<?> type, Hook hook) {
+        return java.lang.reflect.Proxy.newProxyInstance(MxHelper.class.getClassLoader(), new Class<?>[] {type}, (me, method, args) -> {
+            try {
+                return hook.call(method, args);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+    /**
+     * CubeMX asks for the focus all the time, and on Windows Java then asks the system to put the window in front: the user
+     * loses the keyboard, or the taskbar button blinks and a hidden taskbar comes out and stays. Java does not ask when the
+     * window has the keyboard already. So while the AI works behind other windows, Java is told that it has.
+     */
+    private static void leaveTheFront() {
+        try {
+            String asks = Class.forName("sun.awt.windows.WComponentPeer").getName(); // only Windows has it
+            KeyboardFocusManager manager = KeyboardFocusManager.getCurrentKeyboardFocusManager();
+            java.lang.reflect.Field field = KeyboardFocusManager.class.getDeclaredField("peer");
+            field.setAccessible(true);
+            Object system = field.get(manager);
+            Class<?> face = Class.forName("java.awt.peer.KeyboardFocusManagerPeer");
+            java.lang.reflect.Method window = face.getMethod("getCurrentFocusedWindow");
+            inFront = () -> window.invoke(system);
+            java.lang.reflect.Field list = KeyboardFocusManager.class.getDeclaredField("heavyweightRequests");
+            list.setAccessible(true);
+            java.util.Collection<?> waiting = (java.util.Collection<?>) list.get(null);
+            java.lang.reflect.Field none = Class.forName("java.awt.KeyboardFocusManager$HeavyweightFocusRequest").getDeclaredField("CLEAR_GLOBAL_FOCUS_OWNER");
+            none.setAccessible(true);
+            Object clear = none.get(null);
+            field.set(manager, wrap(face, (method, args) -> {
+                if (method.getName().startsWith("getCurrentFocus") && atWork() && behind()) {
+                    pretends = true;
+                    if (manager.getFocusOwner() == null) {
+                        synchronized (waiting) { // "no field has the focus" is true already; Java would wait for ever to see it happen
+                            waiting.removeIf(request -> request == clear);
+                        }
+                    }
+                    return keyWindow();
+                }
+                return method.invoke(system, args);
+            }));
+            // and a request from any other window of CubeMX is refused
+            Class<?> holder = Class.forName("sun.awt.AWTAccessor"), type = Class.forName("sun.awt.AWTAccessor$ComponentAccessor");
+            Object own = holder.getMethod("getComponentAccessor").invoke(null);
+            StackWalker stack = StackWalker.getInstance();
+            holder.getMethod("setComponentAccessor", type).invoke(null, wrap(type, (method, args) -> {
+                if (method.getName().equals("getPeer") && args[0] instanceof Window && atWork()
+                        && stack.walk(s -> s.limit(12).anyMatch(f -> f.getMethodName().equals("requestFocus") && f.getClassName().equals(asks)))
+                        && behind()) {
+                    return null;
+                }
+                return method.invoke(own, args);
+            }));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Java forgets the window that it believes to have the keyboard: when that one is closed, when the AI is done, and when
+     * the user comes to CubeMX.
+     */
+    private static void stopPretending(boolean always) {
+        if (!pretends || lettingGo) return;
+        Window w = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusedWindow();
+        if (always) pretends = false;
+        if (w == null || !always && w.isShowing()) return;
+        lettingGo = true; // Java sends the news to the fields through our queue again
+        try {
+            w.dispatchEvent(new java.awt.event.WindowEvent(w, java.awt.event.WindowEvent.WINDOW_LOST_FOCUS));
+        } catch (RuntimeException ignored) { // from CubeMX's own code
+        } finally {
+            lettingGo = false;
         }
     }
 
@@ -132,14 +232,14 @@ public final class MxHelper {
      * This event comes in the moment before a window is shown.
      */
     private static void stayBehind(long startNs) {
-        long end = System.nanoTime() + startNs;
+        startedNs = System.nanoTime() + startNs;
         Toolkit.getDefaultToolkit().addAWTEventListener(e -> {
             java.awt.event.HierarchyEvent h = (java.awt.event.HierarchyEvent) e;
             if (!(h.getSource() instanceof Window) || h.getChanged() != h.getSource()
                     || (h.getChangeFlags() & java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED) == 0) return;
             Window w = (Window) h.getSource();
             if (!queueReady) SwingUtilities.invokeLater(MxHelper::readyQueue); // from the first window on
-            if (System.nanoTime() < end || !signText.isEmpty()) {
+            if (atWork()) {
                 if (w.isAutoRequestFocus() && quiet.add(w)) w.setAutoRequestFocus(false);
             } else if (quiet.remove(w)) {
                 w.setAutoRequestFocus(true); // the user works here now
@@ -288,7 +388,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.3\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.4\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -364,6 +464,7 @@ public final class MxHelper {
                     return; // the system closes a list at once when its window is not in front
                 }
             }
+            stopPretending(id == java.awt.event.WindowEvent.WINDOW_GAINED_FOCUS && !behind());
             ui = Thread.currentThread();
             try {
                 super.dispatchEvent(e);
@@ -381,6 +482,7 @@ public final class MxHelper {
             Toolkit.getDefaultToolkit().getSystemEventQueue().push(new Queue());
             aliveNs = System.nanoTime();
             queueReady = true;
+            leaveTheFront();
             Thread t = new Thread(MxHelper::watch, "stm32mx-helper-watch");
             t.setDaemon(true);
             t.start();
@@ -723,7 +825,10 @@ public final class MxHelper {
             }
             sign.repaint();
         }
-        if (signText.isEmpty()) signTimer.stop();
+        if (signText.isEmpty()) {
+            stopPretending(true);
+            signTimer.stop();
+        }
     }
 
     private static void handleSign(HttpExchange ex) throws IOException {

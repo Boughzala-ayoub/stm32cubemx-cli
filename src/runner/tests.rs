@@ -120,7 +120,7 @@ impl Fake {
     }
 
     fn mode_rows(&self) -> Vec<(&'static str, &'static Kind, i32)> {
-        let rows = SETTINGS.iter().filter(|s| s.0 == self.page && s.2 != Param).enumerate();
+        let rows = SETTINGS.iter().filter(|s| s.0 == self.page && s.2 != Param && !self.lost_track).enumerate();
         rows.map(|(i, s)| (s.1, &s.2, 240 + 30 * i as i32)).filter(|(.., y)| *y + 20 < self.divider).collect()
     }
 
@@ -128,7 +128,7 @@ impl Fake {
     fn params(&self) -> Vec<(&'static str, Option<&'static str>)> {
         let mut out = vec![];
         let hidden = |s: &Setting| s.1 == "Number Of Conversion" && self.get("ADC1", "Enable Regular Conversions") != "Enable";
-        for s in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 == Param && !hidden(s)) {
+        for s in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 == Param && !hidden(s) && !self.lost_track) {
             if s.0 == "GPDMA1" {
                 out.extend(s.1.split_once(" > ").filter(|(tab, _)| *tab == self.channel).map(|(_, name)| (name, Some(s.1))));
             } else if let Some((section, name)) = s.1.split_once(" > ") {
@@ -540,6 +540,11 @@ fn when_cubemx_loses_track_the_saved_project_is_opened_again() {
     let before = w.t;
     let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nADC1: IN0=off; Continuous Requests=on\n{save}"));
     assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && w.get("ADC1", "IN0") == "false" && w.t - before < 60.0, "{} {v:#}", w.t - before);
+    // the right page is in front and has nothing in it: seen at the first line, not after three tries of each
+    (w.lost_track, w.page) = (true, "SPI1".into());
+    let before = w.t;
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=8\nSPI1: Mode=Full-Duplex Master\nADC1: IN0=on\n{save}"));
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "8" && w.t - before < 40.0, "{} {v:#}", w.t - before);
     // without a save line there is no way to a sound window
     (w.lost_track, w.page) = (true, "SYS".into());
     let v = send(&mut w, &mut s, "SPI1: Data Size=8\nADC1: IN0=on");

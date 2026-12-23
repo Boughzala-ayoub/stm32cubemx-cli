@@ -783,8 +783,13 @@ impl<'a, W: World> Runner<'a, W> {
                         break Ok(());
                     }
                     self.receipts.truncate(n);
-                    if let Err(stop @ (Stop::Gone(_) | Stop::Busy | Stop::Ask)) = self.calm(tries, redo.is_some()) {
-                        break Err(stop);
+                    match self.calm(tries, redo.is_some()) {
+                        Err(stop @ (Stop::Gone(_) | Stop::Busy | Stop::Ask)) => break Err(stop),
+                        Err(Stop::Fail(why)) if why.starts_with(NO_PAGE) => {
+                            rec.message = why; // the page was empty: CubeMX has lost track, and more tries only take time
+                            break Ok(());
+                        }
+                        _ => {}
                     }
                 }
                 Err(stop) => break Err(stop),
