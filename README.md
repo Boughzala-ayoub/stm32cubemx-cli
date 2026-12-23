@@ -57,11 +57,13 @@ You can write and run such a plan without an AI too: `stm32mx run plan.txt`.
 
 ## What it does when something goes wrong
 
+- It checks every pin of the plan against ST's own files before the first click. A pin or function that your chip does not have comes back at once, with the pins that have it.
 - It reads back every setting after the click. A setting that did not arrive is tried up to three times, the last time after leaving and opening the page again.
 - What still fails is tried once more after the rest of the plan, because some settings only exist after others.
-- It checks the saved .ioc against the plan and repeats what is missing.
+- It checks the saved .ioc against the plan and repeats what is missing. CubeMX sometimes drops an interrupt that was ticked.
 - If CubeMX loses track of its own pages, it opens the saved project again and checks every line.
-- If CubeMX crashes, it starts it again and repeats the work. If CubeMX hangs with a project that is yours, it asks you first.
+- CubeMX 6.18 has a fault that can freeze it for ever after you type a clock frequency: two of its threads wait for each other. The helper sees this and frees them, and your unsaved work stays.
+- If CubeMX crashes, it starts it again and repeats the work. If it hangs for 3 minutes, it does the same, but asks you first when the project is yours.
 - What helped is kept for the next project on your computer, in one folder that `stm32mx doctor` reads.
 - The job is finished when the compiler says 0 errors and 0 warnings.
 
@@ -79,7 +81,7 @@ The source of the helper is in [src/java](src/java). The test robot compiles it 
 
 On Windows 11 with STM32CubeMX 6.18.0: complete projects for STM32U5, F4, G4 and H7, with real runs in the real window. **Linux and macOS are not tried with a real CubeMX yet.** The program is written for them and its own tests run there, so please report what you see.
 
-Chips in a BGA package have one limit: pins cannot be set by a `pin` line, only through the peripheral.
+Pins work on LQFP, QFN, BGA, WLCSP, TSSOP and SO8 packages. On nine chips, one or two of each kind, all 834 pins were opened in the real window, and each list was the one in ST's files. A few modules in an LGA package have no `pin` lines yet, only the peripheral's own settings.
 
 This is not a product of STMicroelectronics. STM32 and STM32CubeMX are trademarks of STMicroelectronics.
 

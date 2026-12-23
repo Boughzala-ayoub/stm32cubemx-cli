@@ -118,10 +118,32 @@ pub fn words(text: &str) -> BTreeSet<String> {
     re!(r"[a-z]+|\d+").find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
 }
 
+/// Has the option each number of the name as a whole one? `Channel 1` is not `Channel 12`.
+pub fn whole_numbers(option: &str, wanted: &str) -> bool {
+    let has = words(option);
+    words(wanted).iter().all(|w| !w.starts_with(|c: char| c.is_ascii_digit()) || has.contains(w))
+}
+
+/// The function of a pin that is meant: whole parts of a name only, as TIM1_CH1N is not TIM1_CH1. What is SYS_SWDIO and
+/// ADC1_IN3 on one family is DEBUG_SWDIO and ADC1_INP3 on another.
+pub fn pin_function<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String> {
+    let plain = |t: &str| re!(r"_INP(\d+)$").replace(&t.to_uppercase().replace("DEBUG", "SYS"), "_IN$1").into_owned();
+    let parts = |t: &str| t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<BTreeSet<_>>();
+    let all: Vec<String> = options.iter().map(|o| plain(o.as_ref())).collect();
+    best(&all, &plain(wanted)).ok().filter(|i| parts(&plain(wanted)).is_subset(&parts(&all[*i]))).ok_or_else(|| not_clear(options, wanted))
+}
+
+fn not_clear<S: AsRef<str>>(options: &[S], wanted: &str) -> String {
+    let offer: Vec<&str> = options.iter().map(|o| o.as_ref()).filter(|o| !o.is_empty()).collect();
+    format!("{} is not one clear choice. On offer: {}", q(wanted), list(&offer))
+}
+
 /// The one option that is meant, or an error with everything on offer.
 pub fn best<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String> {
     let (w, all) = (norm(wanted), words(wanted));
-    let tests: [&dyn Fn(&str) -> bool; 5] = [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| norm(o).starts_with(&w), &|o| norm(o).contains(&w), &|o| all.is_subset(&words(o))];
+    let numbers = |o: &str| whole_numbers(o, wanted);
+    let tests: [&dyn Fn(&str) -> bool; 5] =
+        [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| norm(o).starts_with(&w) && numbers(o), &|o| norm(o).contains(&w) && numbers(o), &|o| all.is_subset(&words(o))];
     for test in tests {
         let hits: Vec<usize> = options.iter().enumerate().filter(|(_, o)| !o.as_ref().is_empty() && test(o.as_ref())).map(|(i, _)| i).collect();
         match hits.len() {
@@ -137,8 +159,7 @@ pub fn best<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String>
             }
         }
     }
-    let offer: Vec<&str> = options.iter().map(|o| o.as_ref()).filter(|o| !o.is_empty()).collect();
-    Err(format!("{} is not one clear choice. On offer: {}", q(wanted), list(&offer)))
+    Err(not_clear(options, wanted))
 }
 
 fn pair(text: &str) -> (String, String) {
@@ -170,7 +191,17 @@ pub fn parse_plan(text: &str) -> Result<Vec<Step>, String> {
             }
             if word == "pin" {
                 // PH0/OSC_IN, PC14-OSC32_IN and PA13(JTMS/SWDIO) are PH0, PC14 and PA13
-                step.target = re!(r"(?i)^(P[A-Z]\d+)[^=]*(=|$)").replace(&step.target, "$1$2").into_owned();
+                step.target = re!(r"(?i)^(P[A-Z]\d+(?:_C\b)?)[^=]*(=|$)").replace(&step.target, "$1$2").into_owned();
+            }
+            if word == "lesson" {
+                // the fix itself may be several settings
+                parts = parts.into_iter().fold(vec![], |mut all: Vec<String>, p| {
+                    match all.last_mut().filter(|_| !re!(r"(?i)^(when|trap|fix|proof)\s*=").is_match(&p)) {
+                        Some(last) => *last += &format!("; {p}"),
+                        None => all.push(p),
+                    }
+                    all
+                });
             }
             step.opts = parts.iter().map(|p| pair(p)).collect();
             step.kind = word;
@@ -364,7 +395,8 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
             let pin = name.to_uppercase();
             let own = |what: &str| {
                 let hit = |k: &str| k.strip_prefix(pin.as_str()).is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit())) && k.rsplit_once('.').is_some_and(|(_, w)| w == what);
-                ioc.0.iter().rev().find(|(k, _)| hit(k)).map_or("", |(_, v)| v.as_str())
+                let hits = || ioc.0.iter().rev().filter(|(k, _)| hit(k));
+                hits().find(|(k, _)| !k[pin.len()..].starts_with("_C")).or_else(|| hits().next()).map_or("", |(_, v)| v.as_str())
             };
             let signal = own("Signal");
             if norm(func) == "resetstate" {
@@ -399,7 +431,7 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
                 return format!("the interrupt {} does not have priority {p} in the saved file", q(name));
             }
         }
-        "dma" if !ioc.0.iter().any(|(k, v)| k.starts_with("Dma.") && norm(&format!("{k}{v}")).contains(&norm(name))) => return format!("there is no DMA request {name} in the saved file"),
+        "dma" if !ioc.0.iter().any(|(k, v)| k.starts_with("Dma.") && norm(&format!("{k}{v}")).contains(&norm(name)) || k.contains("DMA1.REQUEST_") && norm(v).ends_with(&norm(&format!("_REQUEST_{name}")))) => return format!("there is no DMA request {name} in the saved file"),
         "task" | "queue" => {
             let whole = |v: &str| v.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
             if !ioc.0.iter().any(|(k, v)| k.starts_with("FREERTOS.") && whole(v)) {
@@ -437,7 +469,7 @@ pub fn ioc_lines(ioc: &Ioc, steps: &[Step]) -> Vec<String> {
             "pin" => starts.extend([".", "-", "("].map(|c| format!("{}{c}", s.name().to_uppercase()))),
             "set" if up != "RCC" => starts.extend([format!("{up}."), format!("VP_{up}_")]),
             "task" | "queue" => starts.push("FREERTOS.".into()),
-            "dma" => starts.push("Dma.".into()),
+            "dma" => starts.extend(["Dma.", "GPDMA1."].map(String::from)),
             _ => {}
         }
     }
@@ -506,6 +538,10 @@ mod tests {
         assert_eq!(best(&["TIM10 global interrupt", "TIM1 global interrupt", "TIM11 global interrupt"], "TIM1"), Ok(1));
         assert_eq!(best(&["Channel 10 Single-ended", "Channel 1 Single-ended"], "Channel 1"), Ok(1));
         assert!(best(&["TIM1 break interrupt", "TIM1 update interrupt", "TIM10 global interrupt"], "TIM1").is_err());
+        assert_eq!(parse_plan("lesson when=x; fix=SPI1: Mode=A; Data Size=8; proof=B=C").unwrap()[0].opt("fix"), Some("SPI1: Mode=A; Data Size=8"));
+        assert!(best(&["PA10", "Channel 1 - 2 Words"], "Channel 12").is_err() && best(&["PA10"], "PA1").is_err() && best(&["DIV16"], "16") == Ok(0));
+        assert!(pin_function(&["TIM1_CH1N"], "TIM1_CH1").is_err() && pin_function(&["TIM2_CH1_ETR", "TIM5_CH1"], "TIM2_CH1") == Ok(0));
+        assert_eq!([pin_function(&["USB_OTG_FS_DM", "DEBUG_JTMS-SWDIO"], "SYS_SWDIO"), pin_function(&["ADC1_INN2", "ADC1_INP3"], "ADC1_IN3")], [Ok(1), Ok(1)]);
         assert!(tick("x", "enbale").is_err() && tick("x", "on") == Ok("true") && tick("x", "0") == Ok("false"));
         assert!(best(&["Input Capture direct mode", "Input Capture indirect mode"], "Input Capture").unwrap_err().contains("On offer"));
         let names = ["Cortex-M33 secure", "Cortex-M33 non secure"];
@@ -550,12 +586,12 @@ mod tests {
         for good in ["pin PA5=GPIO_Output; label=LED", "pin PC14=RCC_OSC32_IN", "pin PA6=Reset_State", "irq EXTI13", "irq EXTI12", "irq EXTI line3 interrupt; priority=5", "irq Window watchdog", "irq USART2 global interrupt; priority=5", "irq USB On The Go FS global interrupt", "irq TIM2 global interrupt=off", "dma USART2_RX; Mode=Circular", "task commTask", "clock hclk=180 MHz", "USART2: Baud Rate=1"] {
             assert_eq!(not_in_file(&ioc, &one(good), &irqs), "", "{good}");
         }
-        let file = "PA8.Signal=S_TIM1_CH1\nPC3.Signal=ADCx_IN13\nPA3.Signal=ADC1_INP3\nPC13.Signal=GPXTI13\nPA13(JTMS/SWDIO).Signal=DEBUG_JTMS-SWDIO\nPA0.Signal=SharedAnalog_PA0\nPB8.Signal=TIM4_CH3\nPA2.Signal=S_TIM2_CH1_ETR\nNVIC.DMA1_Stream1_IRQn=true\nNVIC.TIM10_IRQn=true\nNVIC.ADC1_2_IRQn=true\nNVIC.TIM6_DAC_IRQn=true\nNVIC.TIM8_UP_TIM13_IRQn=true\nNVIC.DMA2_Channel2_3_IRQn=true\n";
+        let file = "PA8.Signal=S_TIM1_CH1\nPC3.Signal=ADCx_IN13\nPA3.Signal=ADC1_INP3\nPC13.Signal=GPXTI13\nPA13(JTMS/SWDIO).Signal=DEBUG_JTMS-SWDIO\nPA0.Signal=SharedAnalog_PA0\nPB8.Signal=TIM4_CH3\nPA2.Signal=S_TIM2_CH1_ETR\nNVIC.DMA1_Stream1_IRQn=true\nNVIC.TIM10_IRQn=true\nNVIC.ADC1_2_IRQn=true\nNVIC.TIM6_DAC_IRQn=true\nNVIC.TIM8_UP_TIM13_IRQn=true\nNVIC.DMA2_Channel2_3_IRQn=true\nGPDMA1.REQUEST_GPDMACH0=GPDMA1_REQUEST_USART2_RX\nGPDMA1.RECAP_GPDMACH1=SPI1_TX\nPC2.Signal=ADC1_INP12\nPC2_C.Signal=GPIO_Analog\n";
         let ioc2 = Ioc::parse(file);
-        for good in ["pin PA8=TIM1_CH1", "pin PC3=ADC1_IN13", "pin PA3=ADC1_IN3", "pin PC13=GPIO_EXTI13", "pin PA13=SYS_JTMS-SWDIO", "pin PA0=ADC1_IN0", "pin PA2=TIM2_CH1", "irq DMA1 stream1 global interrupt", "irq ADC2 global interrupt", "irq TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts", "irq TIM8 update interrupt and TIM13 global interrupt", "irq DMA2 channel3", "irq TIM10"] {
+        for good in ["pin PA8=TIM1_CH1", "pin PC3=ADC1_IN13", "pin PA3=ADC1_IN3", "pin PC13=GPIO_EXTI13", "pin PA13=SYS_JTMS-SWDIO", "pin PA0=ADC1_IN0", "pin PA2=TIM2_CH1", "irq DMA1 stream1 global interrupt", "irq ADC2 global interrupt", "irq TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts", "irq TIM8 update interrupt and TIM13 global interrupt", "irq DMA2 channel3", "irq TIM10", "dma USART2_RX", "pin PC2=ADC1_IN12", "pin PC2_C=GPIO_Analog"] {
             assert_eq!(not_in_file(&ioc2, &one(good), &irqs), "", "{good}");
         }
-        for bad in ["pin PB8=I2C1_SCL", "pin PA8=TIM1_CH2", "pin PC13=GPIO_Output", "pin PC3=ADC1_IN1", "irq DMA1 stream0 global interrupt", "irq TIM1 break interrupt", "irq ADC3 global interrupt"] {
+        for bad in ["pin PB8=I2C1_SCL", "pin PA8=TIM1_CH2", "pin PC13=GPIO_Output", "pin PC3=ADC1_IN1", "irq DMA1 stream0 global interrupt", "irq TIM1 break interrupt", "irq ADC3 global interrupt", "dma SPI1_TX", "dma USART2"] {
             assert_ne!(not_in_file(&ioc2, &one(bad), &irqs), "", "{bad}");
         }
         for bad in ["pin PA5=GPIO_Input", "pin PA5=Reset_State", "pin PA5=GPIO_Output; label=LED2", "pin PA50=GPIO_Output", "pin PA6=SPI1_MISO", "irq EXTI2", "irq EXTI line3 interrupt; priority=4", "irq TIM2 global interrupt", "irq USART2 global interrupt; priority=4", "dma USART2_TX", "queue rxQueue", "clock sysclk=180; hclk=168"] {

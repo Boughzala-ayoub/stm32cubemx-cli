@@ -15,6 +15,7 @@ You write the whole job as one text plan. `stm32mx` starts CubeMX if needed, doe
 2. **Run it** and give your shell a limit of 10 minutes: `stm32mx run plan.txt --seconds 400`. If your shell stops commands earlier, use `--seconds 60` and go on with `stm32mx run continue`. A command that was cut off loses nothing.
 3. **Do what `next` says** until the answer has no `next`:
    - `not_done` gives the reason for each line, with the names that are on offer. Correct those lines and send only them, then the `save` and `build` lines.
+   - "Nothing was clicked" in `next` means that this chip does not have a pin or a pin function of your plan. The reason names the pins that do. Ask the user when they named the pin themselves, then send the whole plan again.
    - `needs_user_decision` is a question for the user. Show them the question, the evidence and the choices. When they have replied: `stm32mx answer "<choice>" --words "<what they wrote>"`. The words go into the project's decision log, so they must be the user's own.
    - `known_traps` are tested fixes for this chip. Follow them.
 4. **Compare** `saved_file_says`, which is read from the disk, with the request, line by line. Send what is missing or different.
@@ -54,9 +55,10 @@ build
 - `save` is always `<Name>/<Name>.ioc`. A new project needs a new name.
 - Give a `pin` line to every pin the user named. Without one CubeMX picks the pin itself.
 - `Section > Name` picks one of several rows with the same name: `PWM Generation Channel 2 > Pulse=500`.
+- `dma` also works on chips with GPDMA (U5, H5). Each request takes the lowest free channel of GPDMA1, and direction, memory increment and interrupt are set for you. Add `Direction=Memory To Peripheral` for a timer that the memory feeds, and `Data Width=...` for more than a byte. More settings of a channel: `GPDMA1: CH0 > Transaction Mode=...`.
 - `build` generates the code, compiles it and lists every error and warning. `generate` only makes the code. The compile check needs CMake, which is the default toolchain.
 - With TrustZone, add `context=secure` or `context=non-secure` to peripheral, pin and irq lines.
-- `practice on` is for throwaway projects saved inside a folder called `practice`: ordinary CubeMX questions are then answered for you and logged as your choice.
+- `practice on` is for when the user has said that this is a throwaway project and you may answer for them. It also needs a folder called `practice`. Ordinary CubeMX questions are then answered and logged as your choice.
 - `lesson when=<pattern of the failure>; trap=<what went wrong>; fix=<what worked>; proof=<KEY=VALUE from the saved .ioc>` keeps a fix for all later sessions. Send one when you beat a failure that was not in `known_traps`.
 
 ## The user decides

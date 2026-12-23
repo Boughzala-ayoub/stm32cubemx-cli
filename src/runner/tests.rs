@@ -26,8 +26,20 @@ const SETTINGS: &[Setting] = &[
     ("ADC1", "B > Ratio", Param, "1", None),
     ("PWR", "Power Regulator", List(&["LDO", "SMPS"]), "LDO", None),
     ("RCC", "Low Speed Clock (LSE)", List(&["Disable", "BYPASS Clock Source", "Crystal/Ceramic Resonator"]), "Crystal/Ceramic Resonator", None),
+    ("GPDMA1", "Channel 10 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
+    ("GPDMA1", "Channel 1 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
+    ("GPDMA1", "Channel 0 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
+    ("GPDMA1", "All Channels > Request", Param, "", None),
+    ("GPDMA1", "CH0 > Request", Param, "SoftWare", None),
+    ("GPDMA1", "CH0 > Circular Mode", Param, "Disable", None),
+    ("GPDMA1", "CH0 > Direction", Param, "Peripheral To Memory", None),
+    ("GPDMA1", "CH0 > Destination Address Increment After Transfer", Param, "Disabled", None),
+    ("GPDMA1", "CH1 > Request", Param, "SoftWare", None),
+    ("GPDMA1", "CH1 > Direction", Param, "Peripheral To Memory", None),
+    ("GPDMA1", "CH1 > Source Address Increment After Transfer", Param, "Disabled", None),
 ];
-const PAGES: [&str; 6] = ["ADC1", "GPIO", "PWR", "RCC", "SPI1", "SYS"];
+const CHANNEL: Kind = List(&["Disable", "Standard Request Mode"]);
+const PAGES: [&str; 7] = ["ADC1", "GPDMA1", "GPIO", "PWR", "RCC", "SPI1", "SYS"];
 
 #[derive(Default)]
 struct Fake {
@@ -39,6 +51,9 @@ struct Fake {
     set: BTreeMap<String, String>,
     tab: String,
     page: String,
+    /// The tab of the GPDMA page.
+    channel: String,
+    chip: Option<Chip>,
     search: String,
     divider: i32,
     list: String,
@@ -62,6 +77,8 @@ struct Fake {
     red_clock: bool,
     user_until: f64,
     lost_track: bool,
+    lost_for_good: bool,
+    closed_page: &'static str,
     signs: Vec<(String, bool)>,
 }
 
@@ -105,7 +122,9 @@ impl Fake {
     fn params(&self) -> Vec<(&'static str, Option<&'static str>)> {
         let mut out = vec![];
         for s in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 == Param) {
-            if let Some((section, name)) = s.1.split_once(" > ") {
+            if s.0 == "GPDMA1" {
+                out.extend(s.1.split_once(" > ").filter(|(tab, _)| *tab == self.channel).map(|(_, name)| (name, Some(s.1))));
+            } else if let Some((section, name)) = s.1.split_once(" > ") {
                 out.extend([(section, None), (name, Some(s.1))]);
             } else {
                 out.push((s.1, Some(s.1)));
@@ -136,7 +155,7 @@ impl Fake {
             out.push(tab);
         }
         out.push(el("push button", "GENERATE CODE", "", [1700, 60, 100, 20]));
-        if self.tab == "Clock Configuration" {
+        if self.tab == "Clock Configuration" && !self.lost_track {
             let mut issues = el("push button", "Resolve Clock Issues", "", [800, 170, 150, 20]);
             issues.states.retain(|_| self.red_clock);
             out.push(issues);
@@ -184,6 +203,12 @@ impl Fake {
                 out.extend(items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
             }
         }
+        let on = |n: &&&str| self.page == "GPDMA1" && (**n == "All Channels" || self.get("GPDMA1", &format!("Channel {} - 2 Words Internal FIFO", &n[2..])).starts_with("Standard"));
+        for (i, name) in ["All Channels", "CH1", "CH0"].iter().filter(on).enumerate() {
+            let mut tab = el("page tab", name, "", [400 + 100 * i as i32, self.divider + 25, 90, 20]);
+            tab.states.extend((self.channel == *name).then(|| "selected".into()));
+            out.push(tab);
+        }
         for (i, (name, key)) in self.params().into_iter().enumerate() {
             let y = self.divider + 60 + 20 * i as i32;
             out.push(El { row_label: name.into(), col: 0, ..el("table cell", name, "", [400, y, 300, 20]) });
@@ -194,7 +219,7 @@ impl Fake {
 
     fn load(&mut self, path: &str) {
         self.set = self.disk.get(path).cloned().unwrap_or_default();
-        (self.file, self.lost_track) = (path.into(), false);
+        (self.file, self.lost_track) = (path.into(), self.lost_for_good);
         self.title = format!("STM32CubeMX {}: STM32F429ZITx", Path::new(path).file_name().unwrap().to_string_lossy());
     }
 
@@ -229,6 +254,7 @@ impl Fake {
         match e.role.as_str() {
             "push button" if self.dialog().is_some() => self.press(&e.name),
             "push button" => self.dialogs.extend(self.after_generate.drain(..)),
+            "page tab" if e.rect.y > 200 => self.channel = e.name,
             "page tab" => {
                 self.red_clock &= self.tab == e.name || !e.name.starts_with("Clock");
                 self.tab = e.name;
@@ -247,7 +273,7 @@ impl Fake {
             }
             "list item" if !list.is_empty() => self.put(&self.page.clone(), &list, &e.name),
             "list item" if was == "search" => {
-                if !self.lost_track {
+                if !self.lost_track && self.closed_page != e.name {
                     self.page = e.name;
                 }
                 self.search = String::new();
@@ -391,11 +417,11 @@ impl World for Fake {
     }
     fn restart(&mut self) -> Result<(), String> {
         let old = std::mem::take(self);
-        *self = Fake { starts: old.starts + 1, t: old.t, acts: old.acts, crash_at: old.crash_at, disk: old.disk, signs: old.signs, ..Fake::new() };
+        *self = Fake { starts: old.starts + 1, t: old.t, acts: old.acts, crash_at: old.crash_at, disk: old.disk, signs: old.signs, chip: old.chip, ..Fake::new() };
         Ok(())
     }
     fn chip(&self, _: &str) -> Result<Chip, String> {
-        Err("no chip".into())
+        self.chip.clone().ok_or("no chip".into())
     }
     fn compile(&mut self, _: &Path) -> Result<Built, String> {
         Ok(Built { ok: true, ..Default::default() })
@@ -485,6 +511,39 @@ fn when_cubemx_loses_track_the_saved_project_is_opened_again() {
     assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "8", "{v:#}");
     assert!(steps(&v).contains(&"applied: open the saved project again") && s.reopened);
     assert_eq!(failed_at_first(), [("SPI1: Data Size=8".into(), "worked after the project was opened again".into())]);
+    // the same for the clock, which is also wrong in the file: that must not make the save a failure
+    w.set.insert("RCC.HCLKFreq_Value".into(), "16000000".into());
+    (w.lost_track, w.page) = (true, "SYS".into());
+    let v = send(&mut w, &mut s, &format!("clock source=PLL; hclk=160\n{save}"));
+    assert!(steps(&v).contains(&"applied: open the saved project again") && w.set["hz"] == "160", "{v:#}");
+    // no line after the first is tried on empty pages
+    (w.lost_track, w.page) = (true, "SYS".into());
+    let before = w.t;
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nADC1: IN0=off; Continuous Requests=on\n{save}"));
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && w.get("ADC1", "IN0") == "false" && w.t - before < 60.0, "{} {v:#}", w.t - before);
+    // without a save line there is no way to a sound window
+    (w.lost_track, w.page) = (true, "SYS".into());
+    let v = send(&mut w, &mut s, "SPI1: Data Size=8\nADC1: IN0=on");
+    assert!(v["error"].as_str().unwrap().contains("together with the save line"), "{v:#}");
+}
+
+#[test]
+fn one_page_that_does_not_open_is_no_reason_to_start_again() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake { closed_page: "ADC1", ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &format!("{PLAN}\nsave {}", own.0.join("a/a.ioc").display()));
+    assert!(v["not_done"][0]["why"].as_str().unwrap().contains("no page for 'ADC1'") && !s.reopened && w.starts == 1 && w.get("SPI1", "Data Size") == "16", "{v:#}");
+}
+
+#[test]
+fn pages_that_stay_empty_need_a_new_cubemx() {
+    let own = own_folder();
+    let save = format!("save {}", own.0.join("a/a.ioc").display());
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    send(&mut w, &mut s, &format!("{PLAN}\n{save}"));
+    (w.lost_track, w.lost_for_good, w.page) = (true, true, "SYS".into());
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=8\n{save}"));
+    assert!(v["status"] == "applied" && w.starts == 2 && w.get("SPI1", "Data Size") == "8" && w.get("ADC1", "IN0") == "true", "{v:#}");
 }
 
 #[test]
@@ -656,7 +715,77 @@ fn pins_are_found_on_a_package_with_four_sides_only() {
     let at = |p: &str| pin_place(&chip("LQFP48"), p, [0.0, 0.0, 155.0, 155.0]).ok().unwrap();
     assert!(at("1").cx() < 10 && at("13").cy() > 145 && at("25").cx() > 145 && at("37").cy() < 10); // a pin on each side, against the clock
     assert!(at("1").right() < 18 && at("1").bottom() < at("2").y && at("13").right() < at("14").x); // and none reaches into the next
-    assert!(pin_place(&chip("UFBGA100"), "A1", [0.0; 4]).is_err());
+    assert!(pin_place(&chip("LGA77"), "1", [0.0; 4]).is_err());
+}
+
+#[test]
+fn balls_and_the_legs_of_small_chips_are_found_too() {
+    let pins = |all: &[&str]| all.iter().map(|p| (String::new(), p.to_string(), vec![])).collect::<Vec<_>>();
+    // the balls of a TFBGA240 as CubeMX draws them: rows A to U without I, O, Q and S
+    let h747 = Chip { package: "TFBGA240".into(), pins: pins(&["A1", "A17", "B2", "C1", "D1", "E1", "F1", "G1", "H1", "J1", "K1", "L1", "M1", "N1", "P1", "R1", "T1", "U1"]), ..Default::default() };
+    let at = |p: &str| pin_place(&h747, p, [810.0, 241.0, 1532.0, 963.0]).ok().unwrap();
+    for (place, x, y) in [("A1", 834, 266), ("A17", 1506, 266), ("U1", 834, 938), ("K17", 1506, 644)] {
+        assert!((at(place).cx() - x).abs() < 4 && (at(place).cy() - y).abs() < 4, "{place}: {:?}", at(place));
+    }
+    let so8 = |p: &str| pin_place(&Chip { package: "SO8N".into(), ..Default::default() }, p, [1038.0, 528.0, 1285.0, 705.0]).ok().unwrap();
+    assert!(so8("1").cx() < 1060 && so8("1").cy() < 560 && so8("4").cy() > 680 && so8("5").cx() > 1260 && so8("5").cy() > 680 && so8("8").cy() < 560);
+    assert!(in_use([98, 196, 139]) && in_use([0, 204, 68]) && in_use([255, 211, 0]) && in_use([114, 153, 129]));
+    assert!(!in_use([185, 196, 202]) && !in_use([255, 246, 204]) && !in_use([142, 141, 126]) && !in_use([156, 164, 171]));
+}
+
+#[test]
+fn a_list_is_found_by_what_is_new_in_the_picture() {
+    let paint = |from: i32, to: i32| Picture { w: 200, h: 50, rgb: (0..50).flat_map(|y| (0..200).flat_map(move |x| if y >= 20 && (from..to).contains(&x) { [200, 210, 220] } else { [255, 255, 255] })).collect() };
+    let (before, now) = (paint(0, 0), paint(30, 130));
+    assert_eq!(new_row(&before, &now, [10, 5, 200, 50], 96), Some((30, 20)));
+    assert_eq!(new_row(&before, &paint(30, 60), [10, 5, 200, 50], 96), None);
+}
+
+/// Two pins of a chip that has a GPDMA.
+fn small_chip() -> Chip {
+    let pin = |name: &str, can: &[&str]| (name.to_string(), "1".to_string(), can.iter().map(|c| c.to_string()).collect());
+    Chip { package: "LQFP144".into(), pins: vec![pin("PB1", &["Reset_State", "SPI1_SCK", "TIM1_CH1N"]), pin("PB3 (JTDO)", &["TIM1_CH1", "GPIO_Output"]), pin("PC2_C", &["GPIO_Analog"])], gpdma: true, ..Default::default() }
+}
+
+#[test]
+fn an_impossible_pin_is_refused_before_the_first_click() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { chip: Some(small_chip()), ..Fake::new() }, Session::default());
+    let plan = "new STM32F429ZIT6\npin PB12=output; label=CS\npin PB1=TIM1_CH1\npin PB3=output\npin PC2=analog\nSPI1: Data Size=16";
+    let v = send(&mut w, &mut s, plan);
+    assert!(v["status"] == "not_applied" && w.acts == 0 && s.rest.is_none() && v["next"].as_str().unwrap().starts_with("Nothing was clicked"), "{v:#}");
+    let why: Vec<&str> = v["not_done"].as_array().unwrap().iter().filter_map(|n| n["why"].as_str()).collect();
+    assert!(why.len() == 2 && why[0].contains("no pin PB12") && why[0].contains("'PB1', 'PB3'") && why[1].contains("TIM1_CH1 is on PB3"), "{why:?}");
+    // the same plan again is the AI's own decision
+    let v = send(&mut w, &mut s, plan);
+    assert!(w.acts > 0 && w.get("SPI1", "Data Size") == "16" && v["next"].as_str().unwrap().starts_with("Everything else"), "{v:#}");
+    let v = send(&mut w, &mut s, "pin PB1=SPI1_SCK\npin PB12=output");
+    assert!(v["not_done"].as_array().unwrap().len() == 1, "{v:#}");
+}
+
+/// The field 'Request' on the tab 'All Channels' is only a caption: a project that has it filled in compiles, and its
+/// DMA does nothing.
+#[test]
+fn a_dma_request_gets_a_channel_of_its_own_on_a_chip_with_gpdma() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { chip: Some(small_chip()), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\ndma USART2_RX; Mode=Circular\ndma USART2_TX");
+    let left: Vec<&str> = v["not_done"].as_array().unwrap().iter().filter_map(|n| n["step"].as_str()).collect();
+    assert_eq!(left, ["irq GPDMA1 Channel 0 global interrupt", "irq GPDMA1 Channel 1 global interrupt"], "{v:#}"); // there is no NVIC here
+    let get = |w: &Fake, key: &str| w.get("GPDMA1", key);
+    assert_eq!([get(&w, "CH0 > Request"), get(&w, "CH1 > Request"), get(&w, "All Channels > Request")], ["USART2_RX", "USART2_TX", ""]);
+    assert_eq!([get(&w, "CH0 > Circular Mode"), get(&w, "CH0 > Destination Address Increment After Transfer")], ["Enable", "Enabled"]);
+    assert_eq!([get(&w, "CH1 > Direction"), get(&w, "CH1 > Source Address Increment After Transfer")], ["Memory To Peripheral", "Enabled"]);
+    assert_eq!(get(&w, "Channel 10 - 2 Words Internal FIFO"), "Disable");
+    // sent again it finds its channels
+    send(&mut w, &mut s, "dma USART2_TX\ndma USART2_RX");
+    assert_eq!([get(&w, "CH0 > Request"), get(&w, "CH1 > Request")], ["USART2_RX", "USART2_TX"]);
+    // a line that does not say which channel is not guessed, and the caption is never filled in
+    w.channel = "All Channels".into();
+    let v = send(&mut w, &mut s, "GPDMA1: Request=ADC1");
+    assert!(v["not_done"][0]["why"].as_str().unwrap().contains("Write 'CH1 > Request=...'") && get(&w, "All Channels > Request").is_empty(), "{v:#}");
+    let v = send(&mut w, &mut s, "GPDMA1: CH1 > Request=ADC1");
+    assert!(v["status"] == "applied" && get(&w, "CH1 > Request") == "ADC1", "{v:#}");
 }
 
 #[test]
@@ -1048,4 +1177,36 @@ fn a_hang_is_counted_from_its_begin_and_not_from_the_begin_of_the_command() {
         let v = send(&mut w, &mut Session::default(), "SPI1: Data Size=8");
         assert!(v["status"] == "needs_user_decision" && (w.t < 10.0) == at_once, "{silent} {} {v:#}", w.t);
     }
+}
+
+/// By hand, with a CubeMX that shows an empty project: `cargo test --release st_files -- --ignored --nocapture`.
+/// The list of every pin on the screen must be the one that is read from ST's files.
+#[test]
+#[ignore]
+fn the_lists_on_the_screen_are_those_of_st_files() {
+    let mut w = crate::mx::Real::new(crate::setup::Mx::find().unwrap());
+    assert!(w.connect().unwrap());
+    let mut r = Runner::new(&mut w, Session::default());
+    r.refresh().ok().unwrap();
+    let chip = r.chip().ok().unwrap();
+    let (mut seen, mut bad) = (0, vec![]);
+    for (name, _, can) in chip.pins.iter().filter(|(n, _, f)| re!(r"^P[A-Z]\d+[^\[]*$").is_match(n) && f.len() > 1) {
+        let pin = pin_of(name).to_string();
+        let mut shown: Vec<String> = match r.open_pin_list(&pin) {
+            Ok((_, items, _)) => items.into_iter().map(|e| e.name).collect(),
+            Err(Stop::Fail(why)) => panic!("{why}"),
+            Err(_) => panic!("{name}"),
+        };
+        let mut can = can.clone();
+        shown.sort();
+        can.sort();
+        seen += 1;
+        if shown != can {
+            let not_in = |a: &[String], b: &[String]| a.iter().filter(|x| !b.contains(x)).cloned().collect::<Vec<_>>();
+            bad.push(format!("{name}: only on screen {:?}, only in the files {:?}", not_in(&shown, &can), not_in(&can, &shown)));
+        }
+    }
+    let _ = r.close_pin_list();
+    println!("{}: {seen} pins, {} differ\n{}", chip.part, bad.len(), bad.join("\n"));
+    assert!(bad.is_empty());
 }

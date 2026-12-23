@@ -208,13 +208,15 @@ pub trait World {
     }
 }
 
-/// `pins` are (name, position on the package), `irqs` are (name on the screen, name in the .ioc file).
+/// `pins` are (name, position on the package, functions), `irqs` are (name on the screen, name in the .ioc file).
 #[derive(Clone, Debug, Default)]
 pub struct Chip {
     pub part: String,
     pub package: String,
-    pub pins: Vec<(String, String)>,
+    pub pins: Vec<(String, String, Vec<String>)>,
     pub irqs: Vec<(String, String)>,
+    /// The DMA has a page of its own instead of a table in each peripheral.
+    pub gpdma: bool,
 }
 
 pub struct Real {
@@ -510,19 +512,37 @@ impl World for Real {
         let read = |name: &str| fs::read(db.join(name)).map(|raw| String::from_utf8_lossy(&raw).into_owned()).map_err(|e| format!("{}: {e}", db.join(name).display()));
         let families = read("families.xml")?;
         let of = |tag: &str, key: &str| Some(tag.split_once(&format!(" {key}=\""))?.1.split('"').next()?.to_string());
-        let named = |tag: &&str| tag.starts_with("Mcu ") && of(tag, "RefName").as_deref() == Some(part);
+        let known = |name: &str| families.contains(&format!("RefName=\"{name}\""));
+        // ST's names have an x for what may differ, part numbers have none
+        let named = |tag: &&str| tag.starts_with("Mcu ") && of(tag, "RefName").is_some_and(|n| n == part || !part.contains('x') && crate::runner::is_chip(&n, part, known));
         let file = families.split('<').find(named).and_then(|t| of(t, "Name")).ok_or(format!("Chip '{part}' is not in the CubeMX database."))?;
         let chip = read(&format!("{file}.xml"))?;
         let tags = || chip.split('<');
         let package = tags().find(|t| t.starts_with("Mcu ")).and_then(|t| of(t, "Package")).unwrap_or_default();
-        let pins = tags().filter(|t| t.starts_with("Pin ")).filter_map(|t| Some((of(t, "Name")?, of(t, "Position")?))).collect();
+        let mut pins: Vec<(String, String, Vec<String>)> = vec![];
+        for tag in tags() {
+            match (tag.split(' ').next(), of(tag, "Name"), pins.last_mut()) {
+                (Some("Pin"), Some(name), _) => pins.push((name, of(tag, "Position").unwrap_or_default(), vec!["Reset_State".into()])),
+                (Some("Signal"), Some(name), Some((pin, _, functions))) if name == "GPIO" => {
+                    let line: String = pin.chars().skip(2).take_while(char::is_ascii_digit).collect();
+                    functions.extend(of(tag, "IOModes").unwrap_or_default().split(',').map(|m| match m {
+                        "EVENTOUT" => m.into(),
+                        "EXTI" => format!("GPIO_EXTI{line}"),
+                        _ => m.strip_prefix("LP").map_or_else(|| format!("GPIO_{m}"), |m| format!("LPGPIO_{m}")),
+                    }));
+                }
+                (Some("Signal"), Some(name), Some((_, _, functions))) => functions.push(name),
+                _ => {}
+            }
+        }
+        let gpdma = tags().any(|t| t.starts_with("IP ") && of(t, "InstanceName").as_deref() == Some("GPDMA1"));
         let mut irqs = vec![];
         for ip in tags().filter(|t| t.starts_with("IP ")) {
             let (Some(name), Some(version)) = (of(ip, "Name").filter(|n| n.starts_with("NVIC")), of(ip, "Version")) else { continue };
             let table = read(&format!("IP/{name}-{version}_Modes.xml"))?;
             irqs.extend(table.split('<').filter_map(|t| Some((of(t, "Comment")?, of(t, "Value")?.split_once("_IRQn")?.0.to_string() + "_IRQn"))));
         }
-        Ok(Chip { part: part.into(), package, pins, irqs })
+        Ok(Chip { part: part.into(), package, pins, irqs, gpdma })
     }
 
     fn restart(&mut self) -> Result<(), String> {
@@ -586,6 +606,20 @@ mod tests {
                 assert_ne!(only("None_IRQn"), "", "{part}: {shown}");
             }
         }
+    }
+
+    #[test]
+    fn the_pins_of_a_chip_are_read_with_their_functions() {
+        let Ok(mx) = Mx::find() else { return }; // needs the files of a CubeMX
+        let real = Real::new(mx);
+        let chip = |part: &str| real.chip(part).unwrap();
+        let can = |part: &str, pin: &str| chip(part).pins.into_iter().find(|(n, ..)| n == pin).map(|(.., f)| f).unwrap_or_default();
+        let (q, f4) = (can("STM32U575ZIT6Q", "PB10"), can("STM32F429ZITx", "PB7"));
+        assert!(["Reset_State", "GPIO_Output", "GPIO_EXTI10", "EVENTOUT", "LPGPIO_Input", "TIM2_CH3"].iter().all(|f| q.iter().any(|x| x == f)), "{q:?}");
+        assert!(f4.iter().any(|f| f == "I2C1_SDA") && !f4.iter().any(|f| f.starts_with("LPGPIO")), "{f4:?}");
+        assert!(can("STM32U575ZIT6Q", "PB12").is_empty() && !can("STM32U575ZIT6", "PB12").is_empty()); // two chips
+        assert!(chip("STM32U575ZIT6Q").gpdma && chip("STM32H563ZITx").gpdma && !chip("STM32F429ZIT6").gpdma);
+        assert!(real.chip("STM32F429").is_err());
     }
 
     /// An AI app reads our answer through a pipe. It must close when we end, although CubeMX stays.

@@ -104,6 +104,8 @@ pub struct Session {
     pub stale: bool,
     /// What failed (step, why) in a plan that `run continue` goes on with.
     pub bad: Vec<(String, String)>,
+    /// Pin lines that ST's files rule out. Sent once more they are tried.
+    pub refused: Vec<String>,
     pub elements: Vec<El>,
     pub backed_up: Vec<String>,
 }
@@ -153,7 +155,7 @@ pub fn practice_answer(on: bool, text: &str, buttons: &[String], ioc: &str) -> S
     let low = text.to_lowercase();
     let known = [
         ("has been modified would you like to save", "Yes"),
-        ("memory protection unit", "No"),       // nothing the job did not ask for
+        ("such default configuration", "No"),   // nothing the job did not ask for
         ("automatic clock issues solver", "No"), // it moves dividers and sources without a word
         ("clock wizard", "Cancel"),
         ("no solution found", "Cancel"),

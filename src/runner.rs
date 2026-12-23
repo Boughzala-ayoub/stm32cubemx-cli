@@ -10,7 +10,7 @@ use crate::{
     mx::{Act, Cell, Chip, El, Health, Picture, Rect, Snap, Win, World, first},
     re,
     session::{self, Ask, Entry, Failed, Run, Session},
-    text::{Ioc, Step, best, context_of, covers_exti, exti_wanted, ioc_lines, is_off, is_on, list, mhz, norm, not_in_file, parse_plan, pll_dividers, q, same_value, tick, words},
+    text::{Ioc, Step, best, context_of, covers_exti, exti_wanted, ioc_lines, is_off, is_on, list, mhz, norm, not_in_file, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers, words},
 };
 use serde_json::{Value, json};
 use std::{
@@ -56,8 +56,8 @@ const PATIENCE: f64 = 180.0;
 /// CubeMX 6 fills pins with exactly these: free, power, assigned, reset or boot.
 // free and fixed pins, then those with a function: in use, not in use yet, and of a peripheral that is off
 const PIN_COLOURS: [[u8; 3]; 5] = [[185, 196, 202], [255, 246, 204], [0, 204, 68], [187, 204, 0], [255, 211, 0]];
-const MENU_TITLE: [u8; 3] = [226, 230, 233];
-const MENU_EDGE: [u8; 3] = [79, 82, 81];
+/// The page is in CubeMX's own list and does not open.
+const NO_PAGE: &str = "CubeMX does not open its page";
 /// The window that asks for a project file.
 const CHOOSER: &str = "Load Project";
 /// Steps that bring their own project.
@@ -69,18 +69,18 @@ const REFRESH: &[(&str, &str)] = &[("Download selected Files", "cancel"), ("Erro
 /// A second try cannot help.
 fn hopeless(why: &str) -> bool {
     re!(
-        r"not one clear|fits several rows|Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|already has its own file|always saves as|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
+        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|already has its own file|always saves as|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
     )
     .is_match(why)
 }
 
 /// CubeMX itself may have lost track.
 fn lost_track(why: &str) -> bool {
-    re!(r"No page called|not on screen|red box|pink cross|could not be scrolled|No list opened|(?:is|shows|still) 0 (?:instead|MHz)").is_match(why)
+    re!(r"does not open its page|not on screen|red box|pink cross|could not be scrolled|No list opened|(?:is|shows|still) 0 (?:instead|MHz)").is_match(why)
 }
 
 fn pin_of(name: &str) -> &str {
-    name.split(['-', '/', ' ', '(', '_']).next().unwrap_or("")
+    re!(r"^P[A-Z]\d+(?:_C\b)?").find(name).map_or(name, |m| m.as_str()) // PC2 and PC2_C of an H7 are two pins
 }
 
 fn number(text: &str) -> Option<f64> {
@@ -108,6 +108,8 @@ pub struct Runner<'a, W: World> {
     built: Option<Built>,
     learned_now: Vec<String>,
     busy: bool,
+    /// ST's files rule out lines of this plan.
+    refused: bool,
     steps: Vec<Step>,
     target: String,
     round: Round,
@@ -138,6 +140,7 @@ impl<'a, W: World> Runner<'a, W> {
             built: None,
             learned_now: vec![],
             busy: false,
+            refused: false,
             steps: vec![],
             target: String::new(),
             round: Round::First,
@@ -655,10 +658,22 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     pub fn open_page(&mut self, ip: &str) -> R {
+        if self.try_page(ip)? {
+            return Ok(());
+        }
+        let shown = self.page()?;
+        // one page alone can be closed for a reason, such as that of the timer that is the time base
+        if self.try_page(if norm(ip) == "rcc" { "GPIO" } else { "RCC" })? {
+            return fail(format!("CubeMX has no page for {} now; another setting may have taken it.", q(ip)));
+        }
+        fail(format!("{NO_PAGE} {}: it shows {}.", q(ip), q(&shown)))
+    }
+
+    fn try_page(&mut self, ip: &str) -> R<bool> {
         self.tab("Pinout & Configuration")?;
         let want = norm(ip);
         if norm(&self.page()?) == want {
-            return Ok(());
+            return Ok(true);
         }
         let Some(search) = self.wait(3.0, |r| r.search_box())? else { return fail("The peripheral list is not on screen.") };
         // just after a new project the list is still that of the last chip
@@ -687,11 +702,11 @@ impl<'a, W: World> Runner<'a, W> {
             }
             if self.until(1.5, |r| Ok(norm(&r.page()?) == want))? {
                 self.settle(0.05)?;
-                return self.share_room();
+                self.share_room()?;
+                return Ok(true);
             }
         }
-        let shown = self.page()?;
-        fail(format!("No page called {} on this chip (the page shown is {}).", q(ip), q(&shown)))
+        Ok(false)
     }
 
     fn heads(&mut self) -> R<Option<(Rect, Rect)>> {
@@ -930,6 +945,11 @@ impl<'a, W: World> Runner<'a, W> {
         if norm(key) == "context" {
             return self.set_context(val);
         }
+        if let Some((tab, rest)) = key.split_once('>')
+            && self.tab(tab.trim())?
+        {
+            return self.set_param(rest.trim(), val);
+        }
         let mut found = self.mode_controls(key)?;
         if found.is_empty() && norm(key) == "debug" && page == "sys" {
             self.open_page("DEBUG")?; // H7 and U5 have it on a page of its own
@@ -995,17 +1015,26 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Look for the setting on the open tab, then on the other parameter tabs of the page.
     fn find_param_tab(&mut self, key: &str) -> R<bool> {
-        if self.param(key)?.is_some() {
+        let conf = self.panes()?.1;
+        // 'All Channels' of a GPDMA has captions that can be typed over and never reach the code
+        let other = ["nvicsettings", "dmasettings", "gpiosettings", "userconstants", "allchannels"];
+        let mut tabs = self.all("", |t| t.role == "page tab" && t.rect.y > conf.bottom())?;
+        let captions = tabs.iter().any(|t| t.is("selected") && norm(&t.name) == "allchannels");
+        tabs.retain(|t| !other.contains(&norm(&t.name).as_str()));
+        tabs.sort_by_key(|t| (!t.is("selected"), norm(&t.name) != "parametersettings"));
+        let channels: Vec<&str> = tabs.iter().map(|t| t.name.as_str()).filter(|t| is_channel(t)).collect();
+        if !captions && tabs.first().is_none_or(|t| !t.is("selected")) && self.param(key)?.is_some() {
             return Ok(true);
         }
-        let conf = self.panes()?.1;
-        let other = ["nvicsettings", "dmasettings", "gpiosettings", "userconstants"];
-        let mut tabs = self.all("", |t| t.role == "page tab" && t.rect.y > conf.bottom() && !other.contains(&norm(&t.name).as_str()))?;
-        tabs.sort_by_key(|t| norm(&t.name) != "parametersettings");
-        for t in tabs.iter().filter(|t| !t.is("selected")) {
-            self.click(t)?;
-            self.settle(0.05)?;
+        for t in &tabs {
+            if !t.is("selected") {
+                self.click(t)?;
+                self.settle(0.05)?;
+            }
             if self.param(key)?.is_some() {
+                if channels.len() > 1 && is_channel(&t.name) {
+                    return fail(format!("This page has a tab for each channel: {}. Write '{} > {key}=...'.", list(&channels), t.name));
+                }
                 return Ok(true);
             }
         }
@@ -1025,7 +1054,7 @@ impl<'a, W: World> Runner<'a, W> {
 
     fn mode_controls(&mut self, key: &str) -> R<Vec<El>> {
         let (inside, k) = (self.in_mode()?, norm(key));
-        for test in [&|t: &str| norm(t) == k, &|t: &str| norm(t).starts_with(&k)] as [&dyn Fn(&str) -> bool; 2] {
+        for test in [&|t: &str| norm(t) == k, &|t: &str| norm(t).starts_with(&k) && whole_numbers(t, key)] as [&dyn Fn(&str) -> bool; 2] {
             let hits: Vec<El> = inside.iter().filter(|e| e.role != "tree item" && (test(&e.name) || test(&e.row_label))).cloned().collect();
             if !hits.is_empty() {
                 return Ok(hits);
@@ -1309,26 +1338,22 @@ impl<'a, W: World> Runner<'a, W> {
         Ok([pane.max(fit.rect.x - 74) - w.x, top.rect.bottom() + 6 - w.y, w.width - 32, fit.rect.y - 4 - w.y])
     }
 
-    /// Place of a pin on the screen, from ST's pin number and the drawn chip.
-    fn pin_spot(&mut self, pin: &str) -> R<Rect> {
+    /// What ST's files say about the chip of the open project.
+    fn chip(&mut self) -> R<Chip> {
         let part = self.part();
         if self.chip.as_ref().is_none_or(|c| c.part != part) {
             self.chip = Some(self.w.chip(&part)?);
         }
-        let chip = self.chip.clone().unwrap_or_default();
-        let Some(place) = chip.pins.iter().find(|(n, _)| pin_of(n) == pin).map(|(_, p)| p.clone()) else { return fail(format!("This {} chip has no pin {pin}.", chip.package)) };
-        let [x0, y0, x1, y1] = self.canvas()?;
-        let img = self.picture()?;
-        let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, -1, -1);
-        for y in y0..y1 {
-            for x in (x0..x1).filter(|x| PIN_COLOURS.contains(&img.at(*x, y))) {
-                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
-            }
-        }
-        if r < 0 {
-            return fail("The chip drawing was not recognised, or it is not on screen.");
-        }
-        let drawn = [l, t, r, b].map(f64::from);
+        Ok(self.chip.clone().unwrap_or_default())
+    }
+
+    /// Place of a pin on the screen, from ST's pin number and the drawn chip, and the picture it was found in.
+    fn pin_spot(&mut self, pin: &str) -> R<(Rect, Picture)> {
+        let chip = self.chip()?;
+        let Some(place) = chip.pins.iter().find(|(n, ..)| pin_of(n) == pin).map(|(_, p, _)| p.clone()) else { return fail(no_pin(&chip, pin)) };
+        let (area, img) = (self.canvas()?, self.picture()?);
+        let Some(drawn) = chip_box(&img, area, ball(&place).is_some()) else { return fail("The chip drawing was not recognised, or it is not on screen.") };
+        let drawn = drawn.map(f64::from);
         if pin_pitch(&chip, drawn).is_some_and(|(_, pitch)| pitch < 4.5)
             && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
         {
@@ -1342,69 +1367,71 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         let at = pin_place(&chip, &place, drawn)?;
-        Ok(Rect { x: at.x + self.main.rect.x, y: at.y + self.main.rect.y, ..at })
+        Ok((Rect { x: at.x + self.main.rect.x, y: at.y + self.main.rect.y, ..at }, img))
     }
 
-    /// The pin whose list is open in the picture.
-    fn pin_list(&mut self) -> R<Option<String>> {
-        let of_a_pin = |e: &&El| e.name.len() < 40 && re!(r"^P[A-Z]\d{1,2}(\D|$)").is_match(&e.name);
-        Ok(self.els(&["label"])?.iter().find(of_a_pin).map(|e| pin_of(&e.name).into()))
+    /// The titles of the open pin lists in the picture. Pins that share a leg of the chip open theirs side by side.
+    fn pin_lists(&mut self) -> R<Option<Vec<El>>> {
+        let mut all = self.els(&["label"])?;
+        all.retain(|e| e.name.len() < 40 && re!(r"^P[A-Z]\d{1,2}(\D|$)").is_match(&e.name));
+        Ok(Some(all).filter(|a| !a.is_empty()))
+    }
+
+    /// An open list swallows the first click, and it hides pins by which the place of the chip is measured.
+    fn close_pin_list(&mut self) -> R {
+        if self.pin_lists()?.is_some() {
+            let ([x0, y0, ..], w) = (self.canvas()?, self.main.rect);
+            self.click_at(x0 + w.x + 30, y0 + w.y + 12, 1)?; // an empty spot closes it; Escape does not
+            self.until(1.0, |r| Ok(r.pin_lists()?.is_none()))?;
+        }
+        Ok(())
+    }
+
+    /// The place of the pin, its list, and the picture without the list.
+    fn open_pin_list(&mut self, pin: &str) -> R<(Rect, Vec<El>, Picture)> {
+        let mut open = None;
+        for _ in 0..2 {
+            self.close_pin_list()?;
+            let (at, before) = self.pin_spot(pin)?;
+            self.click_at(at.cx(), at.cy(), 1)?;
+            open = self.wait(0.8, |r| r.pin_lists())?;
+            if let Some(title) = open.iter().flatten().find(|e| pin_of(&e.name) == pin) {
+                let mut items = self.els(&["list item"])?;
+                items.retain(|e| e.rect.x <= title.rect.x && title.rect.x <= e.rect.right()); // x of a title is the middle of its list
+                if !items.is_empty() {
+                    return Ok((at, items, before));
+                }
+            }
+        }
+        self.close_pin_list()?;
+        fail(open.map_or(format!("Clicking {pin} did not open its list."), |other| format!("The click on {pin} opened the list of {}, so nothing was chosen.", other[0].name)))
     }
 
     /// Click the pin and choose from the list that CubeMX draws inside the picture.
     fn pin_menu(&mut self, pin: &str, choice: &str) -> R<Status> {
         self.tab("Pinout & Configuration")?;
-        // an open list swallows the first click, and it hides pins by which the place of the chip is measured
-        let close = |r: &mut Self| -> R {
-            if r.pin_list()?.is_some() {
-                let ([x0, y0, ..], w) = (r.canvas()?, r.main.rect);
-                r.click_at(x0 + w.x + 30, y0 + w.y + 12, 1)?; // an empty spot closes it; Escape does not
-                r.until(1.0, |r| Ok(r.pin_list()?.is_none()))?;
-            }
-            Ok(())
-        };
-        let (mut open, mut at) = (None, Rect::default());
-        for _ in 0..2 {
-            close(self)?;
-            at = self.pin_spot(pin)?;
-            self.click_at(at.cx(), at.cy(), 1)?;
-            open = self.wait(0.8, |r| r.pin_list())?;
-            if open.as_deref() == Some(pin) {
-                break;
-            }
-        }
-        let items = self.els(&["list item"])?;
-        if open.as_deref() != Some(pin) || items.is_empty() {
-            close(self)?;
-            return fail(open.map_or(format!("Clicking {pin} did not open its list."), |other| format!("The click on {pin} opened the list of {other}, so nothing was chosen.")));
-        }
+        let (at, items, before) = self.open_pin_list(pin)?;
         self.settle(0.05)?;
-        let index = match best(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), choice) {
+        let index = match pin_function(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), choice) {
             Ok(i) => i as i32,
             Err(why) => {
-                close(self)?;
+                self.close_pin_list()?;
                 return fail(why);
             }
         };
         let [x0, y0, _, y1] = self.canvas()?;
-        // The list's own coordinates are canvas units, not screen points: find its title bar instead (grey, or
-        // coloured when the pin already has a function).
-        let (img, run, right) = (self.picture()?, items[0].rect.width - 4, self.main.rect.width); // it may lie over the edge of the picture
-        let bar = |colour: [u8; 3]| {
-            (y0..y1).find_map(|y| {
-                let mut long = 0;
-                (x0..right).find(|x| {
-                    long = if img.at(*x, y) == colour { long + 1 } else { 0 };
-                    long >= run
-                }).map(|x| (x - run + 1, y))
-            })
-        };
-        let Some((x, y)) = bar(MENU_TITLE).or_else(|| PIN_COLOURS[2..].iter().find_map(|c| bar(*c))) else {
-            close(self)?;
+        // The list's own coordinates are canvas units, not screen points. In the picture it is what is new since the click;
+        // it may lie over the edge of the drawing.
+        let all = self.els(&["list item"])?;
+        let first = all.iter().map(|e| (e.rect.x, e.rect.width)).min().unwrap_or_default(); // of several lists
+        let (img, right) = (self.picture()?, self.main.rect.width);
+        let Some((x, y)) = new_row(&before, &img, [x0, y0, right, y1], first.1 - 4) else {
+            self.close_pin_list()?;
             return fail(format!("The list of {pin} was not recognised in the picture."));
         };
-        let y = y + 18;
-        let view = (y..y1).find(|y| img.at(x + 6, *y) == MENU_EDGE).unwrap_or(y1) - y;
+        // inside its edge of two pixels, and below its title
+        let (x, y) = (x + 2 + items[0].rect.x - first.0, y + 20);
+        let view = (y..y1).find(|y| img.at(x + 6, *y).iter().all(|c| *c < 130)).unwrap_or(y1) - y;
         let (ticks, row) = list_row(index, items.len() as i32, view);
         let y = y + row;
         let img = if ticks > 0 {
@@ -1414,8 +1441,8 @@ impl<'a, W: World> Runner<'a, W> {
         } else {
             img
         };
-        if img.at(x + 6, y) != [255, 255, 255] {
-            close(self)?; // the current function is shaded
+        if img.at(x + 6, y).iter().any(|c| *c < 225) {
+            self.close_pin_list()?; // the current function is shaded
             return Ok(SAME);
         }
         self.click_at(x + 40 + self.main.rect.x, y + self.main.rect.y, 1)?;
@@ -1423,7 +1450,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.guard(&[])?;
         let taken = |r: &mut Self| -> R<bool> {
             let (img, w) = (r.picture()?, r.main.rect);
-            Ok((at.x..=at.right()).any(|x| (at.y..=at.bottom()).any(|y| PIN_COLOURS[2..].contains(&img.at(x - w.x, y - w.y)))))
+            Ok((at.x..=at.right()).any(|x| (at.y..=at.bottom()).any(|y| in_use(img.at(x - w.x, y - w.y)))))
         };
         if norm(choice) != "resetstate" && !self.until(1.5, taken)? {
             return fail(format!("{pin} did not take {choice}."));
@@ -1432,17 +1459,13 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     fn op_pin(&mut self, step: &Step) -> R {
-        let pin = step.name().to_uppercase();
-        let func = match norm(step.func()).as_str() {
-            "output" => "GPIO_Output".into(),
-            "input" => "GPIO_Input".into(),
-            "analog" => "GPIO_Analog".into(),
-            "exti" => format!("GPIO_EXTI{}", pin.get(2..).unwrap_or("")),
-            _ => step.func().to_string(),
-        };
+        let (pin, func) = pin_wish(&self.chip().unwrap_or_default(), step);
         if !func.is_empty() {
-            let redo = Step { id: self.s.id(), opts: vec![], ..step.clone() };
+            let redo = Step { id: self.s.id(), ..step.clone() };
             self.todo(&format!("pin {pin}={func}"), Some(&redo), &mut |r| r.pin_menu(&pin, &func))?;
+            if self.first_failed(step) {
+                return Ok(());
+            }
         }
         for (key, val) in &step.opts {
             if norm(key) == "context" && !func.is_empty() && !func.to_uppercase().starts_with("GPIO") {
@@ -1566,10 +1589,106 @@ impl<'a, W: World> Runner<'a, W> {
 
     // ---- DMA and interrupts -----------------------------------------------------------------------------------
 
+    /// Did the start of a line fail? Then its options cannot work.
+    fn first_failed(&mut self, step: &Step) -> bool {
+        let Some(last) = self.receipts.last_mut().filter(|r| r.status == BAD) else { return false };
+        if !step.opts.is_empty() {
+            last.message += " The options of this line were not tried.";
+        }
+        true
+    }
+
+    /// U5, H5 and other chips with GPDMA have no DMA table: each request gets a channel with a page tab of its own. What
+    /// CubeMX sets by itself in a DMA table is set here too: direction, increment in the memory, size, interrupt.
+    fn op_gpdma(&mut self, step: &Step) -> R {
+        let (req, context) = (step.target.clone(), step.opt("context").map(String::from));
+        if let Some(c) = &context {
+            self.one_line("GPDMA1", "Context", c, "")?;
+        }
+        let mut n = 0;
+        self.todo(&format!("dma {req}"), Some(step), &mut |r| {
+            r.open_page("GPDMA1")?;
+            let (channel, status) = r.gpdma_channel(&req)?;
+            n = channel;
+            Ok(status)
+        })?;
+        if self.first_failed(step) {
+            return Ok(());
+        }
+        let up = req.to_uppercase();
+        let out = step.opt("direction").map_or(re!(r"_(TX|IN|WRITE)$|^DAC").is_match(&up), |d| norm(d).starts_with("memorytop"));
+        let mut set: Vec<(String, String)> = vec![];
+        let mut add = |key: &str, val: &str| set.push((key.into(), val.into()));
+        if let Some(mode) = step.opt("mode") {
+            add("Circular Mode", if norm(mode) == "circular" { "Enable" } else { "Disable" }); // first: it changes the page
+        }
+        add("Direction", if out { "Memory To Peripheral" } else { "Peripheral To Memory" });
+        add(if out { "Source Address Increment After Transfer" } else { "Destination Address Increment After Transfer" }, "Enabled");
+        if let Some(size) = step.opt("data width").or(re!(r"^(ADC|DAC|TIM)").is_match(&up).then_some("Half Word")) {
+            add("Source Data Setting > Data Width", size);
+            add("Destination Data Setting > Data Width", size);
+        }
+        for (key, val) in step.opts.iter().filter(|(k, _)| !["mode", "direction", "datawidth", "context"].contains(&norm(k).as_str())) {
+            add(key, val);
+        }
+        for (key, val) in set {
+            self.todo(&format!("dma {req}: CH{n} > {key}={val}"), Some(step), &mut |r| {
+                r.open_page("GPDMA1")?;
+                r.one_setting(&format!("CH{n} > {key}"), &val)
+            })?;
+        }
+        let target = format!("GPDMA1 Channel {n} global interrupt");
+        let id = self.s.id();
+        self.op_irq(&Step { id, kind: "irq".into(), line: format!("irq {target}"), target, opts: context.map(|c| ("context".into(), c)).into_iter().collect(), ..Default::default() })
+    }
+
+    /// The channel that has this request, or the lowest free one with it.
+    fn gpdma_channel(&mut self, req: &str) -> R<(u32, Status)> {
+        let tabs: Vec<String> = self.els(&["page tab"])?.into_iter().map(|t| t.name).filter(|t| is_channel(t)).collect();
+        for tab in tabs {
+            self.tab(&tab)?;
+            if self.wait(1.0, |r| r.param("Request"))?.is_some_and(|(_, c)| norm(c.shown()) == norm(req)) {
+                return Ok((tab[2..].parse().unwrap_or(0), SAME));
+            }
+        }
+        for n in 0..16 {
+            let key = format!("Channel {n}");
+            if !self.unfold_mode(&key)? {
+                continue;
+            }
+            let free = self.mode_controls(&key)?;
+            if !free.first().is_some_and(|e| e.is("enabled") && norm(&e.value) == "disable") {
+                continue;
+            }
+            self.set_mode(free, &key, "Standard Request Mode")?;
+            let done = match self.until(2.0, |r| r.tab(&format!("CH{n}"))) {
+                Ok(true) => self.set_param("Request", req),
+                Ok(false) => fail(format!("CubeMX shows no settings for channel {n}.")),
+                Err(stop) => Err(stop),
+            };
+            if let Err(Stop::Fail(why)) = done {
+                self.unfold_mode(&key)?;
+                let taken = self.mode_controls(&key)?;
+                if !taken.is_empty() {
+                    self.set_mode(taken, &key, "Disable")?;
+                }
+                return fail(format!("{why} The peripheral of a request must be on first."));
+            }
+            return done.map(|status| (n, status));
+        }
+        fail("Every channel of GPDMA1 is in use.")
+    }
+
     fn op_dma(&mut self, step: &Step) -> R {
+        if self.chip().is_ok_and(|c| c.gpdma) {
+            return self.op_gpdma(step);
+        }
         let req = step.target.clone();
         let ip = req.split(if req.contains('/') { '/' } else { '_' }).next().unwrap_or("").to_string();
         self.todo(&format!("dma {req}"), Some(step), &mut |r| r.add_dma(&ip, &req))?;
+        if self.first_failed(step) {
+            return Ok(());
+        }
         for (key, val) in &step.opts {
             self.todo(&format!("dma {req}: {key}={val}"), Some(step), &mut |r| {
                 r.open_page(&ip)?;
@@ -1587,7 +1706,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn add_dma(&mut self, ip: &str, req: &str) -> R<Status> {
         self.open_page(ip)?;
         if !self.tab("DMA Settings")? {
-            return fail(format!("{ip} has no DMA Settings tab. On chips with GPDMA (U5, H5) use the GPDMA1 page instead."));
+            return fail(format!("{ip} has no DMA Settings tab."));
         }
         if self.dma_row(req)?.is_some() {
             return Ok(SAME);
@@ -2395,7 +2514,12 @@ impl<'a, W: World> Runner<'a, W> {
         let Some(search) = self.wait(10.0, |r| Ok(r.all(&title, |e| ["combo box", "text"].contains(&e.role.as_str()) && e.name == "PN_search")?.into_iter().next()))? else {
             return fail("The part number box of the chip selector is not on screen.");
         };
-        let row = |r: &mut Self| -> R<Option<El>> { Ok(r.all(&title, |e| e.role == "table cell" && e.name.eq_ignore_ascii_case(part) && e.col_header.contains("Commercial"))?.into_iter().next()) };
+        let reel = format!("{part}TR"); // some are sold on a reel only
+        let row = |r: &mut Self| -> R<Option<El>> {
+            let mut all = r.all(&title, |e| e.role == "table cell" && [part, &reel].iter().any(|p| e.name.eq_ignore_ascii_case(p)) && e.col_header.contains("Commercial"))?;
+            all.sort_by_key(|e| e.name.len());
+            Ok(all.into_iter().next())
+        };
         let mut hit = None;
         for _ in 0..3 {
             // a refresh window that opens late swallows the keys
@@ -2429,7 +2553,7 @@ impl<'a, W: World> Runner<'a, W> {
         // still the title of the old project until this one has loaded
         self.s.untitled = first(&[&self.main.title, "-"]).into();
         let mpu = if step.opt("mpu").is_some_and(is_on) { "Yes" } else { "No" };
-        let asked: Vec<(&str, &str)> = step.opt("mpu").map(|_| ("memory protection unit", mpu)).into_iter().collect();
+        let asked: Vec<(&str, &str)> = step.opt("mpu").map(|_| ("such default configuration", mpu)).into_iter().collect();
         let end = self.w.now() + 90.0;
         loop {
             self.seen.clear();
@@ -2606,7 +2730,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         self.saved = true;
         let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.clone()).collect(); // already reported
-        let key = |s: &Step| format!("{} {}", s.kind, s.name());
+        let key = |s: &Step| format!("{} {}", s.kind, s.name()).trim().to_string(); // a clock line has no name
         let last_of = |steps: &[Step], but: &[String]| {
             let mut out: Vec<(String, Step)> = vec![];
             for s in steps.iter().filter(|s| ["pin", "irq", "dma", "task", "queue", "clock"].contains(&s.kind.as_str()) && !but.contains(&key(s))) {
@@ -2623,7 +2747,7 @@ impl<'a, W: World> Runner<'a, W> {
             let known = |k: &str| failed.iter().any(|f| f.strip_prefix(k).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
             Ok(among.iter().filter(|(k, _)| !known(k)).map(|(_, s)| (s.clone(), not_in_file(&ioc, s, &irqs))).filter(|(_, why)| !why.is_empty()).collect())
         };
-        let missing = wrong(&latest)?;
+        let missing = if self.blind() { vec![] } else { wrong(&latest)? };
         if !missing.is_empty() {
             // a click can be lost although the screen shows it; the file has the last word
             for (s, _) in &missing {
@@ -2632,7 +2756,10 @@ impl<'a, W: World> Runner<'a, W> {
                     let context = s.opts.iter().filter(|(k, _)| norm(k) == "context").cloned().collect();
                     self.op_irq(&Step { target: format!("{}=off", s.name()), opts: context, ..s.clone() })?;
                 }
-                self.op(s)?;
+                if let Err(stop) = self.op(s) {
+                    let Stop::Fail(message) = stop else { return Err(stop) };
+                    self.receipts.push(Receipt { step: s.line.clone(), status: BAD, message }); // the save itself is done
+                }
             }
             let good: Vec<String> = self.receipts.iter().filter(|r| r.status != BAD).map(|r| r.step.clone()).collect();
             self.receipts.retain(|r| r.status != BAD || !good.contains(&r.step));
@@ -2662,6 +2789,11 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Saved, but something still fails that points to CubeMX and not to the plan. In a long session with large
     /// projects it can stop updating its own pages; opening the saved file again is the cure, once per plan.
+    /// CubeMX has lost its own pages: they stay empty, and none opens.
+    fn blind(&self) -> bool {
+        self.receipts.iter().any(|r| r.status == BAD && r.message.contains(NO_PAGE))
+    }
+
     fn stuck(&self) -> bool {
         if self.s.reopened || self.target.is_empty() || !self.receipts.iter().rfind(|r| r.step.starts_with("save ")).is_some_and(|r| r.status == DONE) {
             return false;
@@ -2904,7 +3036,7 @@ impl<'a, W: World> Runner<'a, W> {
         let mut taken = false;
         let mut done = loop {
             let got = if taken { Ok(true) } else { self.take(text) };
-            let done = got.and_then(|_| self.work(end));
+            let done = got.and_then(|go| if go { self.work(end) } else { Ok(true) });
             let Err(Stop::Gone(how)) = done else { break done };
             if let Err(stop) = self.recover(how) {
                 break Err(stop);
@@ -2921,7 +3053,7 @@ impl<'a, W: World> Runner<'a, W> {
         done
     }
 
-    /// Read the plan, or what is left of the last one.
+    /// Read the plan, or what is left of the last one. False when nothing of it is to be done.
     fn take(&mut self, text: &str) -> R<bool> {
         if norm(text) == "continue" {
             if self.s.rest.is_none() {
@@ -2958,6 +3090,7 @@ impl<'a, W: World> Runner<'a, W> {
         };
         let mut steps: Vec<Step> = steps.into_iter().filter(|s| s.kind != "practice").collect();
         self.target = steps.iter().find(|s| s.kind == "save").map_or(String::new(), |s| full(&s.target));
+        let before = (self.s.rest.clone(), self.s.all.clone());
         self.keep_plan(&steps); // before the first look: CubeMX may hang right now
         if self.other_project()? {
             // the user has opened it: nothing that is remembered holds for it
@@ -2965,6 +3098,22 @@ impl<'a, W: World> Runner<'a, W> {
             self.s.ioc.clear();
             self.s.untitled.clear();
         }
+        let chip = match steps.iter().find(|s| ["new", "open"].contains(&s.kind.as_str())) {
+            Some(s) if s.kind == "new" => s.target.to_uppercase(),
+            Some(s) => Ioc::read(Path::new(&full(&s.target))).map(|i| i.text("Mcu.UserName").to_string()).unwrap_or_default(),
+            None => self.part(),
+        };
+        if let Ok(known) = self.w.chip(&chip) {
+            let wrong: Vec<Receipt> = steps.iter().filter(|s| s.kind == "pin").filter_map(|s| Some(Receipt { step: s.line.clone(), status: BAD, message: wrong_pin(&known, s)? })).collect();
+            let lines: Vec<String> = wrong.iter().map(|r| r.step.clone()).collect();
+            // sent once more all the same: the AI may know better than ST's files
+            if !lines.iter().all(|l| self.s.refused.contains(l)) {
+                (self.s.refused, self.refused, self.receipts) = (lines, true, wrong);
+                (self.s.rest, self.s.all) = before;
+                return Ok(false);
+            }
+        }
+        self.s.refused.clear();
         if practice == Some(true) {
             self.same_project()?;
             let at = if self.target.is_empty() { self.project_path("") } else { self.target.clone() };
@@ -2979,7 +3128,6 @@ impl<'a, W: World> Runner<'a, W> {
         for s in &mut steps {
             s.id = self.s.id();
         }
-        let chip = steps.iter().find(|s| s.kind == "new").map_or_else(|| self.part(), |s| s.target.clone());
         let mut steps = learn::apply(steps, &chip, &learn::rules());
         for s in &mut steps {
             s.id = self.s.id(); // a line that a rule has split is two steps
@@ -3038,7 +3186,17 @@ impl<'a, W: World> Runner<'a, W> {
             if i > 0 && self.w.now() > end {
                 return Ok(false);
             }
-            if step.kind == "save" {
+            let blind = self.blind();
+            if blind && self.s.reopened {
+                return Err(Stop::Gone(Health::Stuck)); // opening the project again did not help
+            }
+            if blind && step.kind != "save" {
+                if !steps[i..].iter().any(|s| s.kind == "save") {
+                    return fail("The pages of CubeMX stay empty, which is a fault of CubeMX. Send the lines again together with the save line: the project is then saved and opened again, and the work goes on.");
+                }
+                continue; // all lines are done again after the project was saved and opened again
+            }
+            if step.kind == "save" && !blind {
                 if !self.second_round(end)? {
                     return Ok(false);
                 }
@@ -3110,7 +3268,7 @@ impl<'a, W: World> Runner<'a, W> {
             self.s.pending = Some(Ask {
                 kind: "hangs".into(),
                 subject: "CubeMX hangs".into(),
-                question: "CubeMX has not reacted for 3 minutes. End it and start it again? What was not saved in the open project is lost.".into(),
+                question: format!("CubeMX {}. End it and start it again? What was not saved in the open project is lost.", if self.blind() { "does not open its pages any more" } else { "has not reacted for 3 minutes" }),
                 evidence: format!("Open project: {}", self.main.title),
                 choices: vec!["end it and start again".into(), "wait".into()],
                 ..Default::default()
@@ -3188,6 +3346,8 @@ impl<'a, W: World> Runner<'a, W> {
                 } else if !matches!(done, Ok(true)) {
                     let left: Vec<String> = self.s.rest.iter().flat_map(|(s, _)| s.iter().map(|s| s.line.clone())).collect();
                     format!("Not finished yet. Run now: stm32mx run continue. It does: {}", if left.is_empty() { "a second try of the failed lines".into() } else { left.join(" | ") })
+                } else if self.refused {
+                    "Nothing was clicked: by ST's files the lines under not_done cannot work on this chip. Correct them, or ask the user when they named the pin, and send the whole plan again.".into()
                 } else if !bad.is_empty() {
                     "Everything else is done. Correct the lines under not_done and send only those, then the save line (and build) again.".into()
                 } else if self.receipts.iter().any(|r| r.status == "differs") {
@@ -3255,7 +3415,7 @@ fn edge_of(val: &str) -> Option<&'static str> {
 
 /// Does the title's name of a chip (`STM32U575ZITxQ`, x for any) stand for this part number? What the part has more
 /// than the name must not be the name of another chip: `STM32U575ZITx` is not STM32U575ZIT6Q.
-fn is_chip(shown: &str, part: &str, exists: impl Fn(&str) -> bool) -> bool {
+pub fn is_chip(shown: &str, part: &str, exists: impl Fn(&str) -> bool) -> bool {
     let part = part.strip_suffix("TR").unwrap_or(part); // sold on a reel
     let Some(rest) = part.get(shown.len()..).filter(|_| !shown.is_empty()) else { return false };
     shown.chars().zip(part.chars()).all(|(s, p)| s == 'x' || s == p) && (rest.is_empty() || !exists(&format!("{shown}{rest}")))
@@ -3270,14 +3430,113 @@ fn pink(img: &Picture, corner: Rect, [l, t, r, b]: [i32; 4]) -> bool {
     (t..b).flat_map(|y| (l..r).map(move |x| (x, y))).filter(|(x, y)| bad(img.at(x - corner.x, y - corner.y))).count() >= 4
 }
 
+/// The tab of one DMA channel.
+fn is_channel(tab: &str) -> bool {
+    re!(r"^CH\d+$").is_match(tab)
+}
+
+fn no_pin(chip: &Chip, pin: &str) -> String {
+    let port: Vec<&str> = chip.pins.iter().map(|(n, ..)| pin_of(n)).filter(|n| n.starts_with(pin.get(..2).unwrap_or("P")) && re!(r"^P[A-Z]\d").is_match(n)).collect();
+    format!("This {} chip has no pin {pin}. This port has: {}", chip.package, list(&port))
+}
+
+/// The pin of a line and its function as CubeMX writes it.
+fn pin_wish(chip: &Chip, step: &Step) -> (String, String) {
+    let mut pin = step.name().to_uppercase();
+    let has = |pin: &str| chip.pins.iter().any(|(n, ..)| pin_of(n) == pin);
+    if !has(&pin) && has(&format!("{pin}_C")) {
+        pin += "_C";
+    }
+    let func = match norm(step.func()).as_str() {
+        "output" => "GPIO_Output".into(),
+        "input" => "GPIO_Input".into(),
+        "analog" => "GPIO_Analog".into(),
+        "exti" => format!("GPIO_EXTI{}", pin.get(2..).unwrap_or("").trim_end_matches("_C")),
+        _ => step.func().to_string(),
+    };
+    (pin, func)
+}
+
+/// Why this line cannot work on the chip, from ST's files; nothing when they allow it.
+fn wrong_pin(chip: &Chip, step: &Step) -> Option<String> {
+    let (pin, func) = pin_wish(chip, step);
+    let of = |p: &str| chip.pins.iter().filter(|(n, ..)| pin_of(n) == p).flat_map(|(.., f)| f.clone()).collect::<BTreeSet<String>>().into_iter().collect::<Vec<_>>();
+    let can = of(&pin);
+    if can.is_empty() {
+        return Some(no_pin(chip, &pin));
+    }
+    if func.is_empty() || pin_function(&can, &func).is_ok() {
+        return None;
+    }
+    let mut other: Vec<&str> = chip.pins.iter().filter(|(.., f)| pin_function(f, &func).is_ok()).map(|(n, ..)| pin_of(n)).collect();
+    other.dedup();
+    let there = if other.is_empty() { format!("no pin of this chip has {func}") } else { format!("{func} is on {}", other.join(", ")) };
+    Some(format!("{pin} cannot be {func}: {there}. {pin} can be: {}", list(&can)))
+}
+
 /// Pins on one side of the chip, and the pixels from one to the next.
 fn pin_pitch(chip: &Chip, [l, t, r, b]: [f64; 4]) -> Option<(i32, f64)> {
     let side = re!(r"QF[PN]\w*?(\d+)").captures(&chip.package)?[1].parse::<i32>().ok()? / 4;
     Some((side, ((r - l) + (b - t)) / 2.0 / (side as f64 + 3.5)))
 }
 
-/// Where a pin is drawn, from its place on the package and the box around all pins.
+/// The box around all pins; around the whole chip when its pins are balls. Their colours are mixed with the grey of the chip.
+fn chip_box(img: &Picture, [x0, y0, x1, y1]: [i32; 4], balls: bool) -> Option<[i32; 4]> {
+    let white = |x, y| img.at(x, y) == [255, 255, 255];
+    let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, -1, -1);
+    for y in y0..y1 {
+        for x in (x0..x1).filter(|x| if balls { !white(*x, y) } else { PIN_COLOURS.contains(&img.at(*x, y)) }) {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+        }
+    }
+    if balls && r > 0 {
+        b = (t..b).rev().find(|y| !white(l + 3, *y))? + 1; // the name of the package stands below it
+    }
+    (r > 0).then_some([l, t, r, b])
+}
+
+/// Row and column of a ball: `B12`.
+fn ball(place: &str) -> Option<((usize, &str), f64)> {
+    let at = place.find(|c: char| c.is_ascii_digit()).filter(|i| *i > 0)?;
+    Some(((at, &place[..at]), place[at..].parse().ok()?))
+}
+
+/// The first row that has so many new pixels side by side, and where they begin.
+fn new_row(before: &Picture, now: &Picture, [x0, y0, x1, y1]: [i32; 4], run: i32) -> Option<(i32, i32)> {
+    (y0..y1).find_map(|y| {
+        let mut long = 0;
+        let end = (x0..x1).find(|x| {
+            long = if before.at(*x, y) == now.at(*x, y) { 0 } else { long + 1 };
+            long >= run
+        })?;
+        Some((end - run + 1, y))
+    })
+}
+
+/// Green or yellow, also when it is mixed with the grey of the chip.
+fn in_use(colour: [u8; 3]) -> bool {
+    let [r, g, b] = colour.map(i32::from);
+    g - r.max(b) >= 15 || r.min(g) - b >= 50
+}
+
+/// Where a pin is drawn, from its place on the package and the box of the drawing.
 fn pin_place(chip: &Chip, place: &str, [l, t, r, b]: [f64; 4]) -> R<Rect> {
+    let around = |x: f64, y: f64, width: f64, height: f64| Rect { x: (x - width / 2.0) as i32, y: (y - height / 2.0) as i32, width: width as i32, height: height as i32 };
+    if let Some((row, column)) = ball(place) {
+        let all: Vec<_> = chip.pins.iter().filter_map(|(_, p, _)| ball(p)).collect();
+        let rows: BTreeSet<_> = all.iter().map(|(row, _)| row).collect();
+        let columns = all.iter().map(|(_, c)| *c).fold(1.0, f64::max);
+        // the edge is a twelfth of the way from one ball to the next
+        let (dx, dy) = ((r - l) / (columns + 1.0 / 6.0), (b - t) / (rows.len() as f64 + 1.0 / 6.0));
+        let above = rows.iter().take_while(|r| ***r < row).count() as f64;
+        return Ok(around(l + dx * (column - 1.0 + 7.0 / 12.0), t + dy * (above + 7.0 / 12.0), dx * 0.6, dy * 0.6));
+    }
+    if let (Some(legs), Ok(pos)) = (re!(r"^(?:TS)?SOP?(\d+)").captures(&chip.package), place.parse::<f64>()) {
+        let side = legs[1].parse::<f64>().unwrap_or(2.0) / 2.0;
+        let (wide, high) = ((r - l) * 0.1, (b - t) / side);
+        let (x, row) = if pos <= side { (l + wide * 0.7, pos) } else { (r - wide * 0.7, 2.0 * side + 1.0 - pos) };
+        return Ok(around(x, t + (row - 0.5) * high, wide, high * 0.6));
+    }
     let (Some((side, pitch)), Ok(pos)) = (pin_pitch(chip, [l, t, r, b]), place.parse::<i32>()) else { return fail(format!("Pins of a {} package cannot be clicked by position.", chip.package)) };
     let depth = 1.75 * pitch;
     let along = depth + (((pos - 1) % side) as f64 + 0.5) * pitch;
