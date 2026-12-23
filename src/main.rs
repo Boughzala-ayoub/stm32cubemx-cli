@@ -170,7 +170,7 @@ fn read_plan(args: &[String]) -> Result<String, String> {
         lines => return Ok(lines.join("\n")),
     };
     // PowerShell writes UTF-16 or a mark in front
-    let wide = |from: fn([u8; 2]) -> u16| String::from_utf16_lossy(&raw[2..].chunks_exact(2).map(|c| from([c[0], c[1]])).collect::<Vec<_>>());
+    let wide = |from: fn([u8; 2]) -> u16| String::from_utf16_lossy(&raw[2..].as_chunks().0.iter().map(|c| from(*c)).collect::<Vec<_>>());
     Ok(match raw.as_slice() {
         [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
         [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
