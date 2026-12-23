@@ -80,7 +80,7 @@ The source of the helper is in [src/java](src/java). The test robot compiles it 
 
 ## Tested
 
-On Windows 11 with STM32CubeMX 6.18.0: complete projects for STM32U5, F4, G4 and H7, with real runs in the real window. **Linux and macOS are not tried with a real CubeMX yet.** The program is written for them and its own tests run there, so please report what you see.
+On Windows 11 with STM32CubeMX 6.18.0: complete projects for STM32U5, F4, G4 and H7, with real runs in the real window. Only the U5 projects were compiled too, because the test PC has no other firmware package. **Linux and macOS are not tried with a real CubeMX yet.** The program is written for them and its own tests run there, so please report what you see.
 
 Pins work on LQFP, QFN, BGA, WLCSP, TSSOP and SO8 packages. On nine chips, one or two of each kind, all 834 pins were opened in the real window, and each list was the one in ST's files. A few modules in an LGA package have no `pin` lines yet, only the peripheral's own settings.
 
