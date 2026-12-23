@@ -24,6 +24,8 @@ const SETTINGS: &[Setting] = &[
     ("ADC1", "Continuous Requests", Param, "Disabled", Some(("SPI1", "Mode"))),
     ("ADC1", "Enable Regular Conversions", Param, "Disable", None),
     ("ADC1", "Number Of Conversion", Param, "1", None),
+    ("ADC1", "Event Selection TRGO", Param, "Reset", None),
+    ("ADC1", "Event Selection TRGO2", Param, "Reset", None),
     ("ADC1", "A > Ratio", Param, "1", None),
     ("ADC1", "B > Ratio", Param, "1", None),
     ("PWR", "Power Regulator", List(&["LDO", "SMPS"]), "LDO", None),
@@ -511,8 +513,9 @@ fn an_unclear_name_is_for_the_ai_to_correct_and_is_learned() {
     let save = format!("save {}", own.0.join("a/a.ioc").display());
     let v = send(&mut w, &mut s, &format!("{PLAN}\nADC1: Ratio=3\n{save}"));
     assert!(v["status"] == "not_applied" && v["not_done"].as_array().unwrap().len() == 1 && v["not_done"].to_string().contains("fits several rows"), "{v:#}");
-    let v = send(&mut w, &mut s, &format!("ADC1: B > Ratio=3\n{save}"));
+    let v = send(&mut w, &mut s, &format!("ADC1: B > Ratio=3; Event Selection=Update\n{save}"));
     assert!(v["status"] == "applied" && w.get("ADC1", "B > Ratio") == "3" && w.get("ADC1", "A > Ratio") == "1", "{v:#}");
+    assert_eq!([w.get("ADC1", "Event Selection TRGO"), w.get("ADC1", "Event Selection TRGO2")], ["Update", "Reset"]);
     assert!(learn::rules().iter().any(|r| r.as_key.as_deref() == Some("B > Ratio")));
 }
 

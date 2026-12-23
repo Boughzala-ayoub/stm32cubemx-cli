@@ -1305,7 +1305,10 @@ impl<'a, W: World> Runner<'a, W> {
         let tests: [&dyn Fn(&str) -> bool; 4] = [&|t| norm(t) == n, &|t| bare(t) == n, &|t| norm(t).starts_with(&n), &|t| norm(t).contains(&n)];
         for test in tests {
             let hits: Vec<usize> = (start..stop).filter(|i| rows[*i][1].editable && test(&names[*i])).collect();
-            if hits.len() == 1 || !hits.is_empty() && parent.is_some() {
+            // 'Trigger Event Selection TRGO', not its second one, 'Trigger Event Selection TRGO2'
+            let plain = hits.first().map(|i| norm(&names[*i])).filter(|t| !t.ends_with(|c: char| c.is_ascii_digit()));
+            let copies = plain.is_some_and(|t| hits[1..].iter().all(|i| norm(&names[*i]).strip_prefix(&t).is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))));
+            if hits.len() == 1 || copies || !hits.is_empty() && parent.is_some() {
                 return Ok(Some((names[hits[0]].clone(), rows[hits[0]][1].clone())));
             }
             if !hits.is_empty() {
