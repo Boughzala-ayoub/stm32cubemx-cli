@@ -17,3 +17,7 @@ have=$( (sha256sum "$dir/stm32mx.new" 2>/dev/null || shasum -a 256 "$dir/stm32mx
 chmod +x "$dir/stm32mx.new"
 mv "$dir/stm32mx.new" "$dir/stm32mx"
 "$dir/stm32mx" install
+case ":$PATH:" in
+  *":$dir:"*) ;;
+  *) echo "The skill knows where the program is. To use it by hand as well, add this line to your shell profile: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+esac

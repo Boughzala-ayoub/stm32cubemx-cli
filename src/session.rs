@@ -21,6 +21,8 @@ pub struct Ask {
     pub choices: Vec<String>,
     /// What an agreed audit is stored under.
     pub keys: Vec<String>,
+    /// The project it is about; empty when that is not certain.
+    pub ioc: String,
 }
 
 /// A line that failed: for a second try, and to learn from.
@@ -64,10 +66,14 @@ pub struct Session {
     pub ids: u64,
     /// File of the open project, as far as it is known.
     pub ioc: String,
+    /// The project that was open at the last look, as the title of the window says it.
+    pub title: String,
     /// Title of the window while a project started by a plan has no file yet.
     pub untitled: String,
     /// The `new` line of a project that has no file yet.
     pub begun: Option<Step>,
+    /// The save path of the plan that began it.
+    pub begun_for: String,
     /// The open project was made by a plan, not by the user.
     pub ours: bool,
     /// What `run continue` still has to do, and where the plan saves.
@@ -91,7 +97,13 @@ pub struct Session {
     pub choices: Vec<(String, String)>,
     pub pending: Option<Ask>,
     /// What the user answered during this plan: a step done again gets the same dialog again.
-    pub answers: Vec<(String, String)>,
+    pub answers: Vec<(Ask, String)>,
+    /// The dialog of this step was answered, and CubeMX goes on with it by itself.
+    pub under_way: bool,
+    /// The code of the project is not from its last state: do not compile it.
+    pub stale: bool,
+    /// What failed (step, why) in a plan that `run continue` goes on with.
+    pub bad: Vec<(String, String)>,
     pub elements: Vec<El>,
     pub backed_up: Vec<String>,
 }
@@ -130,7 +142,7 @@ pub fn in_practice_folder(ioc: &str) -> bool {
 /// Practice mode never answers these: they touch the computer, the ST account or other files, not the
 /// throwaway project.
 pub fn must_ask_user(text: &str) -> bool {
-    crate::re!(r"(?i)firmware|package|download|install|licen[cs]e|sign.?in|log.?in|password|account|update|upgrade|migrat|overwrite|delete|replace").is_match(text)
+    crate::re!(r"(?i)firmware|package|download|install|licen[cs]e|sign.?in|log.?in|password|account|update|upgrade|migrat|overwrit|already exist|delete|replace").is_match(text)
 }
 
 /// The button the AI may press by itself in a practice project; empty when the user has to be asked.
@@ -213,8 +225,7 @@ pub fn check_answer(s: &Session, choice: &str, words: &str) -> Result<(Ask, Stri
     let ask = s.pending.clone().ok_or("There is no open question.")?;
     let chosen = ask.choices.iter().find(|c| c.trim().eq_ignore_ascii_case(choice.trim())).cloned();
     let chosen = chosen.ok_or(format!("{} is not one of the choices: {}", q(choice), crate::text::list(&ask.choices)))?;
-    let path = s.rest.as_ref().map(|(_, t)| t.as_str()).filter(|t| !t.is_empty()).unwrap_or(&s.ioc);
-    let mine = s.practice && in_practice_folder(path) && !must_ask_user(&format!("{} | {}", ask.subject, ask.evidence));
+    let mine = s.practice && ask.kind == "dialog" && in_practice_folder(&ask.ioc) && !must_ask_user(&format!("{} | {}", ask.subject, ask.evidence));
     if words.trim().is_empty() && !mine {
         return Err("This is for the user to decide. Ask them, then add --words \"<what they wrote>\".".into());
     }
@@ -273,13 +284,18 @@ pub mod tests {
         let ioc = dir.join("a.ioc");
         fs::write(&ioc, "").unwrap();
         let ioc = ioc.to_string_lossy().into_owned();
-        let ask = Ask { subject: "Clock Wizard".into(), choices: vec!["Cancel".into(), "OK".into()], ..Default::default() };
+        let ask = Ask { kind: "dialog".into(), subject: "Clock Wizard".into(), choices: vec!["Cancel".into(), "OK".into()], ioc: ioc.clone(), ..Default::default() };
         let mut s = Session { practice: true, ioc: ioc.clone(), pending: Some(ask.clone()), ..Default::default() };
         assert_eq!(check_answer(&s, "cancel", "").unwrap().2, "ai_practice");
         assert_eq!(check_answer(&s, "OK", "ok please").unwrap().2, "relayed");
         assert!(check_answer(&s, "Maybe", "x").unwrap_err().contains("not one of the choices"));
         s.pending = Some(Ask { evidence: "Download the firmware package?".into(), ..ask.clone() });
         assert!(check_answer(&s, "OK", "").unwrap_err().contains("for the user"));
+        // to end a CubeMX that hangs, or a dialog about another project, is never for the AI
+        for other in [Ask { kind: "hangs".into(), ..ask.clone() }, Ask { ioc: "C:/work/a/a.ioc".into(), ..ask.clone() }, Ask { ioc: String::new(), ..ask.clone() }] {
+            s.pending = Some(other);
+            assert!(check_answer(&s, "OK", "").unwrap_err().contains("for the user"));
+        }
         s = Session { practice: false, pending: Some(ask), ..s };
         assert!(check_answer(&s, "OK", "").is_err());
         record(&ioc, "practice::x", "Clock Wizard", "Cancel", "ai_practice", "");

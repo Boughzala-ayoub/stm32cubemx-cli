@@ -9,13 +9,15 @@ use std::{
     fs,
     hash::{BuildHasher, Hasher},
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 const HELPER: &[u8] = include_bytes!("java/helper.jar");
+/// Changes whenever the program and the helper could misunderstand each other. The same text is in MxHelper.java.
+const VERSION: &str = "3.3";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,25 +189,32 @@ pub trait World {
     fn health(&mut self) -> Health;
     /// Seconds since the user last clicked or typed in the CubeMX window.
     fn user_idle(&mut self) -> f64;
+    /// We have started this CubeMX, and the user has never clicked or typed in it.
+    fn only_ours(&mut self) -> bool;
     /// Say in the CubeMX window what the AI does (`asks`: it waits for the user). Empty takes the sign away.
     fn sign(&mut self, text: &str, asks: bool, seconds: u32);
     /// Tells one CubeMX from the next.
     fn token(&self) -> String;
+    /// Seconds since its window last reacted, also before this command.
+    fn silent(&mut self) -> f64 {
+        0.0
+    }
     /// Start CubeMX; one that hangs is ended first.
     fn restart(&mut self) -> Result<(), String>;
-    /// Package and pins of a chip, from ST's own files.
+    /// Package, pins and interrupts of a chip, from ST's own files.
     fn chip(&self, part: &str) -> Result<Chip, String>;
     fn compile(&mut self, folder: &std::path::Path) -> Result<crate::compile::Built, String> {
         crate::compile::project(folder, 240.0)
     }
 }
 
-/// `pins` are (name, position on the package).
+/// `pins` are (name, position on the package), `irqs` are (name on the screen, name in the .ioc file).
 #[derive(Clone, Debug, Default)]
 pub struct Chip {
     pub part: String,
     pub package: String,
     pub pins: Vec<(String, String)>,
+    pub irqs: Vec<(String, String)>,
 }
 
 pub struct Real {
@@ -214,16 +223,13 @@ pub struct Real {
     port: u16,
     token: String,
     line: Option<BufReader<TcpStream>>,
-    pub started_with: String,
+    version: String,
+    started: bool,
 }
 
 fn random_token() -> String {
     let part = || std::hash::RandomState::new().build_hasher().finish(); // seeded by the system for each process
     format!("{:016x}{:016x}", part(), part().rotate_left(17))
-}
-
-fn free_port() -> Result<u16, String> {
-    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
 }
 
 pub fn url(text: &str) -> String {
@@ -246,6 +252,12 @@ fn note() -> PathBuf {
     crate::setup::folder().join("helper.json")
 }
 
+/// The options of a new helper. It takes a free port and writes it into the note itself.
+fn agent() -> String {
+    let _ = fs::remove_file(note());
+    format!("port=0,token={},closed={},info={}", random_token(), url(&closed().to_string_lossy()), url(&note().to_string_lossy()))
+}
+
 /// CubeMX writes its token here when it is closed in the normal way.
 fn closed() -> PathBuf {
     crate::setup::folder().join("closed")
@@ -256,7 +268,16 @@ fn on_its_own(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        // Windows gives a new program every handle that is marked for it, also when it has others for its own output.
+        // Then the shell that waits for the end of our output waits until CubeMX is closed.
+        for ours in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+            unsafe { SetHandleInformation(ours, 1, 0) }; // 1: HANDLE_FLAG_INHERIT; it only fails on a handle that is none
+        }
         const DETACHED: u32 = 0x8 | 0x200; // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         const OUT_OF_JOB: u32 = 0x0100_0000; // some AI apps end everything that a command has started
         if let Ok(child) = cmd.creation_flags(DETACHED | OUT_OF_JOB).spawn() {
@@ -278,17 +299,17 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
 
 impl Real {
     pub fn new(mx: Mx) -> Real {
-        Real { mx, begun: Instant::now(), port: 0, token: String::new(), line: None, started_with: String::new() }
+        Real { mx, begun: Instant::now(), port: 0, token: String::new(), line: None, version: String::new(), started: false }
     }
 
     /// Reach a CubeMX that is running; false when there is none.
     pub fn connect(&mut self) -> Result<bool, String> {
         if self.read_note() {
-            return Ok(true);
+            // Java cannot load a second version of the helper into a running program
+            return if self.version == VERSION { Ok(true) } else { Err("CubeMX still has the helper of an older stm32mx in it. Ask the user to save and close CubeMX, then run the command again.".into()) };
         }
         let jar = helper()?;
-        let _ = fs::remove_file(note());
-        let agent = format!("port={},token={},closed={},info={}", free_port()?, random_token(), url(&closed().to_string_lossy()), url(&note().to_string_lossy()));
+        let agent = agent();
         let out = quiet(Command::new(self.mx.java()).args(["--add-modules", "jdk.attach", "-cp"]).arg(&jar).arg("Attach").arg(&jar).arg(agent)).output();
         let out = out.map_err(|e| format!("The Java of CubeMX could not be started: {e}"))?;
         if out.status.code() == Some(3) {
@@ -308,6 +329,7 @@ impl Real {
         let Some(at) = fs::read(note()).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) else { return false };
         self.port = at["port"].as_u64().unwrap_or(0) as u16;
         self.token = at["token"].as_str().unwrap_or("").into();
+        self.started = at["started"] == true;
         self.line = None;
         self.port > 0 && self.ping().is_some()
     }
@@ -315,8 +337,7 @@ impl Real {
     /// Start CubeMX with the helper in it and wait for its window.
     pub fn start(&mut self) -> Result<(), String> {
         let jar = helper()?;
-        (self.port, self.token, self.line) = (free_port()?, random_token(), None);
-        let agent = format!("-javaagent:{}=port={},token={},closed={},info=", jar.display(), self.port, self.token, url(&closed().to_string_lossy()));
+        let agent = format!("-javaagent:{}={}", jar.display(), agent());
         let mut child = on_its_own(Command::new(self.mx.java_window()).current_dir(&self.mx.dir).args(self.mx.flags()).arg(agent).arg("-cp").arg(&self.mx.exe).arg("com.st.microxplorer.maingui.STM32CubeMX"))
             .map_err(|e| format!("CubeMX could not be started: {e}"))?;
         let end = Instant::now() + Duration::from_secs(90);
@@ -324,8 +345,9 @@ impl Real {
             if let Some(code) = child.try_wait().ok().flatten() {
                 return Err(format!("CubeMX closed again right after the start ({code})."));
             }
-            if self.ping().is_some() && self.snap("", false).is_some_and(|s| s.main().is_some_and(|w| w.rect.width >= 400)) {
-                fs::write(note(), json!({"port": self.port, "token": self.token}).to_string()).map_err(|e| e.to_string())?;
+            if self.read_note() && self.snap("", false).is_some_and(|s| s.main().is_some_and(|w| w.rect.width >= 400)) {
+                fs::write(note(), json!({"port": self.port, "token": self.token, "started": true}).to_string()).map_err(|e| e.to_string())?;
+                self.started = true;
                 let _ = self.call("/window?large=1", 5.0);
                 std::thread::sleep(Duration::from_millis(500));
                 return Ok(());
@@ -379,7 +401,7 @@ impl Real {
 
     fn ping(&mut self) -> Option<Value> {
         let v: Value = serde_json::from_slice(&self.get("/ping", 1.0)?).ok()?;
-        self.started_with = v["started_with"].as_str().unwrap_or("").into();
+        self.version = v["version"].as_str().unwrap_or("").into();
         Some(v)
     }
 
@@ -467,6 +489,14 @@ impl World for Real {
         self.ping().and_then(|v| v["user_ms"].as_f64()).map_or(1e9, |ms| ms / 1000.0)
     }
 
+    fn silent(&mut self) -> f64 {
+        self.ping().and_then(|v| v["silent_ms"].as_f64()).map_or(0.0, |ms| ms / 1000.0)
+    }
+
+    fn only_ours(&mut self) -> bool {
+        self.started && self.ping().is_some_and(|v| v["touched"] == false)
+    }
+
     fn sign(&mut self, text: &str, asks: bool, seconds: u32) {
         let _ = self.get(&format!("/sign?text={}&asks={}&seconds={seconds}", url(text), asks as u8), 1.0);
     }
@@ -486,7 +516,13 @@ impl World for Real {
         let tags = || chip.split('<');
         let package = tags().find(|t| t.starts_with("Mcu ")).and_then(|t| of(t, "Package")).unwrap_or_default();
         let pins = tags().filter(|t| t.starts_with("Pin ")).filter_map(|t| Some((of(t, "Name")?, of(t, "Position")?))).collect();
-        Ok(Chip { part: part.into(), package, pins })
+        let mut irqs = vec![];
+        for ip in tags().filter(|t| t.starts_with("IP ")) {
+            let (Some(name), Some(version)) = (of(ip, "Name").filter(|n| n.starts_with("NVIC")), of(ip, "Version")) else { continue };
+            let table = read(&format!("IP/{name}-{version}_Modes.xml"))?;
+            irqs.extend(table.split('<').filter_map(|t| Some((of(t, "Comment")?, of(t, "Value")?.split_once("_IRQn")?.0.to_string() + "_IRQn"))));
+        }
+        Ok(Chip { part: part.into(), package, pins, irqs })
     }
 
     fn restart(&mut self) -> Result<(), String> {
@@ -505,6 +541,13 @@ impl World for Real {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::{Ioc, not_in_file, parse_plan};
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_program_and_the_helper_have_the_same_version() {
+        assert!(include_str!("java/MxHelper.java").contains(&format!("\\\"version\\\":\\\"{VERSION}\\\"")));
+    }
 
     #[test]
     fn an_answer_of_the_helper_is_read_and_sorted() {
@@ -526,5 +569,37 @@ mod tests {
         assert!(s.dialogs().len() == 1 && s.main().is_none());
         let asked = server.join().unwrap();
         assert!(asked.contains("X-Token: t") && asked.contains("window_title=New%20Project%20from%20a%20MCU%2FMPU "));
+    }
+
+    /// Every interrupt that ST names for a chip must be found in a file that has only this one, and in no other.
+    #[test]
+    fn the_interrupts_of_a_chip_are_known_by_both_names() {
+        let Ok(mx) = Mx::find() else { return }; // needs the files of a CubeMX
+        let real = Real::new(mx);
+        for part in ["STM32F429ZITx", "STM32U575ZITxQ", "STM32H745ZITx", "STM32G071RBTx", "STM32WB55RGVx"] {
+            let irqs = real.chip(part).unwrap().irqs;
+            assert!(irqs.len() > 20, "{part}: {}", irqs.len());
+            for (shown, key) in &irqs {
+                let step = &parse_plan(&format!("irq {shown}")).unwrap()[0];
+                let only = |key: &str| not_in_file(&Ioc::parse(&format!("NVIC.{key}=true\\:5\\:0")), step, &irqs);
+                assert_eq!(only(key), "", "{part}: {shown} {key}");
+                assert_ne!(only("None_IRQn"), "", "{part}: {shown}");
+            }
+        }
+    }
+
+    /// An AI app reads our answer through a pipe. It must close when we end, although CubeMX stays.
+    #[test]
+    #[allow(clippy::zombie_processes)]
+    fn a_program_that_stays_does_not_hold_our_output() {
+        if std::env::var_os("STM32MX_TEST_STAY").is_some() {
+            let stay = if cfg!(windows) { ["ping", "-n", "9", "127.0.0.1"].to_vec() } else { ["sleep", "8"].to_vec() };
+            on_its_own(Command::new(stay[0]).args(&stay[1..])).unwrap();
+            return;
+        }
+        let begun = Instant::now();
+        let me = ["--exact", "mx::tests::a_program_that_stays_does_not_hold_our_output"];
+        let out = Command::new(std::env::current_exe().unwrap()).args(me).env("STM32MX_TEST_STAY", "1").output().unwrap();
+        assert!(out.status.success() && begun.elapsed().as_secs() < 5, "{:?} {out:?}", begun.elapsed());
     }
 }

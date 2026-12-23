@@ -52,7 +52,14 @@ struct Fake {
     lose: Vec<&'static str>,
     crash_at: Vec<usize>,
     health: Option<Health>,
+    silent: f64,
     closed_by_user: bool,
+    touched: bool,
+    unreadable: bool,
+    ask_to_save: Option<Dialog>,
+    bare: u32,
+    dead_clock: bool,
+    red_clock: bool,
     user_until: f64,
     lost_track: bool,
     signs: Vec<(String, bool)>,
@@ -110,9 +117,12 @@ impl Fake {
     fn elements(&self) -> Vec<El> {
         let mut out = vec![];
         if let Some((title, text, buttons)) = self.dialog() {
+            if self.bare > 0 && title.starts_with("TrustZone") {
+                return out;
+            }
             out.push(el("label", text, "", [700, 400, 300, 20]));
             out.extend(buttons.iter().enumerate().map(|(i, b)| el("push button", b, "", [700 + 100 * i as i32, 600, 90, 20])));
-            if ["Open", "Save Project As", "New Project"].contains(title) {
+            if [CHOOSER, "Save Project As", "New Project"].contains(title) {
                 out.push(el("text", if *title == "New Project" { "PN_search" } else { "" }, &self.typed, [700, 500, 300, 20]));
             }
             if *title == "New Project" && self.typed.starts_with("STM32") {
@@ -127,7 +137,10 @@ impl Fake {
         }
         out.push(el("push button", "GENERATE CODE", "", [1700, 60, 100, 20]));
         if self.tab == "Clock Configuration" {
-            let clock = |k: &str, new: &str| self.set.get(k).cloned().unwrap_or(new.into());
+            let mut issues = el("push button", "Resolve Clock Issues", "", [800, 170, 150, 20]);
+            issues.states.retain(|_| self.red_clock);
+            out.push(issues);
+            let clock = |k: &str, new: &str| if k == "hz" && self.dead_clock { "0".into() } else { self.set.get(k).cloned().unwrap_or(new.into()) };
             for (osc, y) in [("HSE", 350), ("LSE", 250)] {
                 out.extend([el("text", "", osc, [300, y, 40, 20]), el("text", osc, &clock(osc, if osc == "HSE" { "8" } else { "32.768" }), [200, y, 60, 20])]);
             }
@@ -142,6 +155,13 @@ impl Fake {
                 out.extend([el("label", name, "", [x, 300, 90, 16]), el(role, name, if self.focus == name { &self.typed } else { &value }, [x, 320, 60, 16])]);
             }
             return out;
+        }
+        if self.tab == "Project Manager" && !self.file.is_empty() {
+            let folder = Path::new(&self.file).parent().unwrap();
+            for (i, (name, value)) in [("Project Location", folder.parent().unwrap()), ("Toolchain Folder Location", folder)].into_iter().enumerate() {
+                out.push(El { items: vec!["EWARM".into(), "CMake".into()], ..el("combo box", "", "CMake", [600, 400, 200, 20]) });
+                out.extend([el("label", name, "", [300, 200 + 50 * i as i32, 100, 20]), el("text", name, &value.to_string_lossy(), [600, 200 + 50 * i as i32, 400, 20])]);
+            }
         }
         if self.tab != "Pinout & Configuration" {
             return out;
@@ -191,7 +211,9 @@ impl Fake {
         let (title, ..) = self.dialogs.pop_front().unwrap();
         self.pressed.push(format!("{title}: {button}"));
         if title == "New Project" {
+            let trustzone: Option<Dialog> = (self.bare > 0).then_some(("TrustZone feature available", "Do you want to create a new project :", &["No", "Yes"]));
             *self = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), set: BTreeMap::new(), file: String::new(), page: "SYS".into(), lost_track: false, ..std::mem::take(self) };
+            self.dialogs.extend(trustzone);
         }
     }
 
@@ -207,12 +229,16 @@ impl Fake {
         match e.role.as_str() {
             "push button" if self.dialog().is_some() => self.press(&e.name),
             "push button" => self.dialogs.extend(self.after_generate.drain(..)),
-            "page tab" => self.tab = e.name,
+            "page tab" => {
+                self.red_clock &= self.tab == e.name || !e.name.starts_with("Clock");
+                self.tab = e.name;
+            }
             "text" => (self.focus, self.fresh) = (if e.name.is_empty() { "field".into() } else { e.name }, false),
             "combo box" if e.name == "FindPeripheralComboBox" => self.focus = if x < 194 { "search".into() } else { String::new() },
             "combo box" => self.list = e.name,
             "radio button" => {
                 let src = if e.rect.y < 350 { "HSI" } else { "PLLCLK" };
+                self.dead_clock &= self.set.get("mux").is_some_and(|m| m == src);
                 self.set.insert("mux".into(), src.into());
             }
             "check box" => {
@@ -238,7 +264,7 @@ impl Fake {
     fn enter(&mut self) {
         let typed = self.typed.clone();
         match self.dialog().map(|d| d.0) {
-            Some("Open") => {
+            Some(CHOOSER) => {
                 self.dialogs.pop_front();
                 self.load(&typed);
             }
@@ -276,7 +302,8 @@ impl World for Fake {
     }
     fn snap(&mut self, _title: &str, tables: bool) -> Option<Snap> {
         self.t += 0.01;
-        if self.health.is_some() {
+        self.bare = self.bare.saturating_sub(self.dialog().is_some_and(|d| d.0.starts_with("TrustZone")) as u32);
+        if self.health.is_some() || self.unreadable {
             return None;
         }
         let win = |title: &str, is_dialog| Win { title: title.into(), is_dialog, is_popup: false, rect: Rect { x: 0, y: 0, width: 1920, height: 1080 } };
@@ -331,7 +358,10 @@ impl World for Fake {
                 "ctrl+s" if self.file.is_empty() => (self.typed, _) = (String::new(), self.dialogs.push_back(("Save Project As", "Folder", &["Save"]))),
                 "ctrl+s" => self.save(),
                 "ctrl+n" => (self.typed, _) = (String::new(), self.dialogs.push_back(("New Project", "", &["Start Project"]))),
-                "ctrl+l" => (self.typed, _) = (String::new(), self.dialogs.push_back(("Open", "File", &["Open"]))),
+                "ctrl+l" => {
+                    self.dialogs.extend(self.ask_to_save.take());
+                    (self.typed, _) = (String::new(), self.dialogs.push_back((CHOOSER, "File", &["Open", "Cancel"])));
+                }
                 _ => {}
             },
         }
@@ -340,12 +370,18 @@ impl World for Fake {
     fn picture(&mut self) -> Option<Picture> {
         Some(Picture { w: 1920, h: 1080, rgb: vec![255; 1920 * 1080 * 3] })
     }
+    fn silent(&mut self) -> f64 {
+        self.silent
+    }
     fn health(&mut self) -> Health {
         self.t += 0.1;
         self.health.unwrap_or(Health::Fine)
     }
     fn user_idle(&mut self) -> f64 {
         if self.t < self.user_until { 0.0 } else { 1e9 }
+    }
+    fn only_ours(&mut self) -> bool {
+        !self.touched
     }
     fn sign(&mut self, text: &str, asks: bool, _: u32) {
         self.signs.push((text.into(), asks));
@@ -560,9 +596,10 @@ fn a_dialog_goes_to_the_user_and_practice_solves_the_supply_warning() {
     let mut r = Runner::new(&mut w, std::mem::take(&mut s));
     assert!(r.answered(&ask, "Yes", "relayed", "go on").is_ok());
     let mut s = r.s;
-    w.after_generate = vec![SMPS, DONE_MESSAGE]; // the step is done again, and the same warning comes again
+    w.dialogs.push_back(DONE_MESSAGE); // CubeMX goes on by itself after the answer
+    w.after_generate = vec![SMPS];
     let v = send(&mut w, &mut s, "continue");
-    assert!(v["status"] == "applied" && v["build"]["ok"] == true && w.pressed.iter().filter(|p| p.ends_with(": Yes")).count() == 2, "{v:#}");
+    assert!(v["status"] == "applied" && v["build"]["ok"] == true && w.after_generate.len() == 1, "the button must not be pressed again: {v:#}");
     assert!(std::fs::read_to_string(own.0.join("work/a/.stm32cubemx_decisions.json")).unwrap().contains("\"relayed\""));
 
     let (mut w, mut s) = (Fake::new(), Session::default());
@@ -617,7 +654,8 @@ fn pink_is_the_error_colour_only() {
 fn pins_are_found_on_a_package_with_four_sides_only() {
     let chip = |package: &str| Chip { package: package.into(), ..Default::default() };
     let at = |p: &str| pin_place(&chip("LQFP48"), p, [0.0, 0.0, 155.0, 155.0]).ok().unwrap();
-    assert!(at("1").0 < 10 && at("13").1 > 145 && at("25").0 > 145 && at("37").1 < 10); // a pin on each side, against the clock
+    assert!(at("1").cx() < 10 && at("13").cy() > 145 && at("25").cx() > 145 && at("37").cy() < 10); // a pin on each side, against the clock
+    assert!(at("1").right() < 18 && at("1").bottom() < at("2").y && at("13").right() < at("14").x); // and none reaches into the next
     assert!(pin_place(&chip("UFBGA100"), "A1", [0.0; 4]).is_err());
 }
 
@@ -643,4 +681,371 @@ fn paths_are_understood_as_any_shell_writes_them() {
         assert_eq!([full("/c/work/a.ioc"), full("/mnt/d/a.ioc"), full("\"C:\\work\\a.ioc\"")], ["C:/work/a.ioc", "D:/a.ioc", "C:/work/a.ioc"]);
     }
     assert!(full("~/a.ioc").ends_with("/a.ioc") && !full("~/a.ioc").contains('~'));
+}
+
+#[test]
+fn the_rest_of_a_plan_never_lands_in_a_project_that_the_user_has_opened() {
+    let own = own_folder();
+    let mine = own.0.join("mine/mine.ioc").to_string_lossy().replace('\\', "/");
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.file = mine.clone();
+    w.save();
+    let save = format!("save {}", own.0.join("a/a.ioc").display());
+    send(&mut w, &mut s, &format!("{PLAN}\n{save}"));
+    s.all = parse_plan("SPI1: Data Size=8").unwrap();
+    s.rest = Some((s.all.clone(), String::new())); // stopped here
+    w.load(&mine);
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "applied" && w.file.ends_with("a/a.ioc") && w.get("SPI1", "Data Size") == "8", "{v:#}");
+    assert!(w.disk[&mine].is_empty());
+    w.load(&mine);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=4"); // a new plan is meant for what is open, and it is not ours
+    assert!(v["status"] == "applied" && !s.ours && s.ioc == mine && w.file == mine, "{v:#}");
+}
+
+/// The user's own project, with its file on the disk.
+fn mine(w: &mut Fake, own: &Path, name: &str) -> String {
+    let file = own.join(name).to_string_lossy().replace('\\', "/");
+    (w.file, w.set) = (file.clone(), BTreeMap::from([("SPI1.Data Size".to_string(), "4".to_string())]));
+    w.save();
+    file
+}
+
+/// `n` steps are left when a command ends.
+fn stop_before(s: &mut Session, plan: &str) {
+    s.all = parse_plan(plan).unwrap();
+    for x in &mut s.all {
+        x.id = s.ids + 1;
+        s.ids += 1;
+    }
+    s.rest = Some((s.all.clone(), String::new()));
+}
+
+#[test]
+fn a_save_under_another_name_does_not_touch_the_open_project() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let file = mine(&mut w, &own.0, "prod/motor/motor.ioc");
+    w.set.insert("SPI1.Data Size".into(), "5".into()); // changed, not saved
+    for to in ["demo/demo.ioc", "other/motor/motor.ioc"] {
+        let v = send(&mut w, &mut s, &format!("save {}", own.0.join(to).display()));
+        assert!(v["not_done"].to_string().contains("Nothing was saved") && w.disk[&file]["SPI1.Data Size"] == "4" && w.disk.len() == 1, "{to}: {v:#}");
+    }
+    let v = send(&mut w, &mut s, &format!("save {file}"));
+    assert!(v["status"] == "applied" && w.disk[&file]["SPI1.Data Size"] == "5", "{v:#}");
+}
+
+#[test]
+fn two_projects_with_the_same_file_name_are_not_mixed_up() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let theirs = mine(&mut w, &own.0, "prod/a/a.ioc");
+    let ours = own.0.join("practice/a/a.ioc").to_string_lossy().replace('\\', "/");
+    w = Fake { disk: w.disk, ..Fake::new() };
+    send(&mut w, &mut s, &format!("practice on\n{PLAN}\nsave {ours}"));
+    assert!(s.practice && s.ours && s.ioc == ours);
+    // a plan on its way goes back to its own project
+    stop_before(&mut s, "SPI1: Data Size=8");
+    w.load(&theirs);
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "applied" && w.file == ours && w.get("SPI1", "Data Size") == "8", "{v:#}");
+    // a new plan is for the open one, which gets its copy and no practice answers
+    w.load(&theirs);
+    w.after_generate = vec![("Clock Wizard", "Something to solve", &["Cancel", "OK"])];
+    let v = send(&mut w, &mut s, "SPI1: Data Size=16\ngenerate");
+    assert_eq!((&w.file, s.ours, &s.ioc, &s.backed_up), (&theirs, false, &theirs, &vec![theirs.clone()]), "{v:#}");
+    assert!(v["status"] == "needs_user_decision" && session::check_answer(&s, "Cancel", "").is_err(), "{v:#}");
+}
+
+#[test]
+fn without_a_copy_nothing_is_changed() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let long = "x".repeat(235); // the name of the copy gets too long for the disk
+    let file = own.0.join(format!("{long}.ioc"));
+    if std::fs::write(&file, "Mcu.Family=STM32F4\n").is_err() {
+        return; // this disk does not take such a name at all
+    }
+    w.load(&file.to_string_lossy());
+    let v = send(&mut w, &mut s, "SPI1: Data Size=16");
+    assert!(v["error"].as_str().unwrap().contains("nothing was changed") && w.get("SPI1", "Data Size") == "8", "{v:#}");
+}
+
+#[test]
+fn a_hanging_cubemx_that_the_user_has_worked_in_is_not_ended_without_asking() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let save = format!("save {}", own.0.join("a/a.ioc").display());
+    send(&mut w, &mut s, &format!("{PLAN}\n{save}"));
+    (w.health, w.touched) = (Some(Health::Stuck), true);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=8");
+    assert!(v["status"] == "needs_user_decision" && w.starts == 1, "{v:#}");
+    s.pending = None;
+    w.touched = false;
+    let v = send(&mut w, &mut s, "SPI1: Data Size=8");
+    assert!(v["status"] == "applied" && w.starts == 2 && w.get("SPI1", "Data Size") == "8", "{v:#}");
+}
+
+#[test]
+fn a_window_that_cannot_be_read_does_not_hold_the_command_for_ever() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    (w.unreadable, w.touched) = (true, true);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=8");
+    assert!(v["status"] == "needs_user_decision" && w.t < 2.0 * PATIENCE, "{v:#}");
+}
+
+#[test]
+fn a_crash_while_the_next_project_is_made_brings_nothing_of_the_last_one() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    send(&mut w, &mut s, "new STM32F429ZIT6\nPWR: Power Regulator=SMPS"); // not saved
+    w.crash_at = vec![w.acts + 2];
+    let v = send(&mut w, &mut s, &format!("new STM32F446RET6\nSPI1: Data Size=16\nsave {}", own.0.join("b/b.ioc").display()));
+    assert!(w.starts == 2 && !steps(&v).iter().any(|s| s.contains("Power Regulator")), "{v:#}");
+}
+
+#[test]
+fn unsaved_lines_survive_two_crashes() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    send(&mut w, &mut s, "new STM32F429ZIT6\nPWR: Power Regulator=SMPS");
+    w.crash_at = vec![w.acts + 1, w.acts + 9];
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nsave {}", own.0.join("b/b.ioc").display()));
+    assert!(v["status"] == "applied" && w.starts == 3 && w.get("PWR", "Power Regulator") == "SMPS" && w.get("SPI1", "Data Size") == "16", "{v:#}");
+}
+
+#[test]
+fn what_failed_is_still_said_after_continue() {
+    let own = own_folder();
+    let plan = format!("{PLAN}\nADC1: Ratio=3\nsave {}\nbuild", own.0.join("a/a.ioc").display());
+    // the time is up just after the line that fails
+    let cut = |tenths: i32| {
+        let mut w = Fake::new();
+        let mut r = Runner::new(&mut w, Session::default());
+        let done = r.run(&plan, tenths as f64 / 10.0);
+        let v = r.answer(done, 1.0);
+        let s = r.s;
+        (v["next"].to_string().contains("run continue") && v["not_done"].to_string().contains("Ratio")).then_some((w, s))
+    };
+    let (mut w, mut s) = (5..300).find_map(cut).unwrap();
+    w.after_generate = vec![DONE_MESSAGE];
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "not_applied" && v["not_done"].as_array().unwrap().len() == 1 && v["build"]["ok"] == true, "{v:#}");
+}
+
+#[test]
+fn old_code_is_never_compiled_after_a_failed_generation() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let wrong = ("Warning", "These peripherals still have some not configured or wrong parameter values:<br>[Clock, RCC] Do you still want to generate code ?", &["Yes", "No"][..]);
+    w.after_generate = vec![(wrong.0, wrong.1, &["Yes", "No"])];
+    send(&mut w, &mut s, &format!("{PLAN}\nsave {}\ngenerate", own.0.join("a/a.ioc").display()));
+    s.rest = Some((vec![Step { kind: "build".into(), line: "build".into(), ..Default::default() }], String::new())); // the time was up here
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["not_done"].to_string().contains("Not compiled") && v.get("build").is_none(), "{v:#}");
+}
+
+#[test]
+fn a_question_about_the_code_is_asked_once() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let missing: Dialog = ("Firmware", "The firmware package is missing. Download it now?", &["Yes", "No"]);
+    w.after_generate = vec![missing];
+    let v = send(&mut w, &mut s, &format!("{PLAN}\nsave {}\nbuild", own.0.join("a/a.ioc").display()));
+    assert_eq!(v["status"], "needs_user_decision", "{v:#}");
+    let ask = s.pending.clone().unwrap();
+    let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+    assert!(r.answered(&ask, "No", "relayed", "no").is_ok());
+    let mut s = r.s;
+    w.after_generate = vec![missing];
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("after the answer") && v["not_done"].to_string().contains("Not compiled"), "{v:#}");
+}
+
+#[test]
+fn an_answer_is_only_for_the_question_that_the_user_saw() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.after_generate = vec![SMPS];
+    send(&mut w, &mut s, &format!("{PLAN}\nsave {}\ngenerate", own.0.join("a/a.ioc").display()));
+    let ask = s.pending.clone().unwrap();
+    w.dialogs = VecDeque::from([("Warning: Power", "All pins will be reset. Do you want to continue?", &["Yes", "No"][..])].map(|(t, x, _)| -> Dialog { (t, x, &["Yes", "No"]) }));
+    let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+    assert!(matches!(r.answered(&ask, "Yes", "relayed", "yes"), Err(Stop::Ask)) && r.s.pending.as_ref().unwrap().evidence.contains("reset"));
+    assert!(!w.pressed.iter().any(|p| p.ends_with(": Yes")));
+}
+
+#[test]
+fn opening_goes_on_after_the_question_about_the_old_project() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let next = mine(&mut w, &own.0, "next/next.ioc");
+    mine(&mut w, &own.0, "old/old.ioc");
+    w.ask_to_save = Some(("Question", "old.ioc has been modified. Would you like to save it?", &["Yes", "No"]));
+    let v = send(&mut w, &mut s, &format!("open {next}\nSPI1: Data Size=8"));
+    assert_eq!(v["status"], "needs_user_decision", "{v:#}");
+    let ask = s.pending.clone().unwrap();
+    let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+    assert!(r.answered(&ask, "No", "relayed", "no").is_ok());
+    let mut s = r.s;
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "applied" && w.file == next && w.get("SPI1", "Data Size") == "8" && w.dialogs.is_empty(), "{v:#}");
+}
+
+#[test]
+fn practice_answers_nothing_about_a_project_of_the_user() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let theirs = mine(&mut w, &own.0, "work/myboard/myboard.ioc");
+    w.ask_to_save = Some(("Question", "myboard.ioc has been modified would you like to save it?", &["Yes", "No"]));
+    let ours = mine(&mut w, &own.0, "practice/x/x.ioc");
+    w.load(&theirs);
+    let v = send(&mut w, &mut s, &format!("practice on\nopen {ours}\nsave {ours}"));
+    assert!(v["status"] == "needs_user_decision" && session::check_answer(&s, "Yes", "").is_err() && w.pressed.is_empty(), "{v:#}");
+}
+
+#[test]
+fn a_new_project_that_stopped_at_a_question_is_ours_afterwards() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let old = mine(&mut w, &own.0, "old/old.ioc");
+    send(&mut w, &mut s, &format!("open {old}\nSPI1: Data Size=8"));
+    // as after an answered TrustZone question: the new project is there, but the step had not come to its end
+    stop_before(&mut s, "SPI1: Data Size=16");
+    let new = parse_plan("new STM32F429ZIT6").unwrap();
+    s.rest = Some(([new, s.all.clone()].concat(), String::new()));
+    s.untitled = w.title.clone();
+    w = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), disk: w.disk, ..Fake::new() };
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "applied" && s.ours && s.begun.is_some() && s.ioc.is_empty() && w.get("SPI1", "Data Size") == "16", "{v:#}");
+}
+
+#[test]
+fn a_word_that_is_neither_on_nor_off_is_not_off() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    for (line, why) in [("new STM32F429ZIT6; mpu=perhaps", "mpu"), ("new STM32F429ZIT6; trustzone=onn", "trustzone")] {
+        let v = send(&mut w, &mut s, line);
+        assert!(v.to_string().contains(&format!("'{why}' is a tick box")) && w.acts == 0, "{v:#}");
+    }
+    let v = send(&mut w, &mut s, "practice off");
+    assert!(v["status"] == "applied" && !s.practice, "{v:#}");
+}
+
+#[test]
+fn the_chip_is_compared_to_the_last_letter() {
+    let known = |n: &str| ["STM32U575ZITxQ", "STM32U575ZITx", "STM32F429ZITx"].contains(&n);
+    for (shown, part, same) in [
+        ("STM32F429ZITx", "STM32F429ZIT6", true),
+        ("STM32F429ZITx", "STM32F429ZIT6TR", true),
+        ("STM32F429ZITx", "STM32F429ZIT6E", true),
+        ("STM32F429ZITx", "STM32F429ZGT6", false),
+        ("STM32F429ZITx", "STM32F429ZIY6", false),
+        ("STM32U575ZITxQ", "STM32U575ZIT6Q", true),
+        ("STM32U575ZITx", "STM32U575ZIT6Q", false),
+        ("STM32U575ZITxQ", "STM32U575ZIT6", false),
+        ("", "STM32U575ZIT6", false),
+    ] {
+        // the grade stands where the x is, so the rest begins after it
+        assert_eq!(is_chip(shown, part, known), same, "{shown} {part}");
+    }
+}
+
+#[test]
+fn the_message_that_the_code_is_there_is_not_mixed_up() {
+    let close = ["Open Folder".to_string(), "Close".into()];
+    assert!(generated("code generation | the code is successfully generated under c:/failsafe/x", &close));
+    assert!(!generated("code generation | code generation failed: disk full", &close));
+}
+
+#[test]
+fn a_question_whose_buttons_come_late_is_answered_by_the_plan() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.bare = 4;
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6; trustzone=off");
+    assert!(v["status"] == "applied" && w.pressed.contains(&"TrustZone feature available: No".into()), "{v:#}");
+}
+
+#[test]
+fn a_clock_that_shows_nothing_behind_the_right_source_is_woken_up() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    send(&mut w, &mut s, "new STM32F429ZIT6\nclock hclk=84");
+    w.dead_clock = true;
+    let v = send(&mut w, &mut s, "clock hclk=84");
+    assert!(v["status"] == "applied" && !w.dead_clock && w.set["mux"] == "PLLCLK" && w.set["hz"] == "84", "{v:#}");
+    assert!(lost_track("HCLK is 0 instead of 160.") && !lost_track("HCLK is 80 instead of 160."));
+}
+
+#[test]
+fn an_old_red_mark_on_the_clock_page_is_gone_when_the_page_opens_again() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    send(&mut w, &mut s, "new STM32F429ZIT6\nclock hclk=84");
+    w.red_clock = true;
+    let v = send(&mut w, &mut s, "clock hclk=84");
+    assert!(v["status"] == "applied" && !w.red_clock && !v.to_string().contains("first_try"), "{v:#}");
+}
+
+#[test]
+fn a_plan_with_another_file_does_not_go_on_in_the_project_of_the_plan_before() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let plan = |name: &str| format!("new STM32F429ZIT6\nSPI1: Data Size=16\nsave {}/{name}/{name}.ioc", own.0.display());
+    send(&mut w, &mut s, "new STM32F429ZIT6");
+    s.begun_for = format!("{}/a/a.ioc", own.0.display()); // the plan for a.ioc stopped before its save line
+    let made = |w: &Fake| w.pressed.iter().filter(|p| p.starts_with("New Project")).count();
+    let before = (s.clone(), w.title.clone());
+    send(&mut w, &mut s, &plan("a"));
+    assert_eq!(made(&w), 1, "{:?}", w.pressed);
+    (s, w.title, w.file) = (before.0, before.1, String::new());
+    let v = send(&mut w, &mut s, &plan("b"));
+    assert!(v["status"] == "applied" && made(&w) == 2, "{:?} {v:#}", w.pressed);
+}
+
+#[test]
+fn a_plan_that_ran_out_of_time_does_not_look_done() {
+    let _own = own_folder();
+    let mut w = Fake::new();
+    let mut r = Runner::new(&mut w, Session::default());
+    let done = r.run("new STM32F429ZIT6\nSPI1: Data Size=16", 0.0);
+    let v = r.answer(done, 1.0);
+    assert!(v["status"] == "not_finished" && v["next"].as_str().unwrap().contains("run continue"), "{v:#}");
+}
+
+#[test]
+fn a_row_below_the_box_of_a_pin_list_is_scrolled_to() {
+    // as seen on a screen of 1280x720: 22 rows, 8 of them in the box
+    assert_eq!(list_row(3, 22, 144), (0, 63));
+    assert_eq!(list_row(7, 22, 144), (0, 135));
+    assert_eq!(list_row(18, 22, 144), (7, 18 * 18 + 9 - 210));
+    assert_eq!(list_row(21, 22, 144), (9, 135)); // the end comes before the last step is done
+    for (count, view) in [(22, 144), (30, 100), (5, 400)] {
+        assert!((0..count).map(|i| list_row(i, count, view).1).all(|y| (9..=view.max(18 * count) - 9).contains(&y) && (view > 18 * count || y <= view - 9)));
+    }
+}
+
+#[test]
+fn a_practice_choice_is_written_to_the_project_it_is_about() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let next = mine(&mut w, &own.0, "practice/next/next.ioc");
+    let old = mine(&mut w, &own.0, "practice/old/old.ioc");
+    w.ask_to_save = Some(("Question", "old.ioc has been modified would you like to save it?", &["Yes", "No"]));
+    let v = send(&mut w, &mut s, &format!("practice on\nopen {next}\nsave {next}"));
+    let log = |ioc: &str| std::fs::read_to_string(Path::new(ioc).with_file_name(".stm32cubemx_decisions.json")).unwrap_or_default();
+    assert!(v["status"] == "applied" && v.to_string().contains("practice choice of the AI") && w.pressed == ["Question: Yes"], "{v:#}");
+    assert!(log(&old).contains("ai_practice") && !log(&old).contains("relayed") && log(&next).is_empty());
+}
+
+#[test]
+fn a_hang_is_counted_from_its_begin_and_not_from_the_begin_of_the_command() {
+    let _own = own_folder();
+    for (silent, at_once) in [(0.0, false), (500.0, true)] {
+        let mut w = Fake { health: Some(Health::Stuck), silent, touched: true, ..Fake::new() };
+        let v = send(&mut w, &mut Session::default(), "SPI1: Data Size=8");
+        assert!(v["status"] == "needs_user_decision" && (w.t < 10.0) == at_once, "{silent} {} {v:#}", w.t);
+    }
 }

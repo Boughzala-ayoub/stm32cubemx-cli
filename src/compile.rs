@@ -36,12 +36,12 @@ pub fn findings(output: &str, root: &str) -> Vec<Finding> {
     let root = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
     let (mut out, mut seen, mut linker) = (vec![], BTreeSet::new(), String::new());
     for text in output.lines().map(str::trim) {
-        let mut f = if let Some(hit) = crate::re!(r"(?:^|[:\s])(?:fatal )?(error|warning): (.+)$").captures(text) {
+        let mut f = if let Some(hit) = crate::re!(r"(?i)(?:^|[:\s])(?:fatal )?(error|warning): (.+)$").captures(text) {
             let at = crate::re!(r"^((?:[A-Za-z]:)?[^:]+):(\d+):").captures(text).map_or(String::new(), |m| {
                 let file = m[1].replace('\\', "/");
                 format!("{}:{}", file.strip_prefix(&root).unwrap_or(&file), &m[2])
             });
-            Finding { kind: if &hit[1] == "error" { "error" } else { "warning" }, at, what: hit[2].trim().into() }
+            Finding { kind: if hit[1].eq_ignore_ascii_case("error") { "error" } else { "warning" }, at, what: hit[2].trim().into() }
         } else if crate::re!(r"undefined reference to|will not fit in region|region `?\w+'? overflowed|multiple definition of|CMake (?:Error|Warning)").is_match(text) {
             let what: String = text.chars().skip(text.chars().count().saturating_sub(300)).collect();
             Finding { kind: if text.contains("CMake Warning") { "warning" } else { "error" }, at: String::new(), what }
@@ -91,7 +91,8 @@ fn fit_linker_scripts(folder: &Path, version: &str) -> Vec<String> {
     let mut changed = vec![];
     for ld in files(folder).into_iter().filter(|p| p.extension().is_some_and(|e| e == "ld")) {
         let Ok(text) = fs::read(&ld).map(|raw| String::from_utf8_lossy(&raw).into_owned()) else { continue };
-        let fixed = crate::re!(r"(?m)^(\s*\.\w[\w.]*\s*)\(READONLY\)(\s*:)").replace_all(&text, "$1$2");
+        // only the lines on which ST itself says so
+        let fixed = crate::re!(r#"(?m)^(\s*\.\w[\w.]*\s*)\(READONLY\)(\s*:[^\r\n]*READONLY\W+keyword is only supported in GCC\s?11)"#).replace_all(&text, "$1$2");
         if fixed != text && fs::write(&ld, fixed.as_bytes()).is_ok() {
             changed.push(format!("{}: (READONLY) removed, because GCC {version} does not know it", short(&ld, folder)));
         }
@@ -231,6 +232,8 @@ CMake Warning at CMakeLists.txt:3 (message):
             assert!(said.contains(part), "{part}: {said}");
         }
         assert_eq!(got.len(), 7);
+        let shouted = findings("C:/p/x/startup.s: Assembler messages:\nC:/p/x/startup.s:10: Warning: section attributes ignored\nC:/p/x/startup.s:12: Error: bad instruction\n", "C:/p/x");
+        assert_eq!(shouted.iter().map(|f| (f.kind, f.at.as_str())).collect::<Vec<_>>(), [("error", "startup.s:12"), ("warning", "startup.s:10")]);
         assert!(findings("[1/2] Building C object a.c.obj\n[2/2] Linking C executable a.elf\n", "").is_empty());
     }
 
@@ -245,7 +248,7 @@ CMake Warning at CMakeLists.txt:3 (message):
         let d = dir("ld");
         fs::create_dir_all(d.join("Secure")).unwrap();
         let ld = d.join("Secure/F.ld");
-        let text = "  .ARM.extab (READONLY) : /* The READONLY keyword is only supported in GCC11 and later */\r\n  .bss (NOLOAD) :\r\n";
+        let text = "  .ARM.extab (READONLY) : /* The READONLY keyword is only supported in GCC11 and later */\r\n  .bss (NOLOAD) :\r\n  .mine (READONLY) :\r\n";
         fs::write(&ld, text).unwrap();
         assert!(fit_linker_scripts(&d, "13.3.1").is_empty() && fs::read_to_string(&ld).unwrap() == text);
         assert_eq!(fit_linker_scripts(&d, "10.3.1").len(), 1);

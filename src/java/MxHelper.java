@@ -58,6 +58,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.instrument.Instrumentation;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -106,7 +109,10 @@ public final class MxHelper {
 
     public static void agentmain(String agentArgs, Instrumentation inst) {
         openAwt(inst);
-        if (!STARTED.get()) stayBehind(0);
+        if (!STARTED.get()) {
+            stayBehind(0);
+            SwingUtilities.invokeLater(MxHelper::readyQueue);
+        }
         startFromArgs(agentArgs);
     }
 
@@ -132,6 +138,7 @@ public final class MxHelper {
             if (!(h.getSource() instanceof Window) || h.getChanged() != h.getSource()
                     || (h.getChangeFlags() & java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED) == 0) return;
             Window w = (Window) h.getSource();
+            if (!queueReady) SwingUtilities.invokeLater(MxHelper::readyQueue); // from the first window on
             if (System.nanoTime() < end || !signText.isEmpty()) {
                 if (w.isAutoRequestFocus() && quiet.add(w)) w.setAutoRequestFocus(false);
             } else if (quiet.remove(w)) {
@@ -281,9 +288,10 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.0\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.3\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
-                + ",\"started_with\":" + js(System.getProperty("sun.java.command", "")) + "}";
+                + ",\"touched\":" + touched
+                + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
         sendJson(ex, 200, body);
     }
 
@@ -313,7 +321,7 @@ public final class MxHelper {
                     res.set("{\"ok\":true,\"focused\":null}");
                     return;
                 }
-                Rectangle r = physicalBounds(owner);
+                Rectangle r = screenBounds(owner);
                 if (r == null) {
                     res.set("{\"ok\":true,\"focused\":null}");
                     return;
@@ -340,29 +348,116 @@ public final class MxHelper {
     /** Our own events, to tell them from what the user does in the window. */
     private static final Set<AWTEvent> OURS = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     private static volatile long userNs = System.nanoTime() - 3_600_000_000_000L;
+    private static volatile boolean touched = false; // the user has worked in this CubeMX
     private static volatile long keepPopupNs = System.nanoTime();
-    private static boolean queueReady = false;
+    private static volatile boolean queueReady = false;
 
     private static final class Queue extends EventQueue {
         @Override
         protected void dispatchEvent(AWTEvent e) {
             int id = e.getID();
             if (!OURS.remove(e)) {
-                if (id == MouseEvent.MOUSE_PRESSED || id == MouseEvent.MOUSE_WHEEL || id == KeyEvent.KEY_PRESSED) {
+                if (id == MouseEvent.MOUSE_PRESSED || id == MouseEvent.MOUSE_DRAGGED || id == MouseEvent.MOUSE_WHEEL || id == KeyEvent.KEY_PRESSED) {
                     userNs = System.nanoTime();
+                    touched = true;
                 } else if (System.nanoTime() < keepPopupNs && e.getClass().getName().equals("sun.awt.UngrabEvent")) {
                     return; // the system closes a list at once when its window is not in front
                 }
             }
-            super.dispatchEvent(e);
+            ui = Thread.currentThread();
+            try {
+                super.dispatchEvent(e);
+            } catch (Error stopped) {
+                Thread other = writer;
+                if (other == null || !String.valueOf(stopped.getMessage()).contains("read lock")) throw stopped;
+                writer = null;
+                letGoOn(other);
+            }
         }
     }
 
     private static synchronized void readyQueue() {
         if (!queueReady) {
             Toolkit.getDefaultToolkit().getSystemEventQueue().push(new Queue());
+            aliveNs = System.nanoTime();
             queueReady = true;
+            Thread t = new Thread(MxHelper::watch, "stm32mx-helper-watch");
+            t.setDaemon(true);
+            t.start();
         }
+    }
+
+    /** The window thread, the thread that it was in the way of, and when the window last reacted. */
+    private static volatile Thread ui, writer;
+    private static volatile long aliveNs;
+    private static volatile int freed;
+
+    /**
+     * CubeMX changes text fields in a background thread while the window thread paints them. Now and then each waits for
+     * the other for ever; seen in 6.18 after a frequency was typed. The wait of the window thread can be interrupted: its
+     * painting stops with an error, the other thread goes on, and no work is lost.
+     */
+    private static void watch() {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        boolean[] beat = {true};
+        long last = -1;
+        while (true) {
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (beat[0]) {
+                beat[0] = false;
+                SwingUtilities.invokeLater(() -> {
+                    aliveNs = System.nanoTime();
+                    beat[0] = true;
+                });
+            }
+            Thread window = ui;
+            long now = -1;
+            if (window != null && window.getState() == Thread.State.WAITING && inDocument(window, "readLock")) {
+                ThreadInfo waits = threads.getThreadInfo(window.getId());
+                for (ThreadInfo other : threads.getThreadInfo(threads.getAllThreadIds())) {
+                    if (waits == null || other == null || other.getThreadState() != Thread.State.BLOCKED || other.getLockOwnerId() != window.getId()) continue;
+                    Thread t = byId(other.getThreadId());
+                    if (t == null || !inDocument(t, "")) continue;
+                    now = waits.getWaitedCount() + other.getBlockedCount();
+                    writer = t;
+                    break;
+                }
+            }
+            if (now >= 0 && now == last) { // neither has moved since the last look
+                window.interrupt();
+                freed++;
+                now = -1;
+            }
+            last = now;
+        }
+    }
+
+    private static Thread byId(long id) {
+        for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getId() == id) return t;
+        return null;
+    }
+
+    private static boolean inDocument(Thread t, String method) {
+        for (StackTraceElement at : t.getStackTrace()) {
+            if (at.getClassName().equals("javax.swing.text.AbstractDocument") && at.getMethodName().startsWith(method)) return true;
+        }
+        return false;
+    }
+
+    /** Not painting for a moment, so that the other thread gets through and the two do not meet again at its next step. */
+    private static void letGoOn(Thread other) {
+        for (int i = 0; i < 1000 && inDocument(other, "") && other.getState() != Thread.State.WAITING; i++) {
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        for (Window w : Window.getWindows()) w.repaint();
     }
 
     private static boolean blocked(Window w) {
@@ -381,7 +476,7 @@ public final class MxHelper {
         int bestRank = 0;
         for (Window w : Window.getWindows()) {
             if (w == null || !w.isShowing()) continue;
-            Rectangle b = physicalBounds(w);
+            Rectangle b = screenBounds(w);
             if (b == null || !b.contains(px, py)) continue;
             int rank = isPopupWindow(w) ? 4 : blocked(w) ? 1 : w instanceof Dialog ? 3 : 2;
             if (rank >= bestRank) {
@@ -398,10 +493,8 @@ public final class MxHelper {
     }
 
     private static void mouse(Window w, int id, int px, int py, int down, int count, int button) {
-        double[] sc = getScale(w);
-        Point o = physicalOrigin(w);
-        int x = (int) Math.floor((px - o.x) / sc[0]);
-        int y = (int) Math.floor((py - o.y) / sc[1]);
+        Point o = w.getLocationOnScreen();
+        int x = px - o.x, y = py - o.y;
         boolean menu = button == MouseEvent.BUTTON3 && id == MouseEvent.MOUSE_RELEASED;
         post(new MouseEvent(w, id, System.currentTimeMillis(), down, x, y, count, menu, button));
     }
@@ -426,7 +519,7 @@ public final class MxHelper {
         Window w = keyWindow();
         if ((c == null || SwingUtilities.getWindowAncestor(c) != w) && w != null) {
             c = w.getMostRecentFocusOwner();
-            if (c == null || !c.isShowing()) c = w;
+            if (c == null || !c.isShowing() || c == w) c = w instanceof javax.swing.RootPaneContainer ? ((javax.swing.RootPaneContainer) w).getRootPane() : w;
         }
         return c;
     }
@@ -446,8 +539,7 @@ public final class MxHelper {
             int down = right ? InputEvent.BUTTON3_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK;
             Window w = windowAt(x, y);
             if (w == null) return "no window at this point";
-            double[] at = getScale(w);
-            clickedAt = new Point((int) ((x - physicalOrigin(w).x) / at[0]), (int) ((y - physicalOrigin(w).y) / at[1]));
+            clickedAt = new Point(x - w.getLocationOnScreen().x, y - w.getLocationOnScreen().y);
             clickedWindow = w;
             mouse(w, MouseEvent.MOUSE_MOVED, x, y, 0, 0, MouseEvent.NOBUTTON);
             for (int n = 1; n <= clicks; n++) {
@@ -480,9 +572,8 @@ public final class MxHelper {
             int px = parseInt(q.get("x"), -1), py = parseInt(q.get("y"), -1), ticks = parseInt(q.get("ticks"), 1);
             Window w = windowAt(px, py);
             if (w == null) return "no window at this point";
-            double[] sc = getScale(w);
-            Point o = physicalOrigin(w);
-            int x = (int) Math.floor((px - o.x) / sc[0]), y = (int) Math.floor((py - o.y) / sc[1]);
+            Point o = w.getLocationOnScreen();
+            int x = px - o.x, y = py - o.y;
             for (int i = 0; i < Math.abs(ticks); i++) {
                 post(new MouseWheelEvent(w, MouseEvent.MOUSE_WHEEL, System.currentTimeMillis(), 0, x, y, 0, false,
                         MouseWheelEvent.WHEEL_UNIT_SCROLL, 3, Integer.signum(ticks)));
@@ -537,6 +628,10 @@ public final class MxHelper {
                         } else {
                             return "unknown key " + k;
                         }
+                }
+                if (ch == 'a' && mods == InputEvent.CTRL_DOWN_MASK && keyTarget() instanceof JTextComponent) {
+                    ((JTextComponent) keyTarget()).selectAll(); // on macOS these keys mean something else in a field
+                    return "";
                 }
                 key(KeyEvent.KEY_PRESSED, mods, code, ch);
                 if (ch != KeyEvent.CHAR_UNDEFINED && (mods & (InputEvent.CTRL_DOWN_MASK | InputEvent.ALT_DOWN_MASK)) == 0) {
@@ -652,21 +747,22 @@ public final class MxHelper {
         try {
             SwingUtilities.invokeAndWait(() -> {
                 Window w = keyWindow();
-                Rectangle b = w == null ? null : physicalBounds(w);
+                Rectangle b = w == null ? null : screenBounds(w);
                 if (b == null) return;
-                double[] sc = getScale(w);
                 BufferedImage img = new BufferedImage(b.width, b.height, BufferedImage.TYPE_INT_RGB);
                 signHidden = true;
-                for (Window v : Window.getWindows()) {
-                    Rectangle vb = v != null && v.isShowing() && (v == w || isPopupWindow(v)) ? physicalBounds(v) : null;
-                    if (vb == null) continue;
-                    Graphics2D g = img.createGraphics();
-                    g.translate(vb.x - b.x, vb.y - b.y);
-                    g.scale(sc[0], sc[1]);
-                    v.paint(g);
-                    g.dispose();
+                try {
+                    for (Window v : Window.getWindows()) {
+                        Rectangle vb = v != null && v.isShowing() && (v == w || isPopupWindow(v)) ? screenBounds(v) : null;
+                        if (vb == null) continue;
+                        Graphics2D g = img.createGraphics();
+                        g.translate(vb.x - b.x, vb.y - b.y);
+                        v.paint(g);
+                        g.dispose();
+                    }
+                } finally {
+                    signHidden = false;
                 }
-                signHidden = false;
                 res.set(img);
             });
             BufferedImage img = res.get();
@@ -728,30 +824,33 @@ public final class MxHelper {
     /** Run an action in the thread of the window, and answer when CubeMX has worked it off. */
     private static void act(HttpExchange ex, Action action) throws IOException {
         if (!checkAuth(ex)) return;
-        if (System.nanoTime() - userNs < 2_000_000_000L) { // the user works in this window: they go first
-            sendJson(ex, 200, "{\"ok\":false,\"error\":\"user\"}");
-            return;
-        }
         Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
-        AtomicReference<String> err = new AtomicReference<>("");
+        AtomicReference<String> err = new AtomicReference<>();
+        AtomicBoolean taken = new AtomicBoolean(); // by the window, or by us when it does not come to it
+        java.util.concurrent.CountDownLatch begun = new java.util.concurrent.CountDownLatch(1);
         try {
-            if (!drained(20)) {
-                sendJson(ex, 200, "{\"ok\":false,\"error\":\"CubeMX is busy\"}");
-                return;
-            }
-            keepPopupNs = System.nanoTime() + 10_000_000_000L;
-            SwingUtilities.invokeLater(MxHelper::readyQueue);
             SwingUtilities.invokeLater(() -> {
+                if (!taken.compareAndSet(false, true)) return; // too late: the caller was told that nothing happened
+                boolean user = System.nanoTime() - userNs < 2_000_000_000L; // they work in this window: they go first
+                if (user) err.set("user");
+                begun.countDown(); // a key that opens a dialog comes back only when the dialog is closed
+                if (user) return;
                 try {
+                    OURS.clear(); // moves that Java has merged never come out of the queue
+                    keepPopupNs = System.nanoTime() + 10_000_000_000L;
                     err.set(action.run(q));
                 } catch (Throwable t) {
                     err.set(String.valueOf(t));
                 }
             });
+            if (!begun.await(20, java.util.concurrent.TimeUnit.SECONDS) && taken.compareAndSet(false, true)) {
+                sendJson(ex, 200, "{\"ok\":false,\"error\":\"CubeMX is busy\"}");
+                return;
+            }
             // a click can start long work or open a dialog: then the caller looks for itself
             if (drained(3)) drained(3);
-            boolean ok = err.get().isEmpty();
-            sendJson(ex, 200, "{\"ok\":" + ok + ",\"error\":" + js(err.get()) + "}");
+            String why = err.get() == null ? "" : err.get();
+            sendJson(ex, 200, "{\"ok\":" + why.isEmpty() + ",\"error\":" + js(why) + "}");
         } catch (Throwable t) {
             sendJson(ex, 500, "{\"ok\":false,\"error\":" + js(String.valueOf(t)) + "}");
         }
@@ -922,17 +1021,14 @@ public final class MxHelper {
         for (int i = 0; i < showingWindows.size(); i++) {
             if (i > 0) sb.append(',');
             Window w = showingWindows.get(i);
-            Rectangle wr = physicalBounds(w);
-            double[] sc = getScale(w);
+            Rectangle wr = screenBounds(w);
             sb.append("{\"title\":").append(js(windowTitle(w)))
               .append(",\"class_name\":").append(js(w.getClass().getSimpleName()))
               .append(",\"is_dialog\":").append(w instanceof Dialog)
               .append(",\"is_popup\":").append(isPopupWindow(w))
               .append(",\"is_modal\":").append((w instanceof Dialog) && ((Dialog) w).isModal())
               .append(",\"is_active\":").append(w.isActive())
-              .append(",\"is_focused\":").append(w.isFocused())
-              .append(",\"scale_x\":").append(fmtNum(sc[0]))
-              .append(",\"scale_y\":").append(fmtNum(sc[1]));
+              .append(",\"is_focused\":").append(w.isFocused());
             if (wr != null) {
                 sb.append(",\"rect\":{\"x\":").append(wr.x)
                   .append(",\"y\":").append(wr.y)
@@ -973,7 +1069,7 @@ public final class MxHelper {
         }
         visited.add(comp);
 
-        Rectangle bounds = physicalBounds(comp);
+        Rectangle bounds = screenBounds(comp);
         if (bounds == null || bounds.width <= 0 || bounds.height <= 0) {
             return;
         }
@@ -986,17 +1082,16 @@ public final class MxHelper {
             JTabbedPane tp = (JTabbedPane) comp;
             int tabCount = tp.getTabCount();
             int selIdx = tp.getSelectedIndex();
-            double[] sc = getScale(tp);
-            Point origin = physicalOrigin(tp);
+            Point origin = tp.getLocationOnScreen();
             for (int i = 0; i < tabCount && counts[0] < maxElements; i++) {
                 try {
                     Rectangle tr = tp.getBoundsAt(i);
                     if (tr == null || tr.width <= 0 || tr.height <= 0) continue;
                     Rectangle physTr = new Rectangle(
-                            origin.x + (int) Math.round(tr.x * sc[0]),
-                            origin.y + (int) Math.round(tr.y * sc[1]),
-                            (int) Math.round(tr.width * sc[0]),
-                            (int) Math.round(tr.height * sc[1])
+                            origin.x + tr.x,
+                            origin.y + tr.y,
+                            tr.width,
+                            tr.height
                     );
                     if (scopeRect != null && !physTr.intersects(scopeRect)) continue;
                     String tabTitle = cleanText(tp.getTitleAt(i));
@@ -1214,8 +1309,7 @@ public final class MxHelper {
             first = 0;
             last = Math.min(size - 1, 60);
         }
-        double[] sc = getScale(list);
-        Point origin = physicalOrigin(list);
+        Point origin = list.getLocationOnScreen();
         Rectangle visRect = list.getVisibleRect();
         for (int i = first; i <= last && counts[0] < maxElements; i++) {
             try {
@@ -1223,10 +1317,10 @@ public final class MxHelper {
                 if (cr == null || cr.width <= 0 || cr.height <= 0) continue;
                 if (visRect != null && !visRect.isEmpty() && !cr.intersects(visRect)) continue;
                 Rectangle phys = new Rectangle(
-                        origin.x + (int) Math.round(cr.x * sc[0]),
-                        origin.y + (int) Math.round(cr.y * sc[1]),
-                        (int) Math.round(cr.width * sc[0]),
-                        (int) Math.round(cr.height * sc[1])
+                        origin.x + cr.x,
+                        origin.y + cr.y,
+                        cr.width,
+                        cr.height
                 );
                 if (scopeRect != null && !phys.intersects(scopeRect)) continue;
                 Object val = model.getElementAt(i);
@@ -1267,8 +1361,7 @@ public final class MxHelper {
         if (visRect == null || visRect.isEmpty() || visRect.width <= 1 || visRect.height <= 1) {
             return;
         }
-        double[] sc = getScale(tree);
-        Point origin = physicalOrigin(tree);
+        Point origin = tree.getLocationOnScreen();
         TreeCellRenderer renderer = tree.getCellRenderer();
 
         for (int row = 0; row < rowCount && counts[0] < maxElements; row++) {
@@ -1277,10 +1370,10 @@ public final class MxHelper {
                 if (rr == null || rr.width <= 0 || rr.height <= 0) continue;
                 if (visRect != null && !visRect.isEmpty() && !rr.intersects(visRect)) continue;
                 Rectangle physRow = new Rectangle(
-                        origin.x + (int) Math.round(rr.x * sc[0]),
-                        origin.y + (int) Math.round(rr.y * sc[1]),
-                        (int) Math.round(rr.width * sc[0]),
-                        (int) Math.round(rr.height * sc[1])
+                        origin.x + rr.x,
+                        origin.y + rr.y,
+                        rr.width,
+                        rr.height
                 );
                 if (scopeRect != null && !physRow.intersects(scopeRect)) continue;
 
@@ -1300,7 +1393,7 @@ public final class MxHelper {
                 // JCheckBox, JRadioButton, JComboBox inside a JPanel row!).
                 if (rc != null) {
                     int emittedSub = emitRenderedRowControls(
-                            rc, physRow, sc, row, selected, expanded, leaf, elementsBuf, counts, maxElements
+                            rc, physRow, row, selected, expanded, leaf, elementsBuf, counts, maxElements
                     );
                     if (emittedSub > 0) {
                         continue;
@@ -1330,7 +1423,6 @@ public final class MxHelper {
     private static int emitRenderedRowControls(
             Component rc,
             Rectangle physRow,
-            double[] sc,
             int row,
             boolean selected,
             boolean expanded,
@@ -1376,8 +1468,7 @@ public final class MxHelper {
 
         // Layout the renderer component into the row's logical size ONLY if its children lack bounds,
         // strictly on the transient renderer component (never touches live CubeMX components!).
-        int logW = Math.max(1, (int) Math.round(physRow.width / sc[0]));
-        int logH = Math.max(1, (int) Math.round(physRow.height / sc[1]));
+        int logW = Math.max(1, physRow.width), logH = Math.max(1, physRow.height);
         try {
             if (cont.getWidth() != logW || cont.getHeight() != logH) {
                 cont.setSize(logW, logH);
@@ -1399,7 +1490,7 @@ public final class MxHelper {
         int emitted = 0;
         // Handle nested JTable inside JTree row (CubeMX 'Runtime contexts:' Cortex-M33 secure / non-secure table!)
         for (JTable nt : nestedTables) {
-            Rectangle ntPhys = childPhysicalRect(cont, nt, physRow, sc);
+            Rectangle ntPhys = childPhysicalRect(cont, nt, physRow);
             int nr = Math.min(nt.getRowCount(), 6);
             int nc = Math.min(nt.getColumnCount(), 6);
             if (nr <= 0 || nc <= 0) continue;
@@ -1410,7 +1501,7 @@ public final class MxHelper {
             // the body bottom, shift ntOrig.y down to the body row(s) at the bottom of physRow.
             int bodyH = 0;
             for (int r = 0; r < nr; r++) {
-                bodyH += (int) Math.round(nt.getRowHeight(r) * sc[1]);
+                bodyH += nt.getRowHeight(r);
             }
             int rowBottom = physRow.y + physRow.height;
             if (bodyH > 0 && ntOrig.y + bodyH <= rowBottom - 8) {
@@ -1418,7 +1509,7 @@ public final class MxHelper {
             }
             for (int r = 0; r < nr && counts[0] < maxElements; r++) {
                 for (int c = 0; c < nc && counts[0] < maxElements; c++) {
-                    CellData cd = inspectTableCell(nt, r, c, ntOrig, sc);
+                    CellData cd = inspectTableCell(nt, r, c, ntOrig);
                     String hdr = nh[c];
                     String cellName = !cd.name.isEmpty() ? cd.name : hdr;
                     if (cellName.isEmpty() && "unknown".equals(cd.checked)) continue;
@@ -1433,7 +1524,7 @@ public final class MxHelper {
         }
         for (JComboBox<?> cb : combos) {
             if (counts[0] >= maxElements) break;
-            Rectangle subPhys = childPhysicalRect(cont, cb, physRow, sc);
+            Rectangle subPhys = childPhysicalRect(cont, cb, physRow);
             Object sel = cb.getSelectedItem();
             String val = sel != null ? cleanText(String.valueOf(sel)) : "";
             int ic = Math.min(cb.getItemCount(), MAX_COMBO_ITEMS);
@@ -1455,7 +1546,7 @@ public final class MxHelper {
 
         for (AbstractButton b : buttons) {
             if (counts[0] >= maxElements) break;
-            Rectangle subPhys = childPhysicalRect(cont, b, physRow, sc);
+            Rectangle subPhys = childPhysicalRect(cont, b, physRow);
             String role = (b instanceof JCheckBox) ? "check box"
                     : (b instanceof JRadioButton) ? "radio button"
                     : (b instanceof JToggleButton) ? "toggle button" : "push button";
@@ -1486,7 +1577,7 @@ public final class MxHelper {
         }
     }
 
-    private static Rectangle childPhysicalRect(Container root, Component child, Rectangle rootPhys, double[] sc) {
+    private static Rectangle childPhysicalRect(Container root, Component child, Rectangle rootPhys) {
         int x = 0, y = 0;
         Component cur = child;
         int hops = 0;
@@ -1502,10 +1593,10 @@ public final class MxHelper {
             return rootPhys;
         }
         return new Rectangle(
-                rootPhys.x + (int) Math.round(x * sc[0]),
-                rootPhys.y + (int) Math.round(y * sc[1]),
-                Math.max(4, (int) Math.round(w * sc[0])),
-                Math.max(4, (int) Math.round(h * sc[1]))
+                rootPhys.x + x,
+                rootPhys.y + y,
+                Math.max(4, w),
+                Math.max(4, h)
         );
     }
 
@@ -1545,14 +1636,14 @@ public final class MxHelper {
         Rectangle physRect;
     }
 
-    private static CellData inspectTableCell(JTable table, int viewRow, int viewCol, Point tableOrigin, double[] sc) {
+    private static CellData inspectTableCell(JTable table, int viewRow, int viewCol, Point tableOrigin) {
         CellData cd = new CellData();
         Rectangle cr = table.getCellRect(viewRow, viewCol, false);
         cd.physRect = new Rectangle(
-                tableOrigin.x + (int) Math.round(cr.x * sc[0]),
-                tableOrigin.y + (int) Math.round(cr.y * sc[1]),
-                Math.max(2, (int) Math.round(cr.width * sc[0])),
-                Math.max(2, (int) Math.round(cr.height * sc[1]))
+                tableOrigin.x + cr.x,
+                tableOrigin.y + cr.y,
+                Math.max(2, cr.width),
+                Math.max(2, cr.height)
         );
         cd.selected = table.isCellSelected(viewRow, viewCol);
         cd.enabled = table.isEnabled();
@@ -1674,7 +1765,7 @@ public final class MxHelper {
             int[] counts,
             boolean[] truncated
     ) {
-        Rectangle tableBounds = physicalBounds(table);
+        Rectangle tableBounds = screenBounds(table);
         if (tableBounds == null) return;
         Rectangle visRect = table.getVisibleRect();
         if (visRect == null || visRect.isEmpty() || visRect.width <= 1 || visRect.height <= 1) {
@@ -1691,8 +1782,7 @@ public final class MxHelper {
         if (rowCount <= 0) return;
 
         String[] headers = readTableHeaders(table, colCount);
-        double[] sc = getScale(table);
-        Point origin = physicalOrigin(table);
+        Point origin = table.getLocationOnScreen();
 
         int firstRow = 0;
         int lastRow = Math.min(rowCount - 1, maxTableRows - 1);
@@ -1706,7 +1796,7 @@ public final class MxHelper {
             if (!rowCheck.intersects(visRect)) continue;
             String rowLabel = "";
             for (int c = 0; c < colCount && counts[0] < maxElements; c++) {
-                CellData cd = inspectTableCell(table, r, c, origin, sc);
+                CellData cd = inspectTableCell(table, r, c, origin);
                 if (c == 0) {
                     rowLabel = !cd.name.isEmpty() ? cd.name : cd.value;
                 }
@@ -1737,12 +1827,11 @@ public final class MxHelper {
     }
 
     private static void appendTableJson(StringBuilder sb, JTable table, int maxRows, Rectangle scopeRect) {
-        Rectangle tableBounds = physicalBounds(table);
+        Rectangle tableBounds = screenBounds(table);
         int rowCount = table.getRowCount();
         int colCount = Math.min(table.getColumnCount(), MAX_TABLE_COLS_DEFAULT);
         String[] headers = readTableHeaders(table, colCount);
-        double[] sc = getScale(table);
-        Point origin = physicalOrigin(table);
+        Point origin = table.getLocationOnScreen();
         int rowsToRead = Math.min(rowCount, Math.max(0, maxRows));
 
         sb.append("{\"name\":").append(js(cleanText(table.getName())))
@@ -1774,7 +1863,7 @@ public final class MxHelper {
             String rowLabel = "";
             for (int c = 0; c < colCount; c++) {
                 if (c > 0) sb.append(',');
-                CellData cd = inspectTableCell(table, r, c, origin, sc);
+                CellData cd = inspectTableCell(table, r, c, origin);
                 if (c == 0) rowLabel = !cd.name.isEmpty() ? cd.name : cd.value;
                 String cellText = !cd.value.isEmpty() ? cd.value : cd.name;
                 sb.append("{\"row\":").append(r)
@@ -1904,37 +1993,16 @@ public final class MxHelper {
         return "";
     }
 
-    private static double[] getScale(Component c) {
-        try {
-            GraphicsConfiguration gc = c.getGraphicsConfiguration();
-            if (gc != null) {
-                AffineTransform tx = gc.getDefaultTransform();
-                if (tx != null) {
-                    return new double[]{tx.getScaleX(), tx.getScaleY()};
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return new double[]{1.0, 1.0};
-    }
-
-    private static Point physicalOrigin(Component c) {
-        Point p = c.getLocationOnScreen();
-        double[] sc = getScale(c);
-        return new Point((int) Math.round(p.x * sc[0]), (int) Math.round(p.y * sc[1]));
-    }
-
-    private static Rectangle physicalBounds(Component c) {
+    private static Rectangle screenBounds(Component c) {
         try {
             Point p = c.getLocationOnScreen();
             Dimension d = c.getSize();
             if (d == null || d.width <= 0 || d.height <= 0) return null;
-            double[] sc = getScale(c);
             return new Rectangle(
-                    (int) Math.round(p.x * sc[0]),
-                    (int) Math.round(p.y * sc[1]),
-                    Math.max(1, (int) Math.round(d.width * sc[0])),
-                    Math.max(1, (int) Math.round(d.height * sc[1]))
+                    p.x,
+                    p.y,
+                    Math.max(1, d.width),
+                    Math.max(1, d.height)
             );
         } catch (Throwable ignored) {
             return null;

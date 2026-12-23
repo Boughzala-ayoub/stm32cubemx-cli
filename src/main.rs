@@ -53,7 +53,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "install" => setup::install().map(|files| json!({"status": "ok", "skill": files, "next": "Start a new session in your AI app and ask for an STM32 project."})),
-        "doctor" => doctor(),
+        "doctor" => alone().and_then(|_lock| doctor()),
         _ => alone().and_then(|_lock| command(&cmd, args)),
     };
     let out = out.unwrap_or_else(|e| json!({"status": "error", "error": e}));
@@ -125,6 +125,9 @@ fn command(cmd: &str, mut args: Vec<String>) -> Out {
             let done = r.answered(&ask, &chosen, source, &words);
             let s = std::mem::take(&mut r.s);
             s.save();
+            if let (Err(Stop::Ask), Some(ask)) = (&done, &s.pending) {
+                return Ok(ask.show()); // the dialog has changed since the question
+            }
             done.map_err(said)?;
             if ask.kind == "audit" && !chosen.starts_with("proceed") {
                 return Ok(json!({"status": "ok", "next": "No code was generated. Send the lines that change these settings, then the save line and build."}));
@@ -187,13 +190,10 @@ fn said(stop: Stop) -> String {
 fn run(w: &mut Real, s: Session, plan: &str, seconds: f64) -> Out {
     let begun = Instant::now();
     let mut r = Runner::new(w, s);
-    if let Some(ask) = r.s.pending.clone() {
-        if !r.answered_in_window(&ask).map_err(said)? {
-            return Ok(ask.show());
-        }
-        let ioc = r.s.ioc.clone();
-        session::record(&ioc, &format!("dialog::{}", ask.subject), &ask.subject, "answered in the CubeMX window", "user_in_window", "");
-        r.s.pending = None;
+    if let Some(ask) = r.s.pending.clone()
+        && !r.answered_in_window(&ask).map_err(said)?
+    {
+        return Ok(ask.show());
     }
     let done = r.run(plan, seconds);
     let mut out = r.answer(done, begun.elapsed().as_secs_f64());

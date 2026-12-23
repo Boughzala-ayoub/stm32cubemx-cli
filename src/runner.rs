@@ -10,7 +10,7 @@ use crate::{
     mx::{Act, Cell, Chip, El, Health, Picture, Rect, Snap, Win, World, first},
     re,
     session::{self, Ask, Entry, Failed, Run, Session},
-    text::{Ioc, Step, best, context_of, covers_exti, exti_wanted, ioc_lines, is_off, is_on, list, mhz, norm, not_in_file, parse_plan, pll_dividers, q, same_value, words},
+    text::{Ioc, Step, best, context_of, covers_exti, exti_wanted, ioc_lines, is_off, is_on, list, mhz, norm, not_in_file, parse_plan, pll_dividers, q, same_value, tick, words},
 };
 use serde_json::{Value, json};
 use std::{
@@ -54,8 +54,14 @@ const RESTARTS: u32 = 2;
 const PATIENCE: f64 = 180.0;
 
 /// CubeMX 6 fills pins with exactly these: free, power, assigned, reset or boot.
-const PIN_COLOURS: [[u8; 3]; 4] = [[185, 196, 202], [255, 246, 204], [0, 204, 68], [187, 204, 0]];
+// free and fixed pins, then those with a function: in use, not in use yet, and of a peripheral that is off
+const PIN_COLOURS: [[u8; 3]; 5] = [[185, 196, 202], [255, 246, 204], [0, 204, 68], [187, 204, 0], [255, 211, 0]];
 const MENU_TITLE: [u8; 3] = [226, 230, 233];
+const MENU_EDGE: [u8; 3] = [79, 82, 81];
+/// The window that asks for a project file.
+const CHOOSER: &str = "Load Project";
+/// Steps that bring their own project.
+const STARTS: [&str; 3] = ["new", "open", "reopen"];
 const NO_SOLVER: &[(&str, &str)] = &[("automatic clock issues solver", "No")]; // it would change the sources the plan asks for
 /// CubeMX starts a 44 MB download of its catalogue for each new project. Declining it opens the chip list at once.
 const REFRESH: &[(&str, &str)] = &[("Download selected Files", "cancel"), ("Error during Data Refresh", "ok"), ("Problem during Download and/or Unzip of selected Files", "ok")];
@@ -70,7 +76,7 @@ fn hopeless(why: &str) -> bool {
 
 /// CubeMX itself may have lost track.
 fn lost_track(why: &str) -> bool {
-    re!(r"No page called|not on screen|red box|pink cross|could not be scrolled|No list opened").is_match(why)
+    re!(r"No page called|not on screen|red box|pink cross|could not be scrolled|No list opened|(?:is|shows|still) 0 (?:instead|MHz)").is_match(why)
 }
 
 fn pin_of(name: &str) -> &str {
@@ -113,6 +119,12 @@ pub struct Runner<'a, W: World> {
     mark: f64,
     saved: bool,
     spoiled: bool,
+    /// `Session::ioc` was compared with what CubeMX itself says about the open project.
+    sure: bool,
+    /// The plan is on its way, or goes on: another project than ours is a mistake then.
+    going: bool,
+    /// The window that asks for a project file is ours.
+    opening: bool,
     doing: String,
     signed: f64,
 }
@@ -137,6 +149,9 @@ impl<'a, W: World> Runner<'a, W> {
             mark: 0.0,
             saved: false,
             spoiled: false,
+            sure: false,
+            going: false,
+            opening: false,
             doing: String::new(),
             signed: 0.0,
         }
@@ -149,6 +164,7 @@ impl<'a, W: World> Runner<'a, W> {
         if let Some((.., snap)) = self.seen.iter().find(|(t, b, at, _)| t == title && *b == tables && now - at < 0.15) {
             return Ok(snap.clone()); // nothing was clicked, typed or waited for since
         }
+        self.keep_sign();
         loop {
             if let Some(snap) = self.w.snap(title, tables) {
                 let snap = Rc::new(snap);
@@ -157,6 +173,9 @@ impl<'a, W: World> Runner<'a, W> {
                 return Ok(snap);
             }
             self.still_there(now)?;
+            if self.w.now() - now > PATIENCE {
+                return Err(Stop::Gone(Health::Stuck)); // the program answers, but its window cannot be read
+            }
             self.w.sleep(0.3);
         }
     }
@@ -165,7 +184,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn still_there(&mut self, since: f64) -> R {
         match self.w.health() {
             h @ (Health::Gone | Health::Closed) => Err(Stop::Gone(h)),
-            Health::Stuck if self.w.now() - since > PATIENCE => Err(Stop::Gone(Health::Stuck)),
+            Health::Stuck if (self.w.now() - since).max(self.w.silent()) > PATIENCE => Err(Stop::Gone(Health::Stuck)),
             _ => Ok(()),
         }
     }
@@ -204,11 +223,16 @@ impl<'a, W: World> Runner<'a, W> {
         self.w.sign(&format!("AI is working here:  {}", self.doing), false, seconds);
     }
 
-    fn settle(&mut self, pause: f64) -> R {
+    /// The sign goes out by itself after a while; in a long step it has to stay.
+    fn keep_sign(&mut self) {
         if self.w.now() - self.signed > 5.0 && !self.doing.is_empty() {
             let doing = self.doing.clone();
             self.sign(&doing, 15);
         }
+    }
+
+    fn settle(&mut self, pause: f64) -> R {
+        self.keep_sign();
         self.w.sleep(pause);
         let since = self.w.now();
         while !self.w.idle(10.0) {
@@ -245,6 +269,14 @@ impl<'a, W: World> Runner<'a, W> {
                 return Err(Stop::Busy);
             }
             self.w.sleep(0.1);
+        }
+        // they may have opened another project: then the next command goes back to ours
+        self.sure = false;
+        let was = std::mem::take(&mut self.s.title);
+        self.refresh()?;
+        if !was.is_empty() && was != self.s.title {
+            self.s.title = was;
+            return Err(Stop::Busy);
         }
         Ok(())
     }
@@ -377,7 +409,8 @@ impl<'a, W: World> Runner<'a, W> {
         let end = self.w.now() + seconds;
         loop {
             self.seen.clear();
-            let Some(title) = self.dialogs()?.into_iter().rfind(|t| !t.starts_with("New Project")) else { return Ok(()) };
+            let ours = |r: &Self, t: &str| t.starts_with("New Project") || r.opening && t == CHOOSER;
+            let Some(title) = self.dialogs()?.into_iter().rfind(|t| !ours(self, t)) else { return Ok(()) };
             let (text, els) = self.read_dialog(&title)?;
             let whole = format!("{title} | {text}");
             let flat = whole.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -393,7 +426,13 @@ impl<'a, W: World> Runner<'a, W> {
                     let ioc = self.project_path(&text);
                     wanted = session::practice_answer(self.s.practice, &whole, &names, &ioc);
                     if !wanted.is_empty() {
-                        self.s.choices.push((whole.chars().take(200).collect(), wanted.clone()));
+                        let subject: String = whole.chars().take(200).collect();
+                        self.receipts.push(Receipt { step: format!("{subject}: {wanted} (practice choice of the AI)"), status: "ok", message: String::new() });
+                        if Path::new(&ioc).is_file() {
+                            session::record(&ioc, &format!("practice::{subject}"), &subject, &wanted, "ai_practice", "");
+                        } else {
+                            self.s.choices.push((subject, wanted.clone())); // written when the project has its file
+                        }
                     }
                 }
                 if let Some(hit) = buttons.iter().find(|b| norm(&b.name) == norm(&wanted)) {
@@ -414,21 +453,24 @@ impl<'a, W: World> Runner<'a, W> {
         }
     }
 
-    fn ask_dialog(&mut self, title: &str, text: &str, els: &[El]) -> R {
+    /// The question that this dialog is.
+    fn ask_of(&mut self, title: &str, text: &str, els: &[El]) -> Ask {
         let of = |role: &str| els.iter().filter(|e| e.role == role && !e.name.is_empty()).map(|e| e.name.clone()).collect::<Vec<_>>();
         let (mut choices, buttons) = (of("radio button"), of("push button"));
         let confirms = |b: &String| ["ok", "finish", "apply"].contains(&norm(b).as_str());
         choices = if choices.is_empty() { buttons } else { choices.into_iter().chain(buttons.into_iter().filter(|b| !confirms(b))).collect() };
-        let ask = Ask {
-            kind: "dialog".into(),
-            subject: title.into(),
-            question: format!("STM32CubeMX asks: {title}"),
-            evidence: text.chars().take(700).collect(),
-            choices,
-            keys: vec![],
-        };
-        // each answer of the user is good for one more time in this plan, not for ever
-        if let Some(i) = self.s.answers.iter().position(|(q, _)| *q == ask.evidence) {
+        let ioc = self.project_path(text);
+        Ask { kind: "dialog".into(), subject: title.into(), question: format!("STM32CubeMX asks: {title}"), evidence: text.chars().take(700).collect(), choices, keys: vec![], ioc }
+    }
+
+    fn ask_dialog(&mut self, title: &str, text: &str, els: &[El]) -> R {
+        let ask = self.ask_of(title, text, els);
+        // each answer of the user is good for one more time in this plan, not for ever, and never for a download
+        let same = |a: &Ask| (&a.subject, &a.evidence, &a.choices) == (&ask.subject, &ask.evidence, &ask.choices);
+        if !ask.evidence.is_empty()
+            && !session::must_ask_user(&format!("{title} {text}"))
+            && let Some(i) = self.s.answers.iter().position(|(a, _)| same(a))
+        {
             let (_, chosen) = self.s.answers.remove(i);
             return self.click_answer(&ask, &chosen);
         }
@@ -438,17 +480,21 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// The dialog of an open question is no longer there: the user answered it in the window.
     pub fn answered_in_window(&mut self, ask: &Ask) -> R<bool> {
-        Ok(ask.kind == "dialog" && !self.dialogs()?.contains(&ask.subject))
+        if ask.kind != "dialog" || self.dialogs()?.contains(&ask.subject) {
+            return Ok(false);
+        }
+        session::record(&ask.ioc, &format!("dialog::{}", ask.subject), &ask.subject, "answered in the CubeMX window", "user_in_window", "");
+        self.s.pending = None;
+        Ok(true)
     }
 
     /// What the user decided about an open question.
     pub fn answered(&mut self, ask: &Ask, chosen: &str, source: &str, words: &str) -> R {
-        let path = self.project_path("");
-        let ioc = if path.is_empty() { self.s.ioc.clone() } else { path };
+        let ioc = ask.ioc.clone();
         match ask.kind.as_str() {
             "dialog" => {
                 self.click_answer(ask, chosen)?;
-                self.s.answers.push((ask.evidence.clone(), chosen.into()));
+                self.s.answers.push((ask.clone(), chosen.into()));
                 session::record(&ioc, &format!("dialog::{}", ask.subject), &ask.subject, chosen, source, words);
             }
             "audit" if chosen.starts_with("proceed") => {
@@ -457,8 +503,9 @@ impl<'a, W: World> Runner<'a, W> {
                 }
             }
             "hangs" if chosen.starts_with("end") => {
+                self.s.pending = None;
                 self.w.restart()?;
-                self.start_over();
+                self.start_over()?;
             }
             _ => {}
         }
@@ -471,7 +518,12 @@ impl<'a, W: World> Runner<'a, W> {
         if !self.dialogs()?.contains(&ask.subject) {
             return Ok(()); // the user was faster
         }
-        let (_, els) = self.read_dialog(&ask.subject)?;
+        let (text, els) = self.read_dialog(&ask.subject)?;
+        let now = self.ask_of(&ask.subject, &text, &els);
+        if (&now.evidence, &now.choices) != (&ask.evidence, &ask.choices) {
+            self.s.pending = Some(now); // another question under the same title: the answer was not for this one
+            return Err(Stop::Ask);
+        }
         let hit = |role: &str, name: &str| els.iter().find(|e| e.role == role && norm(&e.name) == norm(name)).cloned();
         let mut button = hit("push button", chosen);
         if let Some(radio) = hit("radio button", chosen) {
@@ -483,15 +535,72 @@ impl<'a, W: World> Runner<'a, W> {
         self.settle(0.2)
     }
 
-    /// File of the open project; for one that this plan has not saved yet, where it will be saved.
+    /// File of the open project, when that is certain; for one that this plan has not saved yet, where it will be saved.
     fn project_path(&mut self, text: &str) -> String {
         let title = &self.main.title;
-        if format!("{title} {text}").to_lowercase().contains("untitled") || !self.s.untitled.is_empty() && *title == self.s.untitled {
+        let leaves = text.to_lowercase().contains("would you like to save"); // is about the old project while the new one opens
+        if !leaves && (format!("{title} {text}").to_lowercase().contains("untitled") || !self.s.untitled.is_empty() && *title == self.s.untitled) {
             return if self.s.untitled.is_empty() { String::new() } else { self.target.clone() };
         }
-        let open = re!(r"STM32CubeMX (.*?)\*?(?::|$)").captures(title).map_or(String::new(), |m| m[1].to_string());
-        let known = Path::new(&self.s.ioc).file_name().is_some_and(|n| n.eq_ignore_ascii_case(open.as_str()));
+        let open = self.open_name();
+        let known = self.sure && Path::new(&self.s.ioc).file_name().is_some_and(|n| n.eq_ignore_ascii_case(open.as_str()));
         if known { self.s.ioc.clone() } else { String::new() }
+    }
+
+    /// `demo.ioc` as the title says it; empty while the project has no file.
+    fn open_name(&self) -> String {
+        re!(r"STM32CubeMX (.*?\.ioc)\*?(?::|$)").captures(&self.main.title).map_or(String::new(), |m| m[1].to_string())
+    }
+
+    /// The page with the name and the folder of the project.
+    fn project_page(&mut self) -> R {
+        self.tab("Project Manager")?;
+        self.tab("Project")?;
+        self.settle(0.1)
+    }
+
+    /// File of the open project. The title has only its name, and two folders can have a file with the same name, so
+    /// this is read in the Project Manager: once in each command, and again when the user was in the window.
+    fn locate(&mut self) -> R<String> {
+        self.refresh()?;
+        let name = self.open_name();
+        if self.sure || name.is_empty() || !self.dialogs()?.is_empty() {
+            return Ok(self.project_path(""));
+        }
+        self.project_page()?;
+        let field = |r: &mut Self, name: &str| -> R<Option<PathBuf>> { Ok(r.all("", |e| e.role == "text" && e.name == name && !e.value.is_empty())?.into_iter().next().map(|e| e.value.into())) };
+        // ponytail: a CubeMX that has no such fields is trusted by the name in its title
+        if let Some(folder) = self.wait(3.0, |r| field(r, "Toolchain Folder Location"))? {
+            let place = field(self, "Project Location")?.unwrap_or_default();
+            let stem = Path::new(&name).with_extension("");
+            let all = [folder.join(&name), place.join(stem).join(&name), place.join(&name)].map(|p| full(&p.to_string_lossy()));
+            if !all.iter().any(|p| same_file(p, &self.s.ioc)) {
+                self.s.ioc = all.into_iter().find(|p| Path::new(p).is_file()).unwrap_or_default();
+            }
+        }
+        self.sure = true;
+        self.tab("Pinout & Configuration")?; // a project that opens next is waited for there
+        Ok(self.project_path(""))
+    }
+
+    /// Is it still the project of this plan? A new plan is meant for what is open; one that is on its way goes back to
+    /// its own project. False: there is a new list of steps.
+    fn same_project(&mut self) -> R<bool> {
+        if self.sure || self.open_name().is_empty() {
+            return Ok(true);
+        }
+        let was = self.s.ioc.clone();
+        let now = self.locate()?;
+        if !self.sure || was.is_empty() || same_file(&was, &now) {
+            return Ok(true); // the same, or a dialog is in the way and it cannot be seen
+        }
+        if self.going {
+            self.s.ioc = was;
+            self.start_over()?;
+            return Ok(false);
+        }
+        self.not_ours();
+        Ok(true)
     }
 
     /// The chip of the plan, or of the open project.
@@ -499,8 +608,15 @@ impl<'a, W: World> Runner<'a, W> {
         self.steps.iter().find(|s| s.kind == "new").map_or_else(|| self.part(), |s| s.target.clone())
     }
 
+    /// Is another project open than at the last look?
+    fn other_project(&mut self) -> R<bool> {
+        let was = self.s.title.clone();
+        self.refresh()?;
+        Ok(!was.is_empty() && was != self.s.title)
+    }
+
     fn part(&self) -> String {
-        self.main.title.rsplit(':').next().unwrap_or("").trim().trim_end_matches('*').into()
+        self.main.title.rsplit_once(": ").and_then(|(_, p)| p.split_whitespace().next()).unwrap_or("").trim_end_matches('*').into()
     }
 
     fn refresh(&mut self) -> R {
@@ -510,6 +626,7 @@ impl<'a, W: World> Runner<'a, W> {
             Some(m) => self.main = m.clone(),
             None => return fail("The STM32CubeMX window is not open."),
         }
+        self.s.title = self.main.title.replace('*', "");
         Ok(())
     }
 
@@ -751,7 +868,12 @@ impl<'a, W: World> Runner<'a, W> {
                 "clock" => self.op_clock(step),
                 "toolchain" => self.todo(&format!("toolchain {}", step.target), Some(step), &mut |r| r.set_toolchain(&step.target)),
                 "save" => self.op_save(step),
-                "generate" => self.todo("generate", None, &mut |r| r.generate(true)),
+                "generate" => self.todo("generate", None, &mut |r| {
+                    r.s.stale = true;
+                    let done = r.generate(true)?;
+                    r.s.stale = false;
+                    Ok(done)
+                }),
                 "build" => self.op_build(),
                 "lesson" => self.op_lesson(step),
                 other => fail(format!("There is no step {}.", q(other))),
@@ -968,11 +1090,7 @@ impl<'a, W: World> Runner<'a, W> {
             }
             return Ok(DONE);
         }
-        let want = match (is_on(val), is_off(val)) {
-            (true, _) => "true",
-            (_, true) => "false",
-            _ => return fail(format!("{} is a tick box: use on or off.", q(key))),
-        };
+        let want = tick(key, val)?;
         if e.checked_state == want {
             return Ok(SAME);
         }
@@ -1038,8 +1156,8 @@ impl<'a, W: World> Runner<'a, W> {
             let names = self.param_names()?;
             return fail(format!("No setting called {}. On this page: {}", q(key), list(&names)));
         };
-        let tick = value.role == "check box";
-        let mut val = if tick { if is_on(val) { "true" } else { "false" }.to_string() } else { val.to_string() };
+        let is_box = value.role == "check box";
+        let mut val = if is_box { tick(key, val)? } else { val }.to_string();
         if same_value(value.shown(), &val) {
             return Ok(SAME);
         }
@@ -1047,7 +1165,7 @@ impl<'a, W: World> Runner<'a, W> {
         let name = label.clone();
         let mut cell = move |r: &mut Self, e: &El| Ok(e.row_label == name && e.col == 1 && (e.rect.cy() - r.param(key)?.map_or(first_y, |(_, c)| c.screen_y)).abs() < 6);
         let Some(at) = self.reveal("table cell", &mut cell)? else { return fail(format!("{} exists but could not be scrolled into view.", q(&label))) };
-        if tick {
+        if is_box {
             self.click_at(at.rect.x + 10, at.rect.cy(), 1)?;
             self.settle(0.05)?;
         } else {
@@ -1128,7 +1246,13 @@ impl<'a, W: World> Runner<'a, W> {
             stop = (start..rows.len()).find(ends).unwrap_or(rows.len());
             if is_rank && (start == rows.len() || norm(&names[start]) != "channel") {
                 self.unfold(&names[head], &rows[head])?;
-                let open = self.until(1.0, |r| Ok(r.param_names()?.iter().any(|n| norm(n) == "channel")))?;
+                // under this rank, not under another one that is open already
+                let rank = rows[head][1].shown().to_string();
+                let open = self.until(1.0, |r| {
+                    let rows: Vec<Vec<Cell>> = r.table_rows("")?.into_iter().filter(|r| r.len() == 2).collect();
+                    let at = rows.iter().position(|r| norm(r[0].title()) == "rank" && r[1].shown() == rank);
+                    Ok(at.and_then(|i| rows.get(i + 1)).is_some_and(|r| norm(r[0].title()) == "channel"))
+                })?;
                 return if open { self.param(key) } else { Ok(None) };
             }
         }
@@ -1179,11 +1303,14 @@ impl<'a, W: World> Runner<'a, W> {
         let (fit, top) = (self.named("push button", "Best fit")?, self.named("toggle button", "Pinout view")?);
         let (Some(fit), Some(top)) = (fit.first(), top.first()) else { return fail("The pinout picture is not on screen.") };
         let w = self.main.rect;
-        Ok([fit.rect.x - 4 - w.x - 70, top.rect.bottom() + 6 - w.y, w.width - 32, fit.rect.y - 4 - w.y])
+        // on a small screen the row of buttons reaches under the pane beside it, which has the grey of a pin at its edge
+        let pane = self.heads()?.map_or(0, |(_, conf)| conf.right() + 10);
+        let (fit, top) = (fit.clone(), top.clone());
+        Ok([pane.max(fit.rect.x - 74) - w.x, top.rect.bottom() + 6 - w.y, w.width - 32, fit.rect.y - 4 - w.y])
     }
 
-    /// Screen point of a pin, from ST's pin number and the drawn chip.
-    fn pin_point(&mut self, pin: &str) -> R<(i32, i32)> {
+    /// Place of a pin on the screen, from ST's pin number and the drawn chip.
+    fn pin_spot(&mut self, pin: &str) -> R<Rect> {
         let part = self.part();
         if self.chip.as_ref().is_none_or(|c| c.part != part) {
             self.chip = Some(self.w.chip(&part)?);
@@ -1201,60 +1328,106 @@ impl<'a, W: World> Runner<'a, W> {
         if r < 0 {
             return fail("The chip drawing was not recognised, or it is not on screen.");
         }
-        let (px, py) = pin_place(&chip, &place, [l, t, r, b].map(f64::from))?;
-        Ok((px + self.main.rect.x, py + self.main.rect.y))
+        let drawn = [l, t, r, b].map(f64::from);
+        if pin_pitch(&chip, drawn).is_some_and(|(_, pitch)| pitch < 4.5)
+            && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
+        {
+            // too small to hit: the pane beside it gives its room, and `panes` takes it back when it is needed
+            let y = if mode != conf { conf.y - 40 } else { conf.y + 100 };
+            self.act(Act::Drag { x: conf.right() + 4, y, x2: conf.x + 360, y2: y })?;
+            self.widened = false;
+            self.settle(0.3)?;
+            if self.heads()?.is_some_and(|(_, now)| now.width < conf.width) {
+                return self.pin_spot(pin);
+            }
+        }
+        let at = pin_place(&chip, &place, drawn)?;
+        Ok(Rect { x: at.x + self.main.rect.x, y: at.y + self.main.rect.y, ..at })
+    }
+
+    /// The pin whose list is open in the picture.
+    fn pin_list(&mut self) -> R<Option<String>> {
+        let of_a_pin = |e: &&El| e.name.len() < 40 && re!(r"^P[A-Z]\d{1,2}(\D|$)").is_match(&e.name);
+        Ok(self.els(&["label"])?.iter().find(of_a_pin).map(|e| pin_of(&e.name).into()))
     }
 
     /// Click the pin and choose from the list that CubeMX draws inside the picture.
     fn pin_menu(&mut self, pin: &str, choice: &str) -> R<Status> {
         self.tab("Pinout & Configuration")?;
-        let [x0, y0, x1, y1] = self.canvas()?;
-        let corner = (x0 + self.main.rect.x + 30, y0 + self.main.rect.y + 12); // an empty spot closes the list; Escape does not
-        let mut open = false;
+        // an open list swallows the first click, and it hides pins by which the place of the chip is measured
+        let close = |r: &mut Self| -> R {
+            if r.pin_list()?.is_some() {
+                let ([x0, y0, ..], w) = (r.canvas()?, r.main.rect);
+                r.click_at(x0 + w.x + 30, y0 + w.y + 12, 1)?; // an empty spot closes it; Escape does not
+                r.until(1.0, |r| Ok(r.pin_list()?.is_none()))?;
+            }
+            Ok(())
+        };
+        let (mut open, mut at) = (None, Rect::default());
         for _ in 0..2 {
-            // a menu left open swallows the first click
-            let (x, y) = self.pin_point(pin)?;
-            self.click_at(x, y, 1)?;
-            open = self.until(0.8, |r| Ok(!r.all("", |e| e.role == "label" && e.name.len() < 40 && pin_of(&e.name) == pin)?.is_empty()))?;
-            if open {
+            close(self)?;
+            at = self.pin_spot(pin)?;
+            self.click_at(at.cx(), at.cy(), 1)?;
+            open = self.wait(0.8, |r| r.pin_list())?;
+            if open.as_deref() == Some(pin) {
                 break;
             }
         }
         let items = self.els(&["list item"])?;
-        if !open || items.is_empty() {
-            return fail(format!("Clicking {pin} did not open its list."));
+        if open.as_deref() != Some(pin) || items.is_empty() {
+            close(self)?;
+            return fail(open.map_or(format!("Clicking {pin} did not open its list."), |other| format!("The click on {pin} opened the list of {other}, so nothing was chosen.")));
         }
         self.settle(0.05)?;
         let index = match best(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), choice) {
             Ok(i) => i as i32,
             Err(why) => {
-                self.click_at(corner.0, corner.1, 1)?;
+                close(self)?;
                 return fail(why);
             }
         };
+        let [x0, y0, _, y1] = self.canvas()?;
         // The list's own coordinates are canvas units, not screen points: find its title bar instead (grey, or
-        // green when the pin already has a function).
-        let (img, run) = (self.picture()?, items[0].rect.width - 4);
+        // coloured when the pin already has a function).
+        let (img, run, right) = (self.picture()?, items[0].rect.width - 4, self.main.rect.width); // it may lie over the edge of the picture
         let bar = |colour: [u8; 3]| {
             (y0..y1).find_map(|y| {
                 let mut long = 0;
-                (x0..x1).find(|x| {
+                (x0..right).find(|x| {
                     long = if img.at(*x, y) == colour { long + 1 } else { 0 };
                     long >= run
                 }).map(|x| (x - run + 1, y))
             })
         };
-        let Some((x, y)) = bar(MENU_TITLE).or_else(|| bar(PIN_COLOURS[2])) else { return fail(format!("The list of {pin} was not recognised in the picture.")) };
-        let y = y + 18 * (index + 1) + 9;
-        if y < y1 && img.at(x + 6, y) != [255, 255, 255] {
-            // the current function is shaded
-            self.click_at(corner.0, corner.1, 1)?;
-            self.settle(0.03)?;
+        let Some((x, y)) = bar(MENU_TITLE).or_else(|| PIN_COLOURS[2..].iter().find_map(|c| bar(*c))) else {
+            close(self)?;
+            return fail(format!("The list of {pin} was not recognised in the picture."));
+        };
+        let y = y + 18;
+        let view = (y..y1).find(|y| img.at(x + 6, *y) == MENU_EDGE).unwrap_or(y1) - y;
+        let (ticks, row) = list_row(index, items.len() as i32, view);
+        let y = y + row;
+        let img = if ticks > 0 {
+            self.scroll(x + 40 + self.main.rect.x, y + self.main.rect.y, ticks)?;
+            self.settle(0.1)?;
+            self.picture()?
+        } else {
+            img
+        };
+        if img.at(x + 6, y) != [255, 255, 255] {
+            close(self)?; // the current function is shaded
             return Ok(SAME);
         }
         self.click_at(x + 40 + self.main.rect.x, y + self.main.rect.y, 1)?;
         self.settle(0.05)?;
         self.guard(&[])?;
+        let taken = |r: &mut Self| -> R<bool> {
+            let (img, w) = (r.picture()?, r.main.rect);
+            Ok((at.x..=at.right()).any(|x| (at.y..=at.bottom()).any(|y| PIN_COLOURS[2..].contains(&img.at(x - w.x, y - w.y)))))
+        };
+        if norm(choice) != "resetstate" && !self.until(1.5, taken)? {
+            return fail(format!("{pin} did not take {choice}."));
+        }
         Ok(DONE)
     }
 
@@ -1532,7 +1705,7 @@ impl<'a, W: World> Runner<'a, W> {
         let page = self.nvic.clone();
         self.open_page(&page)?;
         let row = self.find_irq(name)?;
-        let want = if is_on(state) { "true" } else { "false" };
+        let want = tick(name, state)?;
         let ticked = |row: &[Cell]| row.get(1).is_some_and(|c| c.checked_state == want);
         if ticked(&row) {
             return Ok(SAME);
@@ -1834,6 +2007,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.tab("Clock Configuration")?;
         let Some(at) = self.hclk_field()? else { return fail("The HCLK field is not on screen.") };
         let goal: f64 = val.parse().map_err(|_| format!("{} is not a frequency.", q(val)))?;
+        self.wake_clock()?;
         if same_value(&at.value, val) && self.real_hclk()?.is_none_or(|r| (r - goal).abs() < 0.01) {
             return Ok(SAME);
         }
@@ -1949,11 +2123,39 @@ impl<'a, W: World> Runner<'a, W> {
 
     fn check_hclk(&mut self, val: &str) -> R<Status> {
         let goal: f64 = val.parse().map_err(|_| format!("{} is not a frequency.", q(val)))?;
-        if !self.until(1.5, |r| Ok(r.real_hclk()?.is_some_and(|now| (now - goal).abs() < 0.01)))? {
+        let right = |r: &mut Self| -> R<bool> { Ok(r.real_hclk()?.is_some_and(|now| (now - goal).abs() < 0.01)) };
+        if !self.until(1.5, right)? {
+            if self.wake_clock()? && self.until(1.5, right)? {
+                return Ok(DONE);
+            }
             let now = self.real_hclk()?;
             return fail(format!("HCLK is {} instead of {val}.", now.map_or("unknown".into(), |n| n.to_string())));
         }
         Ok(SAME)
+    }
+
+    /// Seen on a U575: the right source is chosen, and CubeMX still has 0 MHz behind it (and saves another frequency).
+    /// To choose a different source and then this one again makes it count.
+    fn wake_clock(&mut self) -> R<bool> {
+        let names = ["System Clock Mux"];
+        if self.real_hclk()? != Some(0.0) {
+            return Ok(false);
+        }
+        let Some(head) = self.mux(&names)? else { return Ok(false) };
+        let (mut on, mut other) = (None, None);
+        for source in ["HSI", "PLLCLK", "HSE", "MSIS", "MSI", "CSI"] {
+            match self.mux_radio(&head, source)? {
+                Some(e) if e.checked_state == "true" => on = Some(source),
+                Some(e) if e.is("enabled") => other = other.or(Some(source)),
+                _ => {}
+            }
+        }
+        let (Some(on), Some(other)) = (on, other) else { return Ok(false) };
+        self.set_mux(&names, other)?;
+        self.set_mux(&names, on)?;
+        let id = self.s.id();
+        self.s.run.failed.push(Entry { id, step: "system clock".into(), why: "CubeMX showed 0 MHz behind the right source".into(), solved: "another source chosen and this one again".into() });
+        Ok(true)
     }
 
     /// Under its name, or above it on U5.
@@ -2009,6 +2211,12 @@ impl<'a, W: World> Runner<'a, W> {
         if self.mend_units()? && self.until(1.5, clean)? {
             return Ok(DONE);
         }
+        // the mark can stay from a value that is right by now, until the page opens again
+        self.tab("Pinout & Configuration")?;
+        self.tab("Clock Configuration")?;
+        if self.until(3.0, clean)? {
+            return Ok(SAME);
+        }
         fail("The clock tree still has a value out of range (red box; 'Resolve Clock Issues' is active).")
     }
 
@@ -2023,7 +2231,8 @@ impl<'a, W: World> Runner<'a, W> {
             if hz.replace('.', "").trim_start_matches('0').len() <= 3 {
                 self.type_into(&at, hz)?;
                 self.guard(NO_SOLVER)?;
-                mended = true;
+                // the callers try again after a repair, so it must be one
+                mended = self.until(1.0, |r| Ok(r.osc_field("HSE")?.is_some_and(|e| same_value(&e.value, hz))))?;
             }
         }
         mended |= self.mend_lse()?;
@@ -2135,15 +2344,23 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     fn new_project(&mut self, part: &str, step: &Step) -> R<Status> {
+        for key in ["trustzone", "mpu"] {
+            step.opt(key).map_or(Ok(""), |v| tick(key, v))?;
+        }
         self.widened = false;
-        self.refresh()?;
-        let here = self.main.title.clone();
-        let short: String = part.chars().take(9).collect();
-        if here.contains(&short) {
-            let unsaved = here.to_lowercase().contains("untitled") && !self.s.untitled.is_empty();
-            let open = self.project_path("");
-            if unsaved || !self.target.is_empty() && Path::new(&self.target).exists() && same_file(&open, &self.target) {
-                return Ok(SAME); // the same plan sent again goes on where it stopped
+        let open = self.locate()?;
+        if self.is_chip(part) {
+            if self.main.title.to_lowercase().contains("untitled") && !self.s.untitled.is_empty() {
+                if self.s.begun.is_none() {
+                    self.begin(step); // a question came in between, and CubeMX went on when it was answered
+                    return Ok(DONE);
+                }
+                if self.target.is_empty() || self.s.begun_for.is_empty() || same_file(&self.s.begun_for, &self.target) {
+                    return Ok(SAME); // the same plan sent again goes on where it stopped
+                }
+            }
+            if !self.target.is_empty() && Path::new(&self.target).exists() && same_file(&open, &self.target) {
+                return Ok(SAME);
             }
         }
         if !self.dialogs()?.iter().any(|t| t.starts_with("New Project")) {
@@ -2193,6 +2410,7 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         if hit.is_none() {
+            let short: String = part.chars().take(9).collect();
             let mut near: Vec<String> = self.all(&title, |e| ["table cell", "list item"].contains(&e.role.as_str()) && e.name.to_uppercase().starts_with(&short))?.into_iter().map(|e| e.name).collect();
             near.sort();
             near.dedup();
@@ -2229,13 +2447,30 @@ impl<'a, W: World> Runner<'a, W> {
         }
         self.settle(0.2)?;
         self.refresh()?;
-        if !self.main.title.contains(&short) {
+        if !self.is_chip(part) {
             return fail(format!("The open project is {}, not {part}.", q(&self.main.title)));
         }
-        self.fresh_project();
-        (self.s.untitled, self.s.begun, self.s.ours) = ("-".into(), Some(step.clone()), true);
-        self.s.ioc.clear();
+        self.begin(step);
         Ok(DONE)
+    }
+
+    /// Is the open project for this part number?
+    fn is_chip(&self, part: &str) -> bool {
+        is_chip(&self.part(), part, |name| self.w.chip(name).is_ok())
+    }
+
+    /// A new project of ours is open.
+    fn begin(&mut self, step: &Step) {
+        self.fresh_project();
+        (self.s.untitled, self.s.begun, self.s.ours, self.sure) = ("-".into(), Some(step.clone()), true, false);
+        self.s.ioc.clear();
+        self.s.begun_for = self.target.clone();
+    }
+
+    /// The open project was there before the plan.
+    fn not_ours(&mut self) {
+        self.fresh_project();
+        (self.s.ours, self.s.begun) = (false, None);
     }
 
     /// Nothing of the last project holds for this one.
@@ -2248,7 +2483,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.s.choices.clear();
     }
 
-    /// The TrustZone question, when the plan answers it.
+    /// The TrustZone question, when the plan answers it. It can be on screen a moment before its buttons are.
     fn trustzone(&mut self, title: &str, choice: &str) -> R<bool> {
         let els = self.look(title, false)?.elements.clone();
         if choice.is_empty() || !norm(title).contains("trustzone") && !els.iter().any(|e| norm(&e.name).contains("trustzone")) {
@@ -2262,24 +2497,26 @@ impl<'a, W: World> Runner<'a, W> {
         for e in [&radio, &button].into_iter().flatten() {
             self.click(e)?;
         }
-        Ok(radio.is_some() || button.is_some())
+        Ok(true)
     }
 
     fn op_open(&mut self, step: &Step) -> R {
         let path = full(&step.target);
         self.todo(&format!("open {}", step.target), None, &mut |r| {
-            r.refresh()?;
-            let open = r.project_path("");
-            if same_file(&open, &path) {
+            let was = r.s.ioc.clone();
+            if same_file(&r.locate()?, &path) {
+                if !same_file(&was, &path) {
+                    r.not_ours();
+                }
                 return Ok(SAME);
             }
+            let made_by_us = r.s.ours && same_file(&was, &path);
             r.load(&path)?;
-            r.fresh_project();
-            r.s.ours = false;
+            r.not_ours();
+            r.s.ours = made_by_us;
             Ok(DONE)
         })?;
-        self.backup();
-        Ok(())
+        self.backup()
     }
 
     fn op_reopen(&mut self, step: &Step) -> R {
@@ -2288,18 +2525,43 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Open an .ioc file in the CubeMX that is running.
     fn load(&mut self, path: &str) -> R {
+        self.opening = true;
+        let done = self.load_file(path);
+        self.opening = false;
+        done
+    }
+
+    fn load_file(&mut self, path: &str) -> R {
         if !Path::new(path).is_file() {
             return fail(format!("File not found: {path}"));
         }
-        self.guard(&[])?;
-        self.keys("ctrl+l")?;
-        let Some(title) = self.wait(8.0, |r| Ok(r.dialogs()?.into_iter().rfind(|t| !t.is_empty())))? else { return fail("The window to open a project is not on screen.") };
-        let (text, els) = self.read_dialog(&title)?;
-        let Some(field) = els.iter().filter(|e| e.role == "text").max_by_key(|e| e.rect.y).filter(|_| !text.to_lowercase().contains("would you like to save")) else {
-            return self.guard(&[]).and(fail("CubeMX asked something before it opened the project.")); // save the open project first?
-        };
-        self.type_into(field, path)?;
+        self.refresh()?;
         let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let again = self.open_name() == name;
+        let chooser = |r: &mut Self| -> R<bool> { Ok(r.dialogs()?.last().is_some_and(|t| t == CHOOSER)) };
+        if !chooser(self)? {
+            self.guard(&[])?;
+            self.keys("ctrl+l")?;
+            // it may ask first whether the open project shall be saved
+            let there = self.until(8.0, |r| {
+                r.guard(&[])?;
+                chooser(r)
+            })?;
+            if !there {
+                return fail("The window to open a project is not on screen.");
+            }
+        }
+        let (_, els) = self.read_dialog(CHOOSER)?;
+        let Some(field) = els.iter().filter(|e| e.role == "text").max_by_key(|e| e.rect.y) else { return fail("The window to open a project has no field for the name.") };
+        self.sure = false;
+        self.type_into(field, path)?;
+        if again {
+            // the same file once more: do not take the old picture for the new one
+            self.until(2.0, |r| {
+                let s = r.look("", false)?;
+                Ok(!s.dialogs().is_empty() || !s.elements.iter().any(|e| e.name == "FindPeripheralComboBox"))
+            })?;
+        }
         let end = self.w.now() + 90.0;
         loop {
             self.seen.clear();
@@ -2307,7 +2569,7 @@ impl<'a, W: World> Runner<'a, W> {
             let there = snap.main().is_some_and(|m| m.title.contains(&name));
             match snap.dialogs().last() {
                 None if there && snap.elements.iter().any(|e| e.name == "FindPeripheralComboBox") => break,
-                Some(d) if !d.title.is_empty() && d.title != title => self.guard_for(&[], 90.0)?,
+                Some(d) if !d.title.is_empty() && d.title != CHOOSER => self.guard_for(&[], 90.0)?,
                 _ => {}
             }
             if self.w.now() > end {
@@ -2316,21 +2578,23 @@ impl<'a, W: World> Runner<'a, W> {
             self.w.sleep(0.1);
         }
         self.settle(0.3)?;
-        (self.s.ioc, self.s.begun, self.widened) = (path.into(), None, false);
+        (self.s.ioc, self.s.begun, self.widened, self.sure) = (path.into(), None, false, true);
         self.s.untitled.clear();
         self.refresh()
     }
 
-    /// One copy of a file that was there before us, before the first change.
-    fn backup(&mut self) {
+    /// One copy of a file that was there before us, before the first change. No copy, no change.
+    fn backup(&mut self) -> R {
         let path = self.project_path("");
         if path.is_empty() || self.s.ours || self.s.backed_up.contains(&path) || !Path::new(&path).is_file() {
-            return;
+            return Ok(());
         }
         let stamp: String = learn::now_utc().chars().filter(char::is_ascii_digit).collect();
-        if std::fs::copy(&path, format!("{path}.stm32mx_backup_{stamp}")).is_ok() {
-            self.s.backed_up.push(path);
+        if let Err(e) = std::fs::copy(&path, format!("{path}.stm32mx_backup_{stamp}")) {
+            return fail(format!("{path} could not be copied before the first change ({e}), so nothing was changed."));
         }
+        self.s.backed_up.push(path);
+        Ok(())
     }
 
     fn op_save(&mut self, step: &Step) -> R {
@@ -2353,10 +2617,11 @@ impl<'a, W: World> Runner<'a, W> {
         };
         let latest = last_of(&self.steps, &[]);
         let earlier = last_of(&self.s.seen, &latest.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+        let irqs = self.w.chip(Ioc::read(Path::new(&target))?.text("Mcu.UserName")).unwrap_or_default().irqs;
         let wrong = |among: &[(String, Step)]| -> R<Vec<(Step, String)>> {
             let ioc = Ioc::read(Path::new(&target))?;
             let known = |k: &str| failed.iter().any(|f| f.strip_prefix(k).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
-            Ok(among.iter().filter(|(k, _)| !known(k)).map(|(_, s)| (s.clone(), not_in_file(&ioc, s))).filter(|(_, why)| !why.is_empty()).collect())
+            Ok(among.iter().filter(|(k, _)| !known(k)).map(|(_, s)| (s.clone(), not_in_file(&ioc, s, &irqs))).filter(|(_, why)| !why.is_empty()).collect())
         };
         let missing = wrong(&latest)?;
         if !missing.is_empty() {
@@ -2377,9 +2642,10 @@ impl<'a, W: World> Runner<'a, W> {
                 self.receipts.push(Receipt { step: s.line, status: BAD, message: format!("{why}, although the screen shows it. Send the line and the save line again.") });
             }
         }
-        let raw = std::fs::read_to_string(&target).unwrap_or_default();
+        // byte for byte, whatever its letters are written in
+        let raw: String = std::fs::read(&target).unwrap_or_default().into_iter().map(char::from).collect();
         if let Some(good) = without_spoiled_clock(&raw).filter(|_| !self.s.reopened) {
-            learn::write_whole(Path::new(&target), &good).map_err(|e| format!("{target}: {e}"))?;
+            std::fs::write(&target, good.chars().map(|c| c as u8).collect::<Vec<_>>()).map_err(|e| format!("{target}: {e}"))?;
             let id = self.s.id();
             self.s.run.failed.push(Entry { id, step: "saved clock".into(), why: "CubeMX wrote names instead of values into the clock part of the file".into(), solved: "lines taken out and the project opened again".into() });
             self.spoiled = true;
@@ -2409,30 +2675,35 @@ impl<'a, W: World> Runner<'a, W> {
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ioc")) || folder.file_name() != path.file_stem() {
             return fail("CubeMX always saves as <Name>/<Name>.ioc: give a path like C:/work/demo/demo.ioc.");
         }
-        self.tab("Pinout & Configuration")?;
-        self.refresh()?;
+        // all of this before the first key: CubeMX writes at once
+        let open = self.locate()?;
+        let has_file = !self.open_name().is_empty();
+        if has_file && !same_file(&open, target) {
+            let open = first(&[&open, &self.main.title]).to_string();
+            return fail(format!("The open project already has its own file ({open}). Nothing was saved, because {target} would be another one: use its own path, or make a new project."));
+        }
         let stamp = || std::fs::metadata(path).and_then(|m| m.modified()).ok();
         let before = stamp();
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let titled = re!(r"STM32CubeMX (.*?)\*?(?::|$)").captures(&self.main.title).is_some_and(|m| m[1] == name);
+        if !has_file && before.is_some() {
+            return fail(format!("{target} already exists and is another project; choose a new name."));
+        }
+        self.tab("Pinout & Configuration")?;
         self.keys("ctrl+s")?;
-        let asks = self.until(if titled { 0.4 } else { 5.0 }, |r| Ok(r.dialogs()?.iter().any(|t| t.contains("Save Project As"))))?;
-        if asks {
-            if before.is_some() {
-                self.keys("esc")?;
-                return fail(format!("{target} already exists and is another project; choose a new name."));
+        if has_file {
+            self.until(0.4, |r| Ok(!r.dialogs()?.is_empty()))?;
+        } else {
+            if !self.until(5.0, |r| Ok(r.dialogs()?.iter().any(|t| t.contains("Save Project As"))))? {
+                return fail("The window to save the project did not open.");
             }
             let Some(field) = self.all("Save Project As", |e| e.role == "text")?.into_iter().next() else { return fail("The field for the folder is not on screen.") };
             self.type_into(&field, &folder.to_string_lossy())?;
-        } else if !titled {
-            return fail(format!("The open project already has its own file ({}); it was saved there, not as {target}.", self.main.title));
         }
         self.guard(&[])?;
         if !self.until(10.0, |r| Ok(stamp().is_some() && stamp() != before && !r.look("", false)?.windows.is_empty()))? {
             return fail(format!("CubeMX did not write {target}."));
         }
         self.refresh()?;
-        (self.s.ioc, self.s.begun) = (target.into(), None);
+        (self.s.ioc, self.s.begun, self.sure) = (target.into(), None, true);
         self.s.untitled.clear();
         for (subject, chosen) in std::mem::take(&mut self.s.choices) {
             session::record(target, &format!("practice::{subject}"), &subject, &chosen, "ai_practice", "");
@@ -2445,7 +2716,7 @@ impl<'a, W: World> Runner<'a, W> {
         let ioc = self.project_path("");
         let folder = Path::new(&ioc).parent().map(PathBuf::from).unwrap_or_default();
         if !ioc.is_empty() && Path::new(&ioc).is_file() {
-            self.backup();
+            self.backup()?;
             let found = session::audit(&ioc, &Ioc::read(Path::new(&ioc))?);
             if !found.is_empty() && self.s.practice && session::in_practice_folder(&ioc) {
                 for (key, what, _) in &found {
@@ -2459,12 +2730,16 @@ impl<'a, W: World> Runner<'a, W> {
                     evidence: found.iter().map(|(_, what, why)| format!("- {what}: {why}")).collect::<Vec<_>>().join("\n"),
                     choices: vec!["proceed as configured".into(), "change them first".into()],
                     keys: found.into_iter().map(|(key, ..)| key).collect(),
+                    ioc,
                 });
                 return Err(Stop::Ask);
             }
         }
         let before = compile::newest(&folder);
+        // after an answer CubeMX goes on by itself, or it stops because the user said no: do not press it again
+        let under_way = std::mem::take(&mut self.s.under_way);
         match self.named("push button", "GENERATE CODE")?.into_iter().next() {
+            _ if under_way => {}
             Some(b) => self.click(&b)?,
             None => self.keys("alt+k")?,
         }
@@ -2505,18 +2780,22 @@ impl<'a, W: World> Runner<'a, W> {
                 session::record(&ioc, "practice::supply", "Power supply of the chip (CubeMX warned that SMPS is off)", "SMPS", "ai_practice", "");
                 return self.generate(false);
             } else {
+                self.s.under_way = true; // when this stops here, CubeMX waits in the middle of the work
                 self.ask_dialog(&title, &text, &els)?;
+                self.s.under_way = false;
             }
         }
         if done || compile::newest(&folder) > before {
             return Ok(DONE);
         }
+        if under_way && !worked {
+            return fail("Not generated: after the answer to its question CubeMX made no code.");
+        }
         fail("The code was not generated: CubeMX showed no result and no file of the project changed.")
     }
 
     fn set_toolchain(&mut self, name: &str) -> R<Status> {
-        self.tab("Project Manager")?;
-        self.settle(0.1)?;
+        self.project_page()?;
         let field = |r: &mut Self| -> R<Option<El>> { Ok(r.all("", |e| e.role == "combo box" && e.items.iter().any(|i| norm(i).contains("cmake")))?.into_iter().next()) };
         let Some(at) = self.wait(3.0, field)? else { return fail("The Toolchain / IDE list is not on screen.") };
         if norm(&at.value) == norm(name) {
@@ -2532,12 +2811,11 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Compile what was generated; one error or warning is enough to say 'not clean'.
     fn op_build(&mut self) -> R {
-        if self.receipts.iter().any(|r| r.step == "generate" && r.status == BAD) {
+        if self.s.stale {
             return fail("Not compiled: the code was not generated.");
         }
         self.todo("build", None, &mut |r| {
-            r.refresh()?;
-            let ioc = r.project_path("");
+            let ioc = r.locate()?;
             if ioc.is_empty() {
                 return fail("Not compiled: the file of the open project is not known. Add a save line, or a line: open <path of the .ioc>.");
             }
@@ -2649,8 +2927,16 @@ impl<'a, W: World> Runner<'a, W> {
             if self.s.rest.is_none() {
                 return fail("Nothing to continue; send a plan.");
             }
+            self.going = true;
             if self.s.token != self.w.token() {
-                self.start_over(); // CubeMX was closed in between
+                self.start_over()?; // CubeMX was closed in between
+                return Ok(true);
+            }
+            let failed = std::mem::take(&mut self.s.bad); // still so, unless it works now
+            self.receipts.extend(failed.into_iter().map(|(step, message)| Receipt { step, status: BAD, message }));
+            let at_start = self.s.rest.iter().any(|(r, _)| r.first().is_some_and(|s| STARTS.contains(&s.kind.as_str())));
+            if self.other_project()? && !at_start {
+                self.start_over()?; // the rest of the plan must not land in a project that the user has opened since
             }
             return Ok(true);
         }
@@ -2660,22 +2946,33 @@ impl<'a, W: World> Runner<'a, W> {
         }
         if self.s.token != self.w.token() {
             // another CubeMX: what is remembered is about projects that are no longer open
-            let Session { ids, failures, shown_traps, run, practice, ioc, .. } = std::mem::take(&mut self.s);
-            self.s = Session { token: self.w.token(), ids, failures, shown_traps, run, practice, ioc, ..Default::default() };
+            let Session { ids, failures, shown_traps, run, backed_up, .. } = std::mem::take(&mut self.s);
+            self.s = Session { token: self.w.token(), ids, failures, shown_traps, run, backed_up, ..Default::default() };
         }
-        let practice = steps.iter().any(|s| s.kind == "practice");
+        self.going = false;
+        self.s.bad.clear();
+        self.s.under_way = false;
+        let practice = match steps.iter().rfind(|s| s.kind == "practice") {
+            Some(s) => Some(tick("practice", first(&[&s.target, "on"]))? == "true"),
+            None => None,
+        };
         let mut steps: Vec<Step> = steps.into_iter().filter(|s| s.kind != "practice").collect();
         self.target = steps.iter().find(|s| s.kind == "save").map_or(String::new(), |s| full(&s.target));
         self.keep_plan(&steps); // before the first look: CubeMX may hang right now
-        self.refresh()?;
-        if practice {
-            let open = self.project_path("");
-            let at = first(&[&self.target, &open]).to_string();
+        if self.other_project()? {
+            // the user has opened it: nothing that is remembered holds for it
+            self.not_ours();
+            self.s.ioc.clear();
+            self.s.untitled.clear();
+        }
+        if practice == Some(true) {
+            self.same_project()?;
+            let at = if self.target.is_empty() { self.project_path("") } else { self.target.clone() };
             if !session::in_practice_folder(&at) {
                 return fail("'practice on' only works for a project saved inside a folder called 'practice'.");
             }
-            self.s.practice = true;
         }
+        self.s.practice = practice.unwrap_or(self.s.practice);
         for f in &mut self.s.failed {
             f.old = true; // the AI decides about those; a second try belongs to its own plan
         }
@@ -2708,18 +3005,35 @@ impl<'a, W: World> Runner<'a, W> {
         self.refresh()?;
         self.until(60.0, |r| Ok(r.dialogs()?.iter().all(|t| !t.is_empty())))?; // a project that is still loading
         let open = self.dialogs()?;
-        let starts_new = steps.first().is_some_and(|s| s.kind == "new") && open.last().is_some_and(|t| t.starts_with("New Project") || REFRESH.iter().any(|(r, _)| r == t));
-        if !open.is_empty() && !starts_new {
+        // a step that was interrupted by a question goes on in its own window
+        let its_own = steps.first().zip(open.last()).is_some_and(|(s, t)| match s.kind.as_str() {
+            "new" => t.starts_with("New Project") || REFRESH.iter().any(|(r, _)| r == t),
+            "open" | "reopen" => t == CHOOSER,
+            "generate" => self.s.under_way,
+            _ => false,
+        });
+        if !open.is_empty() && !its_own {
             self.guard(&[])?; // an answered question may let a new project load
             self.until(30.0, |r| Ok(r.dialogs()?.is_empty()))?;
             self.settle(0.2)?;
         }
         self.refresh()?;
-        if steps.first().is_none_or(|s| !["new", "open"].contains(&s.kind.as_str())) {
-            self.backup();
+        let starts = |s: Option<&Step>| s.is_some_and(|s| STARTS.contains(&s.kind.as_str()));
+        if !starts(steps.first()) {
+            if !self.same_project()? {
+                return self.work(end);
+            }
+            self.backup()?;
         }
         for (i, step) in steps.iter().enumerate() {
             self.s.rest = Some((steps[i..].to_vec(), self.target.clone()));
+            self.refresh()?;
+            if i > 0 {
+                self.going = true;
+                if !starts(Some(step)) && !self.same_project()? {
+                    return self.work(end); // the user has opened another one
+                }
+            }
             self.s.save(); // a command that is stopped from outside can go on here
             if i > 0 && self.w.now() > end {
                 return Ok(false);
@@ -2767,6 +3081,7 @@ impl<'a, W: World> Runner<'a, W> {
             }
             if ["new", "open"].contains(&step.kind.as_str()) && self.receipts.last().is_some_and(|r| r.status == BAD) {
                 self.s.rest = None;
+                self.steps.truncate(i);
                 return Ok(true); // everything after this would land in the wrong project
             }
             if step.kind == "save" && self.stuck() {
@@ -2791,14 +3106,14 @@ impl<'a, W: World> Runner<'a, W> {
         if how == Health::Closed {
             return fail("The user closed CubeMX, so nothing more was done. If the work should go on: stm32mx run continue. It opens CubeMX again and repeats what was not saved.");
         }
-        if how == Health::Stuck && !self.s.ours {
+        if how == Health::Stuck && !(self.s.ours && self.w.only_ours()) {
             self.s.pending = Some(Ask {
                 kind: "hangs".into(),
                 subject: "CubeMX hangs".into(),
                 question: "CubeMX has not reacted for 3 minutes. End it and start it again? What was not saved in the open project is lost.".into(),
                 evidence: format!("Open project: {}", self.main.title),
                 choices: vec!["end it and start again".into(), "wait".into()],
-                keys: vec![],
+                ..Default::default()
             });
             return Err(Stop::Ask);
         }
@@ -2810,34 +3125,45 @@ impl<'a, W: World> Runner<'a, W> {
         let id = self.s.id();
         self.s.run.failed.push(Entry { id, step: "CubeMX".into(), why: if how == Health::Stuck { "it hung" } else { "it ended by itself" }.into(), solved: "started again".into() });
         self.receipts.push(Receipt { step: "CubeMX stopped; it was started again and the work repeated".into(), status: "ok", message: String::new() });
-        self.start_over();
-        Ok(())
+        self.start_over()
     }
 
-    /// A new CubeMX has no project: open the saved one, or make the new one again, then every line since.
-    fn start_over(&mut self) {
-        let target = self.s.rest.as_ref().map_or(String::new(), |(_, t)| t.clone());
-        let left = self.s.rest.take().map_or(vec![], |(s, _)| s);
-        let mut lines = [self.s.seen.clone(), self.s.all.clone()].concat();
-        lines.sort_by(|a, b| a.rank.total_cmp(&b.rank));
-        let first = match (&self.s.begun, left.first()) {
-            (_, Some(s)) if ["new", "open"].contains(&s.kind.as_str()) => Some(s.clone()), // it had not come that far
-            (Some(new), _) => Some(new.clone()),
-            _ if Path::new(&self.s.ioc).is_file() => Some(Step { kind: "open".into(), target: self.s.ioc.clone(), line: format!("open {}", self.s.ioc), ..Default::default() }),
-            _ => None,
+    /// Our project is not open (a new CubeMX, or the user has opened another one): open its file, or make the new one
+    /// again, then every line since.
+    fn start_over(&mut self) -> R {
+        let (left, target) = self.s.rest.clone().unwrap_or_default();
+        let at_start = left.first().filter(|s| ["new", "open"].contains(&s.kind.as_str()));
+        let first = match (at_start, &self.s.begun) {
+            (Some(s), _) => s.clone(), // it had not come that far
+            (_, Some(new)) => new.clone(),
+            _ if Path::new(&self.s.ioc).is_file() => Step { kind: "open".into(), target: self.s.ioc.clone(), line: format!("open {}", self.s.ioc), ..Default::default() },
+            _ => return fail("The project of this plan is not open any more, and it is not known where its file is. Nothing was clicked. Ask the user, then send the whole plan again with its new or open line."),
         };
+        // the lines of earlier plans too, unless this plan starts with a project of its own
+        let earlier = self.s.seen.iter().filter(|s| at_start.is_none() && !self.s.all.iter().any(|a| a.id == s.id)).cloned();
+        let mut lines: Vec<Step> = earlier.chain(self.s.all.iter().cloned()).collect();
+        lines.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+        self.s.all = lines.clone(); // it can happen once more before all is saved
         let ours = self.s.ours;
         self.fresh_project();
         self.s.untitled.clear();
-        (self.s.token, self.s.ours) = (self.w.token(), ours);
-        self.s.rest = Some((first.into_iter().chain(lines).collect(), target));
+        self.s.title.clear();
+        self.s.bad.clear();
+        self.s.under_way = false;
+        self.receipts.retain(|r| r.status != BAD); // each of these lines gets a new answer
+        (self.s.token, self.s.ours, self.sure) = (self.w.token(), ours, false);
+        self.s.rest = Some(([vec![first], lines].concat(), target));
         self.seen.clear();
+        Ok(())
     }
 
     /// The answer for the AI.
     pub fn answer(&mut self, end: R<bool>, seconds: f64) -> Value {
         let mut out = serde_json::Map::new();
-        let bad: Vec<Receipt> = self.receipts.iter().filter(|r| r.status == BAD).cloned().collect();
+        // not what failed in an earlier command and works now
+        let same = |r: &Receipt, b: &Receipt| r.status != BAD && r.step.strip_prefix(&b.step).is_some_and(|x| x.is_empty() || x.starts_with(" ("));
+        let bad: Vec<Receipt> = self.receipts.iter().enumerate().filter(|(i, b)| b.status == BAD && !self.receipts[i + 1..].iter().any(|r| same(r, b))).map(|(_, r)| r.clone()).collect();
+        self.receipts.retain(|r| r.status != BAD || bad.contains(r));
         self.s.failures.extend(bad.iter().map(|r| format!("{}: {}", r.step, r.message)));
         let over = self.s.failures.len().saturating_sub(60);
         self.s.failures.drain(..over);
@@ -2856,7 +3182,7 @@ impl<'a, W: World> Runner<'a, W> {
                 put("error", json!(why));
             }
             (done, _) => {
-                put("status", json!(if bad.is_empty() { DONE } else { BAD }));
+                put("status", json!(if !matches!(done, Ok(true)) { "not_finished" } else if bad.is_empty() { DONE } else { BAD }));
                 let next = if self.busy {
                     "The user is working in the CubeMX window, so nothing more was clicked. Tell them, then: stm32mx run continue".into()
                 } else if !matches!(done, Ok(true)) {
@@ -2879,8 +3205,17 @@ impl<'a, W: World> Runner<'a, W> {
         if !bad.is_empty() {
             put("not_done", bad.iter().map(|r| json!({"step": r.step, "why": r.message})).collect());
         }
-        put("steps", self.receipts.iter().map(|r| json!(format!("{}: {}", r.status, r.step))).collect());
-        let done_now: Vec<Step> = self.steps.iter().filter(|s| !["new", "open", "reopen", "save", "generate", "build", "lesson"].contains(&s.kind.as_str())).cloned().collect();
+        // a long list of what was right already helps nobody
+        let same = self.receipts.iter().filter(|r| r.status == SAME).count();
+        let brief = same > 30;
+        let mut said: Vec<Value> = self.receipts.iter().filter(|r| !brief || r.status != SAME).map(|r| json!(format!("{}: {}", r.status, r.step))).collect();
+        said.extend(brief.then(|| json!(format!("{SAME}: {same} more"))));
+        put("steps", said.into());
+        if self.s.rest.is_some() {
+            self.s.bad = bad.iter().map(|r| (r.step.clone(), r.message.clone())).collect();
+        }
+        let left = self.s.rest.as_ref().map_or(0, |(s, _)| s.len());
+        let done_now: Vec<Step> = self.steps.iter().take(self.steps.len().saturating_sub(left)).filter(|s| !["new", "open", "reopen", "save", "generate", "build", "lesson"].contains(&s.kind.as_str())).cloned().collect();
         self.s.seen.extend(done_now);
         if self.saved {
             put("saved_file", json!(self.s.ioc));
@@ -2905,7 +3240,7 @@ impl<'a, W: World> Runner<'a, W> {
 /// The message after code generation: Open Folder, Open Project, Close.
 fn generated(flat: &str, buttons: &[String]) -> bool {
     let has = |n: &str| buttons.iter().any(|b| norm(b) == n);
-    (flat.contains("code generation") || flat.contains("successfully generated")) && has("close") && !has("yes")
+    flat.contains("successfully generated") && has("close") && !has("yes")
 }
 
 fn edge_of(val: &str) -> Option<&'static str> {
@@ -2918,6 +3253,14 @@ fn edge_of(val: &str) -> Option<&'static str> {
     }
 }
 
+/// Does the title's name of a chip (`STM32U575ZITxQ`, x for any) stand for this part number? What the part has more
+/// than the name must not be the name of another chip: `STM32U575ZITx` is not STM32U575ZIT6Q.
+fn is_chip(shown: &str, part: &str, exists: impl Fn(&str) -> bool) -> bool {
+    let part = part.strip_suffix("TR").unwrap_or(part); // sold on a reel
+    let Some(rest) = part.get(shown.len()..).filter(|_| !shown.is_empty()) else { return false };
+    shown.chars().zip(part.chars()).all(|(s, p)| s == 'x' || s == p) && (rest.is_empty() || !exists(&format!("{shown}{rest}")))
+}
+
 /// CubeMX's error colour (a small cross, or the text of a bad value) in a part of the screen.
 fn pink(img: &Picture, corner: Rect, [l, t, r, b]: [i32; 4]) -> bool {
     let bad = |p: [u8; 3]| {
@@ -2927,12 +3270,15 @@ fn pink(img: &Picture, corner: Rect, [l, t, r, b]: [i32; 4]) -> bool {
     (t..b).flat_map(|y| (l..r).map(move |x| (x, y))).filter(|(x, y)| bad(img.at(x - corner.x, y - corner.y))).count() >= 4
 }
 
+/// Pins on one side of the chip, and the pixels from one to the next.
+fn pin_pitch(chip: &Chip, [l, t, r, b]: [f64; 4]) -> Option<(i32, f64)> {
+    let side = re!(r"QF[PN]\w*?(\d+)").captures(&chip.package)?[1].parse::<i32>().ok()? / 4;
+    Some((side, ((r - l) + (b - t)) / 2.0 / (side as f64 + 3.5)))
+}
+
 /// Where a pin is drawn, from its place on the package and the box around all pins.
-fn pin_place(chip: &Chip, place: &str, [l, t, r, b]: [f64; 4]) -> R<(i32, i32)> {
-    let sided = re!(r"QF[PN]\w*?(\d+)").captures(&chip.package).and_then(|m| m[1].parse::<i32>().ok());
-    let (Some(count), Ok(pos)) = (sided, place.parse::<i32>()) else { return fail(format!("Pins of a {} package cannot be clicked by position.", chip.package)) };
-    let side = count / 4;
-    let pitch = ((r - l) + (b - t)) / 2.0 / (side as f64 + 3.5);
+fn pin_place(chip: &Chip, place: &str, [l, t, r, b]: [f64; 4]) -> R<Rect> {
+    let (Some((side, pitch)), Ok(pos)) = (pin_pitch(chip, [l, t, r, b]), place.parse::<i32>()) else { return fail(format!("Pins of a {} package cannot be clicked by position.", chip.package)) };
     let depth = 1.75 * pitch;
     let along = depth + (((pos - 1) % side) as f64 + 0.5) * pitch;
     let (x, y) = match (pos - 1) / side {
@@ -2941,7 +3287,17 @@ fn pin_place(chip: &Chip, place: &str, [l, t, r, b]: [f64; 4]) -> R<(i32, i32)> 
         2 => (r - depth / 2.0, b - along),
         _ => (r - along, t + depth / 2.0),
     };
-    Ok((x.round() as i32, y.round() as i32))
+    // without its black edges
+    let (long, short) = ((depth * 0.7) as i32, (pitch * 0.6) as i32);
+    let (width, height) = if (pos - 1) / side % 2 == 0 { (long, short) } else { (short, long) };
+    Ok(Rect { x: x.round() as i32 - width / 2, y: y.round() as i32 - height / 2, width, height })
+}
+
+/// Where a row of a pin's list is when only `view` pixels of the list fit in its box: steps of the wheel to it, then its
+/// place below the title bar. One step moves the list by 30 pixels, until its end.
+fn list_row(index: i32, count: i32, view: i32) -> (i32, i32) {
+    let ticks = ((18 * (index + 1) - view).max(0) + 29) / 30;
+    (ticks, 18 * index + 9 - (30 * ticks).min((18 * count - view).max(0)))
 }
 
 /// The whole path. Git Bash and WSL write `C:/work` as `/c/work` and `/mnt/c/work`.

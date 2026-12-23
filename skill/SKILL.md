@@ -1,6 +1,6 @@
 ---
 name: stm32cubemx
-description: Create or change STM32 projects in STM32CubeMX with the stm32mx command, which works in the visible CubeMX window: pins, peripherals, clock tree, DMA, interrupts, FreeRTOS, TrustZone, code generation and a compile check. Use when the user wants an STM32 project or an .ioc file made, changed or checked, or CubeMX operated.
+description: "Create or change STM32 projects in STM32CubeMX with the stm32mx command, which works in the visible CubeMX window: pins, peripherals, clock tree, DMA, interrupts, FreeRTOS, TrustZone, code generation and a compile check. Use when the user wants an STM32 project or an .ioc file made, changed or checked, or CubeMX operated."
 ---
 
 # STM32CubeMX

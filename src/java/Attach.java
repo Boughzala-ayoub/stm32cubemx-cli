@@ -5,7 +5,8 @@ import com.sun.tools.attach.VirtualMachineDescriptor;
 public final class Attach {
     public static void main(String[] args) throws Exception {
         for (VirtualMachineDescriptor d : VirtualMachine.list()) {
-            if (!d.displayName().contains("STM32CubeMX")) continue;
+            boolean me = d.id().equals(String.valueOf(ProcessHandle.current().pid())); // a folder on our own command line may have the name
+            if (me || !d.displayName().contains("STM32CubeMX")) continue;
             VirtualMachine vm = VirtualMachine.attach(d);
             try {
                 vm.loadAgent(args[0], args[1]);

@@ -32,9 +32,11 @@ pub fn folder() -> PathBuf {
 }
 
 impl Mx {
-    /// CubeMX in this folder, if it is there.
+    /// CubeMX in this folder, if it is there. In an app of macOS the program that starts it is in another folder than
+    /// its Java parts and the list of chips, which are what we need.
     fn at(dir: &Path) -> Option<Mx> {
-        ["STM32CubeMX.exe", "STM32CubeMX"].iter().map(|n| dir.join(n)).find(|p| p.is_file()).map(|exe| Mx { dir: dir.into(), exe })
+        let there = |dir: PathBuf| ["STM32CubeMX.exe", "STM32CubeMX"].iter().map(|n| dir.join(n)).find(|p| p.is_file() && dir.join("db").is_dir()).map(|exe| Mx { dir, exe });
+        ["", "Contents/Resources", "Contents/MacOs", "Contents/MacOS", "../Resources"].iter().find_map(|sub| there(if sub.is_empty() { dir.into() } else { dir.join(sub) }))
     }
 
     pub fn find() -> Result<Mx, String> {
@@ -84,7 +86,7 @@ fn places() -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
         for base in [PathBuf::from("/Applications"), home().join("Applications")] {
             for app in ["STMicroelectronics/STM32CubeMX.app", "STM32CubeMX.app"] {
-                out.extend(["Contents/MacOs", "Contents/MacOS", "Contents/Resources"].map(|p| base.join(app).join(p)));
+                out.push(base.join(app));
             }
         }
     }
@@ -131,6 +133,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn in_an_app_of_macos_the_java_parts_are_found() {
+        let app = env::temp_dir().join(format!("stm32mx-app-{}/STM32CubeMX.app", std::process::id()));
+        for file in ["Contents/MacOs/STM32CubeMX", "Contents/Resources/STM32CubeMX", "Contents/Resources/db/mcu/families.xml"] {
+            fs::create_dir_all(app.join(file).parent().unwrap()).unwrap();
+            fs::write(app.join(file), "").unwrap();
+        }
+        for given in [app.clone(), app.join("Contents/MacOs")] {
+            assert!(Mx::at(&given).unwrap().dir.ends_with("Resources"));
+        }
+        fs::remove_dir_all(app.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_head_of_the_skill_is_valid_yaml() {
+        let head = SKILL.split("---").nth(1).unwrap();
+        for line in head.trim().lines() {
+            let (key, value) = line.split_once(": ").unwrap();
+            assert!(["name", "description"].contains(&key.trim()));
+            let quoted = value.len() > 2 && value.starts_with('"') && value.ends_with('"') && !value[1..value.len() - 1].contains(['"', '\\']);
+            assert!(quoted || !value.contains([':', '#', '"', '\'']), "{line}");
+        }
+    }
+
+    #[test]
     fn java_options_keep_their_backslashes_and_quotes() {
         assert_eq!(split_flags(r#"--add-exports java.desktop/sun.awt=ALL-UNNAMED -Dx="C:\a b\c""#), ["--add-exports", "java.desktop/sun.awt=ALL-UNNAMED", r"-Dx=C:\a b\c"]);
     }
@@ -140,8 +166,9 @@ mod tests {
         for (exe, bin, java) in [("STM32CubeMX.exe", "jre/bin", "windows and linux"), ("STM32CubeMX", "jre/Contents/Home/bin", "macos")] {
             let dir = env::temp_dir().join(format!("stm32mx-find-{}-{}", std::process::id(), java.replace(' ', "-")));
             fs::create_dir_all(dir.join(bin)).unwrap();
-            assert!(Mx::at(&dir).is_none());
             fs::write(dir.join(exe), "").unwrap();
+            assert!(Mx::at(&dir).is_none()); // only the starter
+            fs::create_dir_all(dir.join("db")).unwrap();
             let mx = Mx::at(&dir).unwrap();
             assert_eq!(mx.exe, dir.join(exe));
             assert!(mx.java().starts_with(dir.join(bin)) && mx.flags().iter().any(|f| f.starts_with("java.desktop/java.awt")));
