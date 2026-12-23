@@ -2,6 +2,8 @@
 
 Tell your AI what STM32 project you want. It sets everything in your STM32CubeMX window, generates the code and compiles it. Your own mouse and keyboard stay free while it works.
 
+https://github.com/user-attachments/assets/c46a2043-ee31-40b8-a4ef-7ea9b714fbd3
+
 One prompt, 4 minutes 13 seconds, compiled with 0 errors and 0 warnings. This is a real Claude Code session and a real CubeMX. The fast parts have a label, and a script moves the mouse and types in VS Code, in place of a person. The project from the video is in [`examples/DroneFC`](examples/DroneFC).
 
 **[Download the video](https://github.com/Boughzala-ayoub/stm32cubemx-cli/releases/latest/download/stm32mx-demo.mp4)** (MP4, 11 MB)
