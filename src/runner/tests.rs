@@ -22,6 +22,8 @@ const SETTINGS: &[Setting] = &[
     ("SPI1", "Data Size", Param, "8", None),
     ("ADC1", "IN0", Tick, "false", None),
     ("ADC1", "Continuous Requests", Param, "Disabled", Some(("SPI1", "Mode"))),
+    ("ADC1", "Enable Regular Conversions", Param, "Disable", None),
+    ("ADC1", "Number Of Conversion", Param, "1", None),
     ("ADC1", "A > Ratio", Param, "1", None),
     ("ADC1", "B > Ratio", Param, "1", None),
     ("PWR", "Power Regulator", List(&["LDO", "SMPS"]), "LDO", None),
@@ -79,6 +81,8 @@ struct Fake {
     lost_track: bool,
     lost_for_good: bool,
     closed_page: &'static str,
+    /// The dialog in front closes when it is read; this one follows a second later.
+    fleeting: Option<(f64, Dialog)>,
     signs: Vec<(String, bool)>,
 }
 
@@ -121,7 +125,8 @@ impl Fake {
     /// Rows of the table: the name, and the key of a value or nothing for the head of a section.
     fn params(&self) -> Vec<(&'static str, Option<&'static str>)> {
         let mut out = vec![];
-        for s in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 == Param) {
+        let hidden = |s: &Setting| s.1 == "Number Of Conversion" && self.get("ADC1", "Enable Regular Conversions") != "Enable";
+        for s in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 == Param && !hidden(s)) {
             if s.0 == "GPDMA1" {
                 out.extend(s.1.split_once(" > ").filter(|(tab, _)| *tab == self.channel).map(|(_, name)| (name, Some(s.1))));
             } else if let Some((section, name)) = s.1.split_once(" > ") {
@@ -326,8 +331,19 @@ impl World for Fake {
     fn sleep(&mut self, seconds: f64) {
         self.t += seconds;
     }
-    fn snap(&mut self, _title: &str, tables: bool) -> Option<Snap> {
+    fn snap(&mut self, title: &str, tables: bool) -> Option<Snap> {
         self.t += 0.01;
+        match self.fleeting {
+            Some((0.0, next)) if title.starts_with("Generating") => {
+                self.dialogs.pop_front();
+                self.fleeting = Some((self.t + 1.0, next));
+            }
+            Some((at, next)) if at > 0.0 && self.t > at => {
+                self.dialogs.push_back(next);
+                self.fleeting = None;
+            }
+            _ => {}
+        }
         self.bare = self.bare.saturating_sub(self.dialog().is_some_and(|d| d.0.starts_with("TrustZone")) as u32);
         if self.health.is_some() || self.unreadable {
             return None;
@@ -632,6 +648,20 @@ fn a_cubemx_that_hangs_with_the_users_project_is_not_ended_without_asking() {
 
 const DONE_MESSAGE: Dialog = ("Code Generation", "The Code is successfully generated under C:/x", &["Open Folder", "Open Project", "Close"]);
 const SMPS: Dialog = ("Warning: Power", "On this product SMPS must be enabled. Do you want to continue?", &["Yes", "No"]);
+
+#[test]
+fn a_window_that_closes_while_it_is_read_is_no_question() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.after_generate = vec![("Generating Project...", "", &["Cancel"])];
+    w.fleeting = Some((0.0, DONE_MESSAGE));
+    std::fs::create_dir_all(own.0.join("a/Core/Src")).unwrap();
+    std::fs::write(own.0.join("a/Core/Src/main.c"), "  hspi1.Init.DataSize = SPI_DATASIZE_4BIT;\n").unwrap();
+    let v = send(&mut w, &mut s, &format!("{PLAN}\nADC1: Number Of Conversion=2\nsave {}\nbuild", own.0.join("a/a.ioc").display()));
+    assert!(v["status"] == "applied" && w.pressed.last().unwrap() == "Code Generation: Close", "{v:#}");
+    assert!(v["steps"].to_string().contains("Enable Regular Conversions=Enable (needed for Number Of Conversion)") && w.get("ADC1", "Number Of Conversion") == "2", "{v:#}");
+    assert!(v["doubts"].as_array().unwrap().len() == 1 && v["doubts"][0].as_str().unwrap().starts_with("SPI1 sends 4 bits"), "{v:#}");
+}
 
 #[test]
 fn no_code_is_made_from_wrong_values() {

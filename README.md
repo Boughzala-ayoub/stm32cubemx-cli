@@ -66,6 +66,7 @@ You can write and run such a plan without an AI too: `stm32mx run plan.txt`.
 - If CubeMX crashes, it starts it again and repeats the work. If it hangs for 3 minutes, it does the same, but asks you first when the project is yours.
 - What helped is kept for the next project on your computer, in one folder that `stm32mx doctor` reads.
 - The job is finished when the compiler says 0 errors and 0 warnings.
+- A clean build can still do nothing on the board. So it also reads the generated code for defaults of CubeMX that hardly ever work: an SPI that sends 4 bits, an ADC that waits for a timer that never triggers it, DMA that the peripheral does not use, a pin interrupt that is not switched on. The AI gets the line that corrects each one.
 
 ## What it asks you
 

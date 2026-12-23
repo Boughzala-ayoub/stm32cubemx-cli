@@ -1,6 +1,6 @@
 //! Compile a generated project and count every error and warning. Nothing is downloaded or installed.
 
-use crate::{mx::quiet, setup::which};
+use crate::{mx::quiet, setup::which, text::Ioc};
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
@@ -192,6 +192,65 @@ pub fn project(folder: &Path, seconds: f64) -> Result<Built, String> {
     Ok(Built { ok: found.is_empty(), errors: count("error"), warnings: count("warning"), found, fixed, elf, memory })
 }
 
+/// The C code that CubeMX wrote for this project, without ST's drivers.
+pub fn code(folder: &Path) -> String {
+    let own = |p: &&PathBuf| p.extension().is_some_and(|e| e == "c") && !short(p, folder).split('/').any(|d| ["Drivers", "Middlewares", "build"].contains(&d));
+    files(folder).iter().filter(own).map(|p| String::from_utf8_lossy(&fs::read(p).unwrap_or_default()).replace("\r\n", "\n")).collect()
+}
+
+/// What compiles without a warning and still hardly ever works: mostly defaults of CubeMX that nobody looked at. The
+/// generated code is the place to look, since an .ioc does not hold what is left at its default.
+pub fn doubts(code: &str, ioc: &Ioc) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for m in crate::re!(r"\bh(spi\d+)\.Init\.DataSize = SPI_DATASIZE_4BIT;").captures_iter(code) {
+        let ip = m[1].to_uppercase();
+        out.insert(format!("{ip} sends 4 bits at a time, the default of CubeMX on this chip. Almost every device needs 8: {ip}: Data Size=8 Bits"));
+    }
+    for m in crate::re!(r"\bh(\w+)\.Init\.WordLength = UART_WORDLENGTH_8B;").captures_iter(code) {
+        if ["EVEN", "ODD"].iter().any(|p| code.contains(&format!("h{}.Init.Parity = UART_PARITY_{p};", &m[1]))) {
+            let ip = code.split(&format!("h{}.Instance = ", &m[1])).nth(1).and_then(|c| c.split(';').next()).unwrap_or(&m[1]);
+            out.insert(format!("{ip} sends 7 data bits, because the parity bit is one of the 8. For 8 data bits and parity: {ip}: Word Length=9 Bits"));
+        }
+    }
+    for m in crate::re!(r"= (ADC|DAC)\w*_T(\d+)_TRGO;").captures_iter(code) {
+        let tim = format!("TIM{}", &m[2]);
+        let init = code.split(&format!("void MX_{tim}_Init(void)\n{{")).nth(1).and_then(|c| c.split("\n}").next());
+        if init.is_none_or(|c| c.contains("MasterOutputTrigger = TIM_TRGO_RESET")) {
+            out.insert(format!("The {} waits for {tim}, which never gives a trigger: {tim}: Clock Source=Internal Clock; Trigger Event Selection=Update Event", &m[1]));
+        }
+    }
+    for m in crate::re!(r"\bh(adc\d*)\.Init\.(?:(ConversionDataManagement) = ADC_CONVERSIONDATA_DR|DMAContinuousRequests = DISABLE);").captures_iter(code) {
+        let (low, ip) = (&m[1], m[1].to_uppercase());
+        if m.get(2).is_some() && code.contains(&format!("_REQUEST_{ip};")) {
+            out.insert(format!("{ip} has a DMA channel but does not use it: {ip}: Conversion Data Management Mode=DMA Circular Mode"));
+        } else if m.get(2).is_none() && code.contains(&format!("hdma_{low}.Init.Mode = DMA_CIRCULAR;")) {
+            out.insert(format!("{ip} stops after one round of its circular DMA: {ip}: DMA Continuous Requests=Enabled"));
+        }
+    }
+    let irqs: Vec<&str> = crate::re!(r"HAL_NVIC_EnableIRQ\((\w+)_IRQn\);").captures_iter(code).filter_map(|m| m.get(1)).map(|m| m.as_str()).collect();
+    for m in crate::re!(r"(?i)(?:_REQUEST_|\bhdma_)((?:lp)?us?art\d+|i2c\d+)_[tr]x\b").captures_iter(code) {
+        let ip = m[1].to_uppercase();
+        let number = ip.trim_start_matches(|c: char| !c.is_ascii_digit());
+        // USART3_4_LPUART1 is for USART4 too
+        if !irqs.iter().any(|i| i.split('_').any(|part| part == ip || part == number && i.starts_with("USART") && ip.starts_with('U'))) {
+            out.insert(format!("{ip} has DMA but no interrupt of its own, which the HAL needs to end a transfer: irq {ip}{}", if ip.starts_with("I2C") { " event" } else { "" }));
+        }
+    }
+    for (key, _) in ioc.0.iter().filter(|(k, v)| !code.is_empty() && k.ends_with(".Signal") && v.starts_with("GPXTI")) {
+        let pin = key.trim_end_matches(".Signal");
+        let line = ioc.text(key).trim_start_matches("GPXTI").parse::<u32>().unwrap_or(99);
+        let on = irqs.iter().filter_map(|i| crate::re!(r"^EXTI(\d+)(?:_(\d+))?").captures(i)).any(|m| {
+            let n = |i| m.get(i).and_then(|x| x.as_str().parse::<u32>().ok());
+            let (a, b) = (n(1).unwrap_or(99), n(2).or(n(1)).unwrap_or(99));
+            (a.min(b)..=a.max(b)).contains(&line)
+        });
+        if !on && line < 99 && !ioc.text(&format!("{pin}.GPIO_ModeDefaultEXTI")).contains("_EVT_") {
+            out.insert(format!("{pin} is set up as an interrupt that is not switched on: irq EXTI{line}"));
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// Newest change below a project folder, without the .ioc and what a build makes.
 pub fn newest(folder: &Path) -> Option<SystemTime> {
     let mine = |p: &PathBuf| p.extension().is_some_and(|e| ["c", "h", "s", "ld", "txt", "json", "cmake", "ewp", "uvprojx", "cproject", "project"].iter().any(|x| e.eq_ignore_ascii_case(x))) && !short(p, folder).starts_with("build/") && !p.ends_with(".stm32cubemx_decisions.json");
@@ -220,6 +279,48 @@ CMake Warning at CMakeLists.txt:3 (message):
         let d = env::temp_dir().join(format!("stm32mx-{name}-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// `STM32MX_LOOK=<folder> cargo test real_projects -- --ignored --nocapture`
+    #[test]
+    #[ignore = "looks at real projects"]
+    fn doubts_about_real_projects() {
+        for ioc in files(Path::new(&env::var("STM32MX_LOOK").unwrap())).iter().filter(|p| p.extension().is_some_and(|e| e == "ioc")) {
+            println!("{}: {:#?}", ioc.display(), doubts(&code(ioc.parent().unwrap()), &Ioc::read(ioc).unwrap()));
+        }
+    }
+
+    #[test]
+    fn what_compiles_but_will_not_work_is_named() {
+        let bad = "  hspi2.Init.DataSize = SPI_DATASIZE_4BIT;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIG_T2_TRGO;
+  hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DR;
+  hadc3.Init.DMAContinuousRequests = DISABLE;
+  huart2.Instance = USART2;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.Parity = UART_PARITY_EVEN;
+  hlpuart1.Init.WordLength = UART_WORDLENGTH_8B;
+  hlpuart1.Init.Parity = UART_PARITY_NONE;
+    hdma_adc3.Init.Mode = DMA_CIRCULAR;
+    NodeConfig.Init.Request = GPDMA1_REQUEST_ADC1;
+    handle.Init.Request = GPDMA1_REQUEST_USART3_RX;
+    hdma_i2c1_tx.Instance = DMA1_Stream6;
+    HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
+static void MX_TIM2_Init(void);
+static void MX_TIM2_Init(void)\n{
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;\n}\n";
+        let pins = Ioc::parse("PC13.Signal=GPXTI13\nPB7.Signal=GPXTI7\nPB1.Signal=GPXTI1\nPB1.GPIO_ModeDefaultEXTI=GPIO_MODE_EVT_RISING\nPA5.Signal=GPIO_Output");
+        let found = doubts(bad, &pins);
+        let starts = ["ADC1 has a DMA", "ADC3 stops", "I2C1 has DMA", "PC13 is", "SPI2 sends", "The ADC waits for TIM2", "USART2 sends 7", "USART3 has DMA"];
+        assert!(found.len() == starts.len() && found.iter().zip(starts).all(|(f, s)| f.starts_with(s)), "{found:#?}");
+        let good = bad
+            .replace("4BIT", "8BIT")
+            .replace("WORDLENGTH_8B", "WORDLENGTH_9B")
+            .replace("TRGO_RESET", "TRGO_UPDATE")
+            .replace("DATA_DR", "DATA_DMA_CIRCULAR")
+            .replace("DISABLE", "ENABLE")
+            .replace("EXTI9_5_IRQn);", "EXTI4_15_IRQn);\n HAL_NVIC_EnableIRQ(USART3_4_LPUART1_IRQn);\n HAL_NVIC_EnableIRQ(I2C1_EV_IRQn);");
+        assert_eq!(doubts(&good, &pins), Vec::<String>::new());
     }
 
     #[test]

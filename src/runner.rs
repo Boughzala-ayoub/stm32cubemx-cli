@@ -110,6 +110,8 @@ pub struct Runner<'a, W: World> {
     busy: bool,
     /// ST's files rule out lines of this plan.
     refused: bool,
+    /// What compiles but will hardly work.
+    doubts: Vec<String>,
     steps: Vec<Step>,
     target: String,
     round: Round,
@@ -141,6 +143,7 @@ impl<'a, W: World> Runner<'a, W> {
             learned_now: vec![],
             busy: false,
             refused: false,
+            doubts: vec![],
             steps: vec![],
             target: String::new(),
             round: Round::First,
@@ -396,9 +399,10 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(self.look("", false)?.dialogs().iter().map(|d| d.title.clone()).collect())
     }
 
-    /// Texts and buttons of a dialog.
+    /// Texts and buttons of a dialog; nothing when it has just closed. The helper shows another window then.
     fn read_dialog(&mut self, title: &str) -> R<(String, Vec<El>)> {
-        let els = self.look(title, false)?.elements.clone();
+        let snap = self.look(title, false)?;
+        let els = if snap.dialogs().iter().any(|d| d.title == title) { snap.elements.clone() } else { vec![] };
         let text: Vec<&str> = els.iter().filter(|e| ["label", "text"].contains(&e.role.as_str())).map(|e| first(&[&e.name, &e.value])).filter(|t| !t.is_empty()).collect();
         Ok((text.join(" | "), els))
     }
@@ -958,17 +962,28 @@ impl<'a, W: World> Runner<'a, W> {
         if !found.is_empty() {
             return self.set_mode(found, key, val);
         }
-        if self.find_param_tab(key)? {
+        let seen = self.find_param_tab(key);
+        if let Ok(true) = seen {
             return self.set_param(key, val);
         }
-        if page == "pwr" && norm(key) == "powerregulator" {
-            // invisible until another setting is on
-            let status = self.one_setting("Power saving mode", "on")?;
-            self.receipts.push(Receipt { step: format!("PWR: Power saving mode=on (needed for {key})"), status, message: String::new() });
-            if self.until(1.0, |r| r.find_param_tab(key))? {
-                return self.set_param(key, val);
+        // some settings are invisible until another one is on
+        let switch = match page.as_str() {
+            "pwr" if norm(key) == "powerregulator" => Some(("Power saving mode", "on")),
+            p if p.starts_with("adc") && !norm(key).contains("inject") && norm(key) != "enableregularconversions" => Some(("Enable Regular Conversions", "Enable")), // U5, WBA, WL
+            _ => None,
+        };
+        if let (Ok(_) | Err(Stop::Fail(_)), Some((switch, on))) = (&seen, switch) {
+            match self.one_setting(switch, on) {
+                Ok(DONE) => {
+                    self.receipts.push(Receipt { step: format!("{}: {switch}={on} (needed for {key})", page.to_uppercase()), status: DONE, message: String::new() });
+                    self.until(1.0, |r| r.find_param_tab(key).or_else(|e| if let Stop::Fail(_) = e { Ok(false) } else { Err(e) }))?;
+                    return self.one_setting(key, val);
+                }
+                Ok(_) | Err(Stop::Fail(_)) => {}
+                Err(stop) => return Err(stop),
             }
         }
+        seen?;
         if self.unfold_mode(key)? {
             let found = self.mode_controls(key)?;
             return self.set_mode(found, key, val);
@@ -2847,12 +2862,14 @@ impl<'a, W: World> Runner<'a, W> {
         self.refresh()?;
         let ioc = self.project_path("");
         let folder = Path::new(&ioc).parent().map(PathBuf::from).unwrap_or_default();
+        let mut guessed = vec![];
         if !ioc.is_empty() && Path::new(&ioc).is_file() {
             self.backup()?;
             let found = session::audit(&ioc, &Ioc::read(Path::new(&ioc))?);
             if !found.is_empty() && self.s.practice && session::in_practice_folder(&ioc) {
-                for (key, what, _) in &found {
+                for (key, what, why) in &found {
                     session::record(&ioc, key, what, "proceed as configured", "ai_practice", "");
+                    guessed.push(format!("{what}: {why}"));
                 }
             } else if !found.is_empty() {
                 self.s.pending = Some(Ask {
@@ -2918,6 +2935,8 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         if done || compile::newest(&folder) > before {
+            self.doubts = compile::doubts(&compile::code(&folder), &Ioc::read(Path::new(&ioc)).unwrap_or_default());
+            self.doubts.extend(guessed);
             return Ok(DONE);
         }
         if under_way && !worked {
@@ -3384,6 +3403,9 @@ impl<'a, W: World> Runner<'a, W> {
             }
             put("note", json!("saved_file_says is read from the disk. A setting that is applied above but missing here equals ST's default, which CubeMX never writes; it is in force."));
             self.s.seen.clear();
+        }
+        if !self.doubts.is_empty() {
+            put("doubts", json!(self.doubts));
         }
         if let Some(b) = &self.built {
             put("build", serde_json::to_value(b).unwrap_or_default());

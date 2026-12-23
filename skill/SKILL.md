@@ -19,7 +19,8 @@ You write the whole job as one text plan. `stm32mx` starts CubeMX if needed, doe
    - `needs_user_decision` is a question for the user. Show them the question, the evidence and the choices. When they have replied: `stm32mx answer "<choice>" --words "<what they wrote>"`. The words go into the project's decision log, so they must be the user's own.
    - `known_traps` are tested fixes for this chip. Follow them.
 4. **Compare** `saved_file_says`, which is read from the disk, with the request, line by line. Send what is missing or different.
-5. **Finished** when `build` says 0 errors and 0 warnings. Tell the user the path of the .ioc, the pins, the clock, the build result, and what you chose for them. If a compiler or the firmware package is missing, say that the project is not compiled.
+5. **Clear `doubts`**: settings that compile but hardly ever work on the board, such as an SPI that sends 4 bits. Send the line that each one names, then `save` and `build` again. Leave one as it is only when the request asks for it.
+6. **Finished** when `build` says 0 errors and 0 warnings and no doubt is left without a reason. Tell the user the path of the .ioc, the pins, the clock, the build result, and what you chose for them. If a compiler or the firmware package is missing, say that the project is not compiled.
 
 ## Plan
 
@@ -37,7 +38,7 @@ pin PB8=I2C1_SCL
 USART2: Mode=Asynchronous; Baud Rate=57600; Word Length=9 Bits; Parity=Even
 TIM3: Clock Source=Internal Clock; Channel1=PWM Generation CH1; Prescaler=83; Counter Period=999; Pulse=500
 ADC1: IN1=IN1 Single-ended; Number Of Conversion=2; Rank 2 > Channel=Channel 2
-SPI1: Mode=Full-Duplex Master; Clock Phase (CPHA)=2 Edge
+SPI1: Mode=Full-Duplex Master; Data Size=8 Bits; Clock Phase (CPHA)=2 Edge
 CAN1: Activated=on; Prescaler=6
 FREERTOS: Interface=CMSIS_V2; TOTAL_HEAP_SIZE=32768
 task commTask; priority=High; stack=512; entry=StartCommTask
