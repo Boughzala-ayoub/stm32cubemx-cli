@@ -1,0 +1,530 @@
+//! The line to STM32CubeMX. A small Java helper (src/java) runs inside CubeMX: it reads the screen and gives
+//! CubeMX clicks and keys as Java events. The user's mouse and keyboard are never touched, and nothing here
+//! depends on the operating system.
+
+use crate::setup::Mx;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    hash::{BuildHasher, Hasher},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const HELPER: &[u8] = include_bytes!("java/helper.jar");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    pub fn right(&self) -> i32 {
+        self.x + self.width
+    }
+    pub fn bottom(&self) -> i32 {
+        self.y + self.height
+    }
+    pub fn cx(&self) -> i32 {
+        self.x + self.width / 2
+    }
+    pub fn cy(&self) -> i32 {
+        self.y + self.height / 2
+    }
+}
+
+/// One thing on the screen: a button, a field, a table cell.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct El {
+    pub role: String,
+    pub name: String,
+    pub value: String,
+    pub states: Vec<String>,
+    pub rect: Rect,
+    pub row: i32,
+    pub col: i32,
+    pub col_header: String,
+    pub row_label: String,
+    pub checked_state: String,
+    pub items: Vec<String>,
+}
+
+impl El {
+    pub fn is(&self, state: &str) -> bool {
+        self.states.iter().any(|s| s == state)
+    }
+}
+
+/// A table cell with the values of its model, also when it is scrolled out of view.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Cell {
+    pub col_header: String,
+    pub role: String,
+    pub name: String,
+    pub value: String,
+    pub text: String,
+    pub checked_state: String,
+    pub editable: bool,
+    pub screen_y: i32,
+}
+
+impl Cell {
+    pub fn label(&self) -> &str {
+        first(&[&self.text, &self.name])
+    }
+    pub fn title(&self) -> &str {
+        first(&[&self.name, &self.text])
+    }
+    pub fn shown(&self) -> &str {
+        if self.role == "check box" { &self.checked_state } else { first(&[&self.value, &self.name, &self.text]) }
+    }
+    pub fn read(&self) -> &str {
+        first(&[&self.name, &self.value, &self.text])
+    }
+}
+
+pub fn first<'a>(options: &[&'a str]) -> &'a str {
+    options.iter().find(|o| !o.is_empty()).copied().unwrap_or("")
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Table {
+    pub table_rect: Rect,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Win {
+    pub title: String,
+    pub is_dialog: bool,
+    pub is_popup: bool,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Snap {
+    pub ok: bool,
+    pub elements: Vec<El>,
+    pub tables: Vec<Table>,
+    pub windows: Vec<Win>,
+}
+
+impl Snap {
+    pub fn main(&self) -> Option<&Win> {
+        self.windows.iter().find(|w| !w.is_dialog && !w.is_popup && w.title.starts_with("STM32CubeMX"))
+    }
+    pub fn dialogs(&self) -> Vec<&Win> {
+        self.windows.iter().filter(|w| w.is_dialog).collect()
+    }
+}
+
+/// The CubeMX window as Java paints it, also when other windows cover it.
+pub struct Picture {
+    pub w: i32,
+    pub h: i32,
+    pub rgb: Vec<u8>,
+}
+
+impl Picture {
+    pub fn at(&self, x: i32, y: i32) -> [u8; 3] {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return [0; 3];
+        }
+        let i = (y * self.w + x) as usize * 3;
+        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Click { x: i32, y: i32, clicks: u32, right: bool },
+    Drag { x: i32, y: i32, x2: i32, y2: i32 },
+    /// More than zero is down.
+    Scroll { x: i32, y: i32, ticks: i32 },
+    Type(String),
+    /// Such as `ctrl+l`.
+    Keys(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Health {
+    Fine,
+    /// The program is there but its window does not react.
+    Stuck,
+    /// It crashed or was killed.
+    Gone,
+    /// The user closed it.
+    Closed,
+}
+
+/// Everything a plan needs from CubeMX. The tests put a small CubeMX of their own behind it.
+pub trait World {
+    /// Seconds since some start.
+    fn now(&self) -> f64;
+    fn sleep(&mut self, seconds: f64);
+    fn snap(&mut self, title: &str, tables: bool) -> Option<Snap>;
+    /// The field that has the cursor.
+    fn focused(&mut self) -> Option<El>;
+    /// Wait until CubeMX has worked off everything that is in its queue.
+    fn idle(&mut self, seconds: f64) -> bool;
+    /// `Err("user")` when the user is working in the CubeMX window at this moment.
+    fn act(&mut self, act: &Act) -> Result<(), String>;
+    fn picture(&mut self) -> Option<Picture>;
+    fn health(&mut self) -> Health;
+    /// Seconds since the user last clicked or typed in the CubeMX window.
+    fn user_idle(&mut self) -> f64;
+    /// Say in the CubeMX window what the AI does (`asks`: it waits for the user). Empty takes the sign away.
+    fn sign(&mut self, text: &str, asks: bool, seconds: u32);
+    /// Tells one CubeMX from the next.
+    fn token(&self) -> String;
+    /// Start CubeMX; one that hangs is ended first.
+    fn restart(&mut self) -> Result<(), String>;
+    /// Package and pins of a chip, from ST's own files.
+    fn chip(&self, part: &str) -> Result<Chip, String>;
+    fn compile(&mut self, folder: &std::path::Path) -> Result<crate::compile::Built, String> {
+        crate::compile::project(folder, 240.0)
+    }
+}
+
+/// `pins` are (name, position on the package).
+#[derive(Clone, Debug, Default)]
+pub struct Chip {
+    pub part: String,
+    pub package: String,
+    pub pins: Vec<(String, String)>,
+}
+
+pub struct Real {
+    mx: Mx,
+    begun: Instant,
+    port: u16,
+    token: String,
+    line: Option<BufReader<TcpStream>>,
+    pub started_with: String,
+}
+
+fn random_token() -> String {
+    let part = || std::hash::RandomState::new().build_hasher().finish(); // seeded by the system for each process
+    format!("{:016x}{:016x}", part(), part().rotate_left(17))
+}
+
+fn free_port() -> Result<u16, String> {
+    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+pub fn url(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// The helper as a file, one for each version.
+fn helper() -> Result<PathBuf, String> {
+    let hash = HELPER.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    let jar = crate::setup::folder().join(format!("helper-{hash:016x}.jar"));
+    if fs::metadata(&jar).is_ok_and(|m| m.len() == HELPER.len() as u64) {
+        return Ok(jar);
+    }
+    let part = jar.with_extension(format!("{}.tmp", std::process::id()));
+    fs::create_dir_all(crate::setup::folder()).and_then(|_| fs::write(&part, HELPER)).and_then(|_| fs::rename(&part, &jar)).map_err(|e| format!("{}: {e}", jar.display()))?;
+    Ok(jar)
+}
+
+fn note() -> PathBuf {
+    crate::setup::folder().join("helper.json")
+}
+
+/// CubeMX writes its token here when it is closed in the normal way.
+fn closed() -> PathBuf {
+    crate::setup::folder().join("closed")
+}
+
+/// A program of its own that stays when this command ends, and shows no console window.
+fn on_its_own(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED: u32 = 0x8 | 0x200; // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        const OUT_OF_JOB: u32 = 0x0100_0000; // some AI apps end everything that a command has started
+        if let Ok(child) = cmd.creation_flags(DETACHED | OUT_OF_JOB).spawn() {
+            return Ok(child);
+        }
+        cmd.creation_flags(DETACHED);
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    cmd.spawn()
+}
+
+/// No console window for a short helper program on Windows.
+pub fn quiet(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0800_0000);
+    cmd.stdin(Stdio::null())
+}
+
+impl Real {
+    pub fn new(mx: Mx) -> Real {
+        Real { mx, begun: Instant::now(), port: 0, token: String::new(), line: None, started_with: String::new() }
+    }
+
+    /// Reach a CubeMX that is running; false when there is none.
+    pub fn connect(&mut self) -> Result<bool, String> {
+        if self.read_note() {
+            return Ok(true);
+        }
+        let jar = helper()?;
+        let _ = fs::remove_file(note());
+        let agent = format!("port={},token={},closed={},info={}", free_port()?, random_token(), url(&closed().to_string_lossy()), url(&note().to_string_lossy()));
+        let out = quiet(Command::new(self.mx.java()).args(["--add-modules", "jdk.attach", "-cp"]).arg(&jar).arg("Attach").arg(&jar).arg(agent)).output();
+        let out = out.map_err(|e| format!("The Java of CubeMX could not be started: {e}"))?;
+        if out.status.code() == Some(3) {
+            return Ok(false);
+        }
+        for _ in 0..100 {
+            if self.read_note() {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let why = String::from_utf8_lossy(&out.stderr);
+        Err(format!("CubeMX is open but does not let the helper in. Ask the user to save their work and close CubeMX, then run the command again: it starts CubeMX itself. {}", why.lines().next().unwrap_or("")))
+    }
+
+    fn read_note(&mut self) -> bool {
+        let Some(at) = fs::read(note()).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()) else { return false };
+        self.port = at["port"].as_u64().unwrap_or(0) as u16;
+        self.token = at["token"].as_str().unwrap_or("").into();
+        self.line = None;
+        self.port > 0 && self.ping().is_some()
+    }
+
+    /// Start CubeMX with the helper in it and wait for its window.
+    pub fn start(&mut self) -> Result<(), String> {
+        let jar = helper()?;
+        (self.port, self.token, self.line) = (free_port()?, random_token(), None);
+        let agent = format!("-javaagent:{}=port={},token={},closed={},info=", jar.display(), self.port, self.token, url(&closed().to_string_lossy()));
+        let mut child = on_its_own(Command::new(self.mx.java_window()).current_dir(&self.mx.dir).args(self.mx.flags()).arg(agent).arg("-cp").arg(&self.mx.exe).arg("com.st.microxplorer.maingui.STM32CubeMX"))
+            .map_err(|e| format!("CubeMX could not be started: {e}"))?;
+        let end = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < end {
+            if let Some(code) = child.try_wait().ok().flatten() {
+                return Err(format!("CubeMX closed again right after the start ({code})."));
+            }
+            if self.ping().is_some() && self.snap("", false).is_some_and(|s| s.main().is_some_and(|w| w.rect.width >= 400)) {
+                fs::write(note(), json!({"port": self.port, "token": self.token}).to_string()).map_err(|e| e.to_string())?;
+                let _ = self.call("/window?large=1", 5.0);
+                std::thread::sleep(Duration::from_millis(500));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err("The CubeMX window did not open within 90 seconds.".into())
+    }
+
+    fn get(&mut self, path: &str, seconds: f64) -> Option<Vec<u8>> {
+        for _ in 0..2 {
+            // Java closes an idle connection after a while: then once more on a new one
+            match self.ask(path, seconds) {
+                Ok(body) => return Some(body),
+                Err(_) => self.line = None,
+            }
+        }
+        None
+    }
+
+    fn ask(&mut self, path: &str, seconds: f64) -> std::io::Result<Vec<u8>> {
+        let bad = || std::io::Error::other("not an answer of the helper");
+        if self.line.is_none() {
+            let s = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_millis(500))?;
+            s.set_nodelay(true)?;
+            self.line = Some(BufReader::new(s));
+        }
+        let line = self.line.as_mut().ok_or_else(bad)?;
+        line.get_ref().set_read_timeout(Some(Duration::from_secs_f64(seconds)))?;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Token: {}\r\n\r\n", self.token);
+        line.get_mut().write_all(request.as_bytes())?; // in one piece
+        let (mut head, mut size, mut ok) = (String::new(), 0usize, false);
+        loop {
+            head.clear();
+            if line.read_line(&mut head)? == 0 {
+                return Err(bad());
+            }
+            let l = head.trim().to_lowercase();
+            if l.starts_with("http/") {
+                ok = l.contains(" 200");
+            } else if let Some(n) = l.strip_prefix("content-length:") {
+                size = n.trim().parse().map_err(|_| bad())?;
+            } else if l.is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; size];
+        line.read_exact(&mut body)?;
+        if ok { Ok(body) } else { Err(bad()) }
+    }
+
+    fn ping(&mut self) -> Option<Value> {
+        let v: Value = serde_json::from_slice(&self.get("/ping", 1.0)?).ok()?;
+        self.started_with = v["started_with"].as_str().unwrap_or("").into();
+        Some(v)
+    }
+
+    /// One action. It is sent once only: a click that arrived twice would undo itself.
+    fn call(&mut self, path: &str, seconds: f64) -> Result<(), String> {
+        if self.ping().is_none() {
+            return Err("CubeMX does not answer.".into());
+        }
+        let body = self.ask(path, seconds).map_err(|e| {
+            self.line = None;
+            format!("CubeMX did not answer: {e}")
+        })?;
+        let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        if v["ok"] == true { Ok(()) } else { Err(v["error"].as_str().unwrap_or("it did not work").into()) }
+    }
+
+    pub fn png(&mut self) -> Option<Vec<u8>> {
+        self.get("/shot", 10.0)
+    }
+}
+
+impl World for Real {
+    fn now(&self) -> f64 {
+        self.begun.elapsed().as_secs_f64()
+    }
+
+    fn sleep(&mut self, seconds: f64) {
+        std::thread::sleep(Duration::from_secs_f64(seconds));
+    }
+
+    fn snap(&mut self, title: &str, tables: bool) -> Option<Snap> {
+        let path = format!("/snapshot?include_tables={}&interactive_only=0&max_elements=2000&max_table_rows=200&window_title={}", tables as u8, url(title));
+        let mut s: Snap = serde_json::from_slice(&self.get(&path, 4.0)?).ok()?;
+        if !s.ok {
+            return None;
+        }
+        let top = s.main().map_or(0, |w| w.rect.y);
+        s.elements.retain(|e| e.rect.width > 0 && e.rect.height > 0);
+        s.elements.sort_by_key(|e| ((e.rect.y - top).div_euclid(10), e.rect.x));
+        Some(s)
+    }
+
+    fn focused(&mut self) -> Option<El> {
+        let v: Value = serde_json::from_slice(&self.get("/focused", 2.0)?).ok()?;
+        serde_json::from_value(v.get("focused")?.clone()).ok()
+    }
+
+    fn idle(&mut self, seconds: f64) -> bool {
+        self.ask("/edt-idle", seconds).map_err(|_| self.line = None).is_ok()
+    }
+
+    fn act(&mut self, act: &Act) -> Result<(), String> {
+        let path = match act {
+            Act::Click { x, y, clicks, right } => format!("/click?x={x}&y={y}&clicks={clicks}&right={}", *right as u8),
+            Act::Drag { x, y, x2, y2 } => format!("/drag?x={x}&y={y}&x2={x2}&y2={y2}"),
+            Act::Scroll { x, y, ticks } => format!("/scroll?x={x}&y={y}&ticks={ticks}"),
+            Act::Type(text) => format!("/type?text={}", url(text)),
+            Act::Keys(combo) => format!("/keys?combo={}", url(combo)),
+        };
+        self.call(&path, 30.0)
+    }
+
+    fn picture(&mut self) -> Option<Picture> {
+        let raw = self.get("/shot?raw=1", 10.0)?;
+        let num = |at: usize| raw.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let (w, h) = (num(0)?, num(4)?);
+        (raw.len() == 8 + (w * h * 3) as usize).then(|| Picture { w, h, rgb: raw[8..].to_vec() })
+    }
+
+    fn health(&mut self) -> Health {
+        if self.ping().is_none() {
+            // Windows needs 2 s to say that nobody listens; a busy CubeMX still takes the call
+            if TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_secs(4)).is_ok() {
+                return Health::Stuck;
+            }
+            if fs::read_to_string(closed()).is_ok_and(|t| t == self.token) { Health::Closed } else { Health::Gone }
+        } else if self.idle(3.0) {
+            Health::Fine
+        } else {
+            Health::Stuck
+        }
+    }
+
+    fn user_idle(&mut self) -> f64 {
+        self.ping().and_then(|v| v["user_ms"].as_f64()).map_or(1e9, |ms| ms / 1000.0)
+    }
+
+    fn sign(&mut self, text: &str, asks: bool, seconds: u32) {
+        let _ = self.get(&format!("/sign?text={}&asks={}&seconds={seconds}", url(text), asks as u8), 1.0);
+    }
+
+    fn token(&self) -> String {
+        self.token.clone()
+    }
+
+    fn chip(&self, part: &str) -> Result<Chip, String> {
+        let db = self.mx.dir.join("db").join("mcu");
+        let read = |name: &str| fs::read(db.join(name)).map(|raw| String::from_utf8_lossy(&raw).into_owned()).map_err(|e| format!("{}: {e}", db.join(name).display()));
+        let families = read("families.xml")?;
+        let of = |tag: &str, key: &str| Some(tag.split_once(&format!(" {key}=\""))?.1.split('"').next()?.to_string());
+        let named = |tag: &&str| tag.starts_with("Mcu ") && of(tag, "RefName").as_deref() == Some(part);
+        let file = families.split('<').find(named).and_then(|t| of(t, "Name")).ok_or(format!("Chip '{part}' is not in the CubeMX database."))?;
+        let chip = read(&format!("{file}.xml"))?;
+        let tags = || chip.split('<');
+        let package = tags().find(|t| t.starts_with("Mcu ")).and_then(|t| of(t, "Package")).unwrap_or_default();
+        let pins = tags().filter(|t| t.starts_with("Pin ")).filter_map(|t| Some((of(t, "Name")?, of(t, "Position")?))).collect();
+        Ok(Chip { part: part.into(), package, pins })
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        let _ = self.ask("/exit", 2.0);
+        self.line = None;
+        for _ in 0..50 {
+            if self.ping().is_none() {
+                break;
+            }
+            self.sleep(0.1);
+        }
+        self.start()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_of_the_helper_is_read_and_sorted() {
+        let raw = r#"{"ok":true,"elements":[{"role":"label","name":"b","rect":{"x":50,"y":21,"width":5,"height":5},"rect_derived":false},
+            {"role":"label","name":"a","rect":{"x":10,"y":25,"width":5,"height":5}},{"role":"label","name":"gone","rect":{"x":1,"y":1,"width":0,"height":5}}],
+            "windows":[{"title":"Q","is_dialog":true,"rect":{}}]}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut real = Real::new(Mx::default());
+        (real.port, real.token) = (listener.local_addr().unwrap().port(), "t".into());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0; 2048];
+            let n = s.read(&mut buf).unwrap();
+            write!(s, "HTTP/1.1 200 OK\r\nContent-length: {}\r\n\r\n{raw}", raw.len()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let s = real.snap("New Project from a MCU/MPU", false).unwrap();
+        assert_eq!(s.elements.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(s.dialogs().len() == 1 && s.main().is_none());
+        let asked = server.join().unwrap();
+        assert!(asked.contains("X-Token: t") && asked.contains("window_title=New%20Project%20from%20a%20MCU%2FMPU "));
+    }
+}

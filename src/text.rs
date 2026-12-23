@@ -1,0 +1,508 @@
+//! Everything that is only text: the plan, names as CubeMX writes them, and the saved .ioc file.
+
+use crate::learn::Learned;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fs, path::Path, sync::LazyLock};
+
+pub const KINDS: [&str; 14] = ["practice", "new", "open", "pin", "dma", "irq", "clock", "save", "task", "queue", "toolchain", "generate", "build", "lesson"];
+
+/// CubeMX keeps a pin that already carries the signal, so pins go before modes. The clock goes after the
+/// peripherals, because it also has to fit theirs (48 MHz for USB).
+pub fn order(kind: &str) -> f64 {
+    match kind {
+        "practice" => -1.0,
+        "new" | "open" => 0.0,
+        "early" => 1.0,
+        "pin" => 2.0,
+        "set" => 3.0,
+        "task" | "queue" => 3.5,
+        "dma" => 4.0,
+        "irq" => 5.0,
+        "clock" => 6.0,
+        "toolchain" => 6.5,
+        "save" => 7.0,
+        "generate" => 8.0,
+        "build" => 8.5,
+        _ => 9.0,
+    }
+}
+
+pub type Opts = Vec<(String, String)>;
+
+/// One line of the plan.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    /// Tells two steps with the same words apart.
+    pub id: u64,
+    pub kind: String,
+    pub line: String,
+    pub target: String,
+    pub opts: Opts,
+    pub rank: f64,
+    /// Which of the options were changed by a learned rule.
+    pub learned: Vec<Learned>,
+}
+
+impl Step {
+    pub fn opt(&self, key: &str) -> Option<&str> {
+        self.opts.iter().rev().find(|(k, _)| norm(k) == key).map(|(_, v)| v.as_str())
+    }
+    /// `PA5` of `PA5=GPIO_Output`.
+    pub fn name(&self) -> &str {
+        self.target.split('=').next().unwrap_or("").trim()
+    }
+    pub fn func(&self) -> &str {
+        self.target.split_once('=').map_or("", |(_, f)| f.trim())
+    }
+}
+
+/// A pattern that is compiled once.
+#[macro_export]
+macro_rules! re {
+    ($pattern:expr) => {{
+        static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new($pattern).expect("a pattern of our own"));
+        &*RE
+    }};
+}
+
+pub fn norm(text: &str) -> String {
+    let kept: String = text.to_lowercase().chars().filter(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || ".+-".contains(*c)).collect();
+    kept.trim_matches('.').into()
+}
+
+/// A name in quotes, for the answers.
+pub fn q(text: &str) -> String {
+    format!("'{text}'")
+}
+
+pub fn list<S: AsRef<str>>(items: &[S]) -> String {
+    format!("[{}]", items.iter().map(|i| q(i.as_ref())).collect::<Vec<_>>().join(", "))
+}
+
+pub fn is_on(text: &str) -> bool {
+    ["on", "true", "1", "yes", "check", "checked", "enable", "enabled"].contains(&norm(text).as_str())
+}
+
+pub fn is_off(text: &str) -> bool {
+    ["off", "false", "0", "no", "uncheck", "unchecked", "disable", "disabled"].contains(&norm(text).as_str())
+}
+
+/// The number at the start; None when more digits hang on it, as in `0x10` or `12ab3`.
+fn leading_number(text: &str) -> Option<f64> {
+    let m = re!(r"^\s*(-?\d+(?:\.\d+)?)([\w.]*)").captures(text)?;
+    if m[2].contains(|c: char| c.is_ascii_digit()) { None } else { m[1].parse().ok() }
+}
+
+/// `57600 Bits/s` is `57600`, `47.5 Cycles` is `47.5`, `n/a` is nothing.
+pub fn same_value(shown: &str, wanted: &str) -> bool {
+    if norm(shown) == norm(wanted) {
+        return true;
+    }
+    let Some(want) = re!(r"^\s*(-?\d+(?:\.\d+)?)\s*(\S*)\s*$").captures(wanted) else { return false };
+    let Some(got) = leading_number(shown) else { return false };
+    want[1].parse::<f64>().is_ok_and(|w| w == got) && (want[2].is_empty() || norm(shown).contains(&norm(&want[2])))
+}
+
+pub fn words(text: &str) -> BTreeSet<String> {
+    re!(r"[a-z]+|\d+").find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
+}
+
+/// The one option that is meant, or an error with everything on offer.
+pub fn best<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String> {
+    let (w, all) = (norm(wanted), words(wanted));
+    let tests: [&dyn Fn(&str) -> bool; 5] = [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| norm(o).starts_with(&w), &|o| norm(o).contains(&w), &|o| all.is_subset(&words(o))];
+    for test in tests {
+        let hits: Vec<usize> = options.iter().enumerate().filter(|(_, o)| !o.as_ref().is_empty() && test(o.as_ref())).map(|(i, _)| i).collect();
+        match hits.len() {
+            0 => {}
+            1 => return Ok(hits[0]),
+            _ => break,
+        }
+    }
+    let offer: Vec<&str> = options.iter().map(|o| o.as_ref()).filter(|o| !o.is_empty()).collect();
+    Err(format!("{} is not one clear choice. On offer: {}", q(wanted), list(&offer)))
+}
+
+fn pair(text: &str) -> (String, String) {
+    match text.split_once('=') {
+        Some((k, v)) => (k.trim().into(), v.trim().into()),
+        None => (text.trim().into(), "on".into()),
+    }
+}
+
+/// The steps of a plan, in the order that avoids rework.
+pub fn parse_plan(text: &str) -> Result<Vec<Step>, String> {
+    let mut steps: Vec<Step> = vec![];
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = re!(r"(?i)^(pin\s+\w+(?:\s*=\s*[\w-]+)?)\s*:").replace(line, "$1;").into_owned(); // 'pin PB12: pull=up', as the answers word it
+        let end = line.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(line.len());
+        let (word, rest) = (line[..end].to_lowercase(), &line[end..]);
+        let is_kind = KINDS.contains(&word.as_str()) && (rest.is_empty() || rest.starts_with([' ', '\t']) && !rest.trim_start().starts_with('='));
+        let split = |t: &str| t.split(';').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect::<Vec<_>>();
+        let mut step = Step { line: line.clone(), ..Default::default() };
+        if is_kind {
+            let mut parts = if ["save", "open"].contains(&word.as_str()) { vec![rest.trim().trim_matches('"').to_string()] } else { split(rest) };
+            if !["clock", "lesson"].contains(&word.as_str()) && !parts.is_empty() {
+                step.target = parts.remove(0);
+            }
+            if word == "pin" {
+                // PH0/OSC_IN, PC14-OSC32_IN and PA13(JTMS/SWDIO) are PH0, PC14 and PA13
+                step.target = re!(r"(?i)^(P[A-Z]\d+)[^=]*(=|$)").replace(&step.target, "$1$2").into_owned();
+            }
+            step.opts = parts.iter().map(|p| pair(p)).collect();
+            step.kind = word;
+        } else {
+            let Some((head, rest)) = line.split_once(':').filter(|(h, _)| !h.trim().is_empty()) else {
+                return Err(format!("Plan line not understood: {}. Use 'PERIPHERAL: name=value; name=value' or a line that starts with {}.", q(&line), KINDS.join(", ")));
+            };
+            (step.kind, step.target) = ("set".into(), head.trim().into());
+            step.opts = split(rest).iter().map(|p| pair(p)).collect();
+        }
+        let early = step.kind == "set" && ["RCC", "SYS"].contains(&step.target.to_uppercase().as_str());
+        step.rank = order(if early { "early" } else { &step.kind });
+        steps.push(step);
+    }
+    if steps.iter().any(|s| s.kind == "build") {
+        // the compiler on this computer reads CMake projects
+        for (kind, target) in [("toolchain", "CMake"), ("generate", "")] {
+            if !steps.iter().any(|s| s.kind == kind) {
+                steps.push(Step { kind: kind.into(), line: format!("{kind} {target}").trim().into(), target: target.into(), rank: order(kind), ..Default::default() });
+            }
+        }
+    }
+    steps.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+    Ok(steps)
+}
+
+/// PLL1 dividers (letter, value) for `sysclk` MHz inside the limits of the family: wide VCO, no fraction.
+pub fn pll_dividers(src: f64, sysclk: f64, family: &str, out: char) -> Option<Vec<(char, u32)>> {
+    let u5 = family.starts_with("STM32U5");
+    let (lo, hi, ref_min) = if u5 { (128.0, 544.0, 4.0) } else { (192.0, 960.0, 2.0) };
+    // U5 PLL1R and H72x/H73x PLL1P take 1 or even, the other H7 PLL1P only even
+    let one = out == 'R' || family.starts_with("STM32H72") || family.starts_with("STM32H73");
+    for div in one.then_some(1).into_iter().chain((2..=128).step_by(2)) {
+        let vco = sysclk * div as f64;
+        if vco < lo || vco > hi {
+            continue;
+        }
+        for m in 1..if u5 { 17 } else { 64 } {
+            let input = src / m as f64;
+            let n = vco / input;
+            if (ref_min..=16.0).contains(&input) && (n - n.round()).abs() < 1e-9 && (4.0..=512.0).contains(&n) {
+                let side = (1..=128u32).find(|d| vco / *d as f64 <= 100.0)?; // keep the other outputs modest
+                let of = |x: char| if x == out { div } else if x == 'P' { side + side % 2 } else { side };
+                return Some(vec![('M', m), ('N', n.round() as u32), ('P', of('P')), ('Q', of('Q')), ('R', of('R'))]);
+            }
+        }
+    }
+    None
+}
+
+/// `secure`, `non-secure`, `M7` or `M4` as CubeMX words it.
+pub fn context_of<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String> {
+    let flat = |t: &str| t.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+    let full = match flat(wanted).as_str() {
+        "secure" | "s" | "m33s" => "cortexm33secure".to_string(),
+        "nonsecure" | "ns" | "m33ns" => "cortexm33nonsecure".to_string(),
+        other => other.to_string(),
+    };
+    let hits = |test: &dyn Fn(&str) -> bool| options.iter().enumerate().filter(|(_, o)| test(&flat(o.as_ref()))).map(|(i, _)| i).collect::<Vec<_>>();
+    let mut hit = hits(&|o| o == full);
+    if hit.is_empty() && !full.is_empty() {
+        hit = hits(&|o| o.ends_with(&full));
+    }
+    if hit.len() == 1 { Ok(hit[0]) } else { Err(format!("No context {}. On offer: {}", q(wanted), list(options))) }
+}
+
+// ---- the saved file -------------------------------------------------------------------------------------
+
+/// The lines of an .ioc file (Java properties), in their order.
+#[derive(Clone, Debug, Default)]
+pub struct Ioc(pub Vec<(String, String)>);
+
+impl Ioc {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+    pub fn text(&self, key: &str) -> &str {
+        self.get(key).unwrap_or("")
+    }
+    pub fn parse(text: &str) -> Ioc {
+        let (mut out, mut open) = (vec![], String::new());
+        for raw in text.lines() {
+            let line = raw.trim_start_matches([' ', '\t', '\u{c}', '\u{feff}']);
+            if open.is_empty() && (line.is_empty() || line.starts_with(['#', '!'])) {
+                continue;
+            }
+            open.push_str(line);
+            if open.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1 {
+                open.pop(); // goes on in the next line
+                continue;
+            }
+            out.push(split_property(&std::mem::take(&mut open)));
+        }
+        if !open.is_empty() {
+            out.push(split_property(&open));
+        }
+        Ioc(out)
+    }
+    pub fn read(path: &Path) -> Result<Ioc, String> {
+        let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Ioc::parse(&String::from_utf8(raw).unwrap_or_else(|e| e.as_bytes().iter().map(|b| *b as char).collect())))
+    }
+}
+
+fn split_property(line: &str) -> (String, String) {
+    let (mut skip, mut at) = (false, line.len());
+    for (i, c) in line.char_indices() {
+        match c {
+            _ if skip => skip = false,
+            '\\' => skip = true,
+            '=' | ':' => {
+                at = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let value = line.get(at + 1..).unwrap_or("").trim_start();
+    (unescape(line[..at].trim_end()), unescape(value))
+}
+
+fn unescape(text: &str) -> String {
+    let (mut out, mut chars) = (String::new(), text.chars());
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+fn exti_line(name: &str) -> Option<u32> {
+    re!(r"(?i)^exti\s*(?:line)?\s*(\d+)$").captures(name.trim())?[1].parse().ok()
+}
+
+/// Does an interrupt with this name cover the line? `EXTI15_10_IRQn` and `EXTI Line[15:10]` cover 12.
+pub fn covers_exti(name: &str, line: u32) -> bool {
+    let Some(m) = re!(r"(?i)EXTI(?:\s*line\s*\[?)?(\d+)(?:[_:](\d+))?").captures(name) else { return false };
+    let a: u32 = m[1].parse().unwrap_or(999);
+    let b = m.get(2).map_or(a, |b| b.as_str().parse().unwrap_or(999));
+    (a.min(b)..=a.max(b)).contains(&line)
+}
+
+pub fn exti_wanted(name: &str) -> Option<u32> {
+    exti_line(name)
+}
+
+pub fn mhz(text: &str) -> String {
+    re!(r"(?i)\s*mhz").replace_all(text, "").trim().into()
+}
+
+static IRQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^NVIC\d?\..*_IRQn$").expect("ours"));
+
+/// Why the saved file contradicts this step; empty when it does not. CubeMX does not write defaults, so only
+/// things that it always writes are looked at.
+pub fn not_in_file(ioc: &Ioc, step: &Step) -> String {
+    let (name, func) = (step.name(), step.func());
+    match step.kind.as_str() {
+        "pin" => {
+            let pin = name.to_uppercase();
+            let own = |what: &str| {
+                let hit = |k: &str| k.strip_prefix(pin.as_str()).is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit())) && k.rsplit_once('.').is_some_and(|(_, w)| w == what);
+                ioc.0.iter().rev().find(|(k, _)| hit(k)).map_or("", |(_, v)| v.as_str())
+            };
+            let signal = own("Signal");
+            if !func.is_empty() && signal.is_empty() {
+                return format!("{name} has no function in the saved file");
+            }
+            let f = func.to_uppercase();
+            if f.starts_with("GPIO_") && !f.contains("EXTI") && norm(signal) != norm(func) {
+                return format!("{name} is {signal} in the saved file");
+            }
+            let label = own("GPIO_Label");
+            if step.opt("label").is_some_and(|l| label.split(" [").next() != Some(l)) {
+                return format!("{name} has the label {} in the saved file", q(label));
+            }
+        }
+        "irq" if func.is_empty() || is_on(func) => {
+            let skip = ["GLOBAL", "INTERRUPT", "INTERRUPTS", "THE", "ON", "GO", "THROUGH", "LINE"];
+            let up = name.to_uppercase();
+            let words: Vec<&str> = re!(r"[A-Z0-9]{2,}").find_iter(&up).map(|m| m.as_str()).filter(|w| !skip.contains(w)).collect();
+            let hits: Vec<&str> = ioc
+                .0
+                .iter()
+                .filter(|(k, v)| IRQ.is_match(k) && v.starts_with("true"))
+                .filter(|(k, _)| exti_line(name).map_or_else(|| words.iter().any(|w| k.to_uppercase().contains(w)), |line| covers_exti(k, line)))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if hits.is_empty() {
+                return format!("the interrupt {} is not on in the saved file", q(name));
+            }
+            if let Some(p) = step.opt("priority")
+                && !hits.iter().any(|v| v.split(':').nth(1) == Some(p))
+            {
+                return format!("the interrupt {} does not have priority {p} in the saved file", q(name));
+            }
+        }
+        "dma" if !ioc.0.iter().any(|(k, v)| k.starts_with("Dma.") && norm(&format!("{k}{v}")).contains(&norm(name))) => return format!("there is no DMA request {name} in the saved file"),
+        "task" | "queue" => {
+            let whole = |v: &str| v.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
+            if !ioc.0.iter().any(|(k, v)| k.starts_with("FREERTOS.") && whole(v)) {
+                return format!("there is no {} {name} in the saved file", step.kind);
+            }
+        }
+        "clock" => {
+            for (key, line) in [("hclk", "RCC.HCLKFreq_Value"), ("sysclk", "RCC.SYSCLKFreq_VALUE")] {
+                let want = step.opt(key).and_then(|v| mhz(v).parse::<f64>().ok());
+                let got = ioc.get(line).and_then(|v| v.parse::<f64>().ok());
+                if let (Some(want), Some(got)) = (want, got)
+                    && (got - want * 1e6).abs() > 1.0
+                {
+                    return format!("{} is {} MHz in the saved file", key.to_uppercase(), got / 1e6);
+                }
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
+/// What the saved file says about the things the plan touched.
+pub fn ioc_lines(ioc: &Ioc, steps: &[Step]) -> Vec<String> {
+    let mine: BTreeSet<String> = steps.iter().filter(|s| s.kind == "set").map(|s| s.target.to_uppercase()).collect();
+    let mut heads: BTreeSet<String> = ["RCC.SYSCLKFreq_VALUE", "RCC.HCLKFreq_Value", "RCC.SYSCLKSource", "RCC.PLLSourceVirtual", "RCC.HSE_VALUE", "RCC.RTCClockSelection"].map(String::from).into();
+    heads.extend(mine.iter().map(|t| format!("RCC.{t}Freq_Value")));
+    if mine.iter().any(|t| t.starts_with("USB")) {
+        heads.extend(["RCC.48MHZClocksFreq_Value", "RCC.USBFreq_Value"].map(String::from));
+    }
+    let mut starts: Vec<String> = vec![];
+    for s in steps {
+        let up = s.target.to_uppercase();
+        match s.kind.as_str() {
+            "pin" => starts.extend([".", "-", "("].map(|c| format!("{}{c}", s.name().to_uppercase()))),
+            "set" if up != "RCC" => starts.extend([format!("{up}."), format!("VP_{up}_")]),
+            "task" | "queue" => starts.push("FREERTOS.".into()),
+            "dma" => starts.push("Dma.".into()),
+            _ => {}
+        }
+    }
+    let on_pin = |v: &str| {
+        let v = v.strip_prefix("S_").unwrap_or(v);
+        mine.iter().any(|m| v.strip_prefix(m.as_str()).is_some_and(|r| r.starts_with('_')))
+    };
+    let noise = re!(
+        r"IPParameters|GPIOParameters|^VP_.*\.Signal$|^NVIC\d?\.SecureFault|\.Locked$|(BusFault|DebugMonitor|HardFault|MemoryManagement|NonMaskableInt|PendSV|SVCall|UsageFault|SysTick)_IRQn|^Dma\.Request|RequestParameters$"
+    );
+    let sides = ioc.0.iter().filter(|(k, _)| re!(r"^CortexM\w+\.IPs$").is_match(k)).map(|(k, v)| {
+        // which TrustZone side a peripheral is on
+        let on: Vec<&str> = v.split(',').filter(|x| mine.contains(x.split(':').next().unwrap_or(""))).collect();
+        format!("{k}={}", on.join(","))
+    });
+    let lines = ioc.0.iter().filter(|(k, v)| {
+        !noise.is_match(k) && (heads.contains(k) || starts.iter().any(|s| k.starts_with(s.as_str())) || k.ends_with(".Signal") && on_pin(v) || re!(r"^NVIC\d?\..*_IRQn").is_match(k) && v.starts_with("true"))
+    });
+    sides.chain(lines.map(|(k, v)| format!("{k}={v}"))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(line: &str) -> Step {
+        parse_plan(line).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_plan_is_put_in_the_order_that_avoids_rework() {
+        let s = parse_plan(
+            "save C:/practice/a b/a b.ioc\nclock hse=8; hclk=180\nUSART2: Mode=Asynchronous; Baud Rate=57600\n# a remark\nirq USART2 global interrupt; priority=5\npin PA5=GPIO_Output; label=LED\nRCC: HSE=Crystal\ngenerate\nnew STM32F446RET6",
+        )
+        .unwrap();
+        assert_eq!(s.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>(), ["new", "set", "pin", "set", "irq", "clock", "save", "generate"]);
+        assert_eq!((s[1].target.as_str(), s[2].target.as_str(), s[2].opt("label"), s[5].opt("hclk"), s[6].target.as_str()), ("RCC", "PA5=GPIO_Output", Some("LED"), Some("180"), "C:/practice/a b/a b.ioc"));
+        assert!(parse_plan("please configure the uart").unwrap_err().contains("not understood"));
+        let kinds = |t: &str| parse_plan(t).unwrap().iter().map(|s| s.line.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds("save C:/a/a.ioc\nbuild"), ["toolchain CMake", "save C:/a/a.ioc", "generate", "build"]);
+        assert_eq!(kinds("generate\nbuild\ntoolchain Makefile"), ["toolchain Makefile", "generate", "build"]);
+    }
+
+    #[test]
+    fn a_pin_line_may_be_written_the_way_the_answers_word_it() {
+        assert_eq!(one("pin PB12: edge=both; pull=up").opts, [("edge".into(), "both".into()), ("pull".into(), "up".into())]);
+        assert_eq!(one("pin PB12=GPIO_EXTI12: label=KEY").target, "PB12=GPIO_EXTI12");
+        assert_eq!(one("pin PB12=GPIO_Output; label=A:B").opt("label"), Some("A:B"));
+        for (written, pin) in [("PH0/OSC_IN=RCC_OSC_IN", "PH0=RCC_OSC_IN"), ("PC14-OSC32_IN=RCC_OSC32_IN", "PC14=RCC_OSC32_IN"), ("PA13(JTMS/SWDIO)=SYS_JTMS-SWDIO", "PA13=SYS_JTMS-SWDIO"), ("PA5 = GPIO_Output", "PA5= GPIO_Output"), ("PA4", "PA4")] {
+            assert_eq!(one(&format!("pin {written}")).target, pin);
+        }
+    }
+
+    #[test]
+    fn values_and_names_are_matched_without_guessing() {
+        assert!(same_value("57600 Bits/s", "57600") && same_value("47.5 Cycles", "47.5") && same_value("48", "48 MHz") == same_value("48", "48MHz"));
+        assert!(!same_value("115200 Bits/s", "11520") && !same_value("n/a", "0") && !same_value("0x10", "0"));
+        assert_eq!(best(&["Disable", "Asynchronous", "Synchronous Master"], "asynchronous"), Ok(1));
+        assert_eq!(best(&["/ 1", "/ 2", "/ 16"], "/ 1"), Ok(0));
+        assert!(best(&["Input Capture direct mode", "Input Capture indirect mode"], "Input Capture").unwrap_err().contains("On offer"));
+        let names = ["Cortex-M33 secure", "Cortex-M33 non secure"];
+        assert_eq!((context_of(&names, "secure"), context_of(&names, "M33NS"), context_of(&names, "non_secure")), (Ok(0), Ok(1), Ok(1)));
+        assert!(context_of(&names, "M7").is_err());
+    }
+
+    #[test]
+    fn pll_dividers_hit_the_frequency_inside_the_limits() {
+        for (src, sys, family, out) in [(25.0, 400.0, "STM32H743ZITx", 'P'), (8.0, 480.0, "STM32H743ZITx", 'P'), (4.0, 160.0, "STM32U575ZITxQ", 'R'), (4.0, 48.0, "STM32U575ZITxQ", 'R')] {
+            let d = pll_dividers(src, sys, family, out).unwrap();
+            let of = |x: char| d.iter().find(|(l, _)| *l == x).unwrap().1;
+            assert!((src / of('M') as f64 * of('N') as f64 / of(out) as f64 - sys).abs() < 1e-6);
+            assert!(of(out) == 1 || of(out) % 2 == 0); // CubeMX offers no odd divider here
+        }
+        assert!(pll_dividers(8.0, 479.123, "STM32H743ZITx", 'P').is_none() && pll_dividers(25.0, 550.0, "STM32H743ZITx", 'P').is_none());
+        assert!(pll_dividers(25.0, 550.0, "STM32H723ZGTx", 'P').unwrap().contains(&('P', 1)));
+    }
+
+    #[test]
+    fn the_saved_file_has_the_last_word() {
+        let ioc = Ioc::parse(
+            "#MicroXplorer\nPA5.Signal=GPIO_Output\nPA5.GPIO_Label=LED\nPC14-OSC32_IN.Signal=RCC_OSC32_IN\nNVIC.EXTI15_10_IRQn=true\\:0\\:0\\:false\nNVIC1.EXTI13_IRQn=true\\:0\\:0\nNVIC.USART2_IRQn=true\\:5\\:0\nNVIC.OTG_FS_IRQn=true\\:0\\:0\nNVIC.TIM2_IRQn=false\\:0\\:0\nDma.USART2_RX.0.Mode=DMA_CIRCULAR\nFREERTOS.Tasks01=defaultTask,24;commTask,40,512\nRCC.HCLKFreq_Value=180000000\n",
+        );
+        for good in ["pin PA5=GPIO_Output; label=LED", "pin PC14=RCC_OSC32_IN", "irq EXTI13", "irq EXTI12", "irq USART2 global interrupt; priority=5", "irq USB On The Go FS global interrupt", "irq TIM2 global interrupt=off", "dma USART2_RX; Mode=Circular", "task commTask", "clock hclk=180 MHz", "USART2: Baud Rate=1"] {
+            assert_eq!(not_in_file(&ioc, &one(good)), "", "{good}");
+        }
+        for bad in ["pin PA5=GPIO_Input", "pin PA5=GPIO_Output; label=LED2", "pin PA50=GPIO_Output", "pin PA6=SPI1_MISO", "irq EXTI3", "irq TIM2 global interrupt", "irq USART2 global interrupt; priority=4", "dma USART2_TX", "queue rxQueue", "clock sysclk=180; hclk=168"] {
+            assert_ne!(not_in_file(&ioc, &one(bad)), "", "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_lines_of_the_saved_file_cover_what_the_plan_touched() {
+        let ioc = Ioc::parse("PA5.Signal=GPIO_Output\nPA5.Locked=true\nPA50.Signal=x\nPA2.Signal=S_USART2_TX\nUSART2.BaudRate=57600\nUSART2.IPParameters=BaudRate\nUSART3.BaudRate=9600\nNVIC.USART2_IRQn=true\\:5\\:0\nNVIC.HardFault_IRQn=true\nRCC.HCLKFreq_Value=180000000\nDma.USART2_RX.0.Mode=DMA_CIRCULAR\n");
+        let got = ioc_lines(&ioc, &parse_plan("pin PA5=GPIO_Output\nUSART2: Baud Rate=57600\ndma USART2_RX").unwrap());
+        assert_eq!(got, ["PA5.Signal=GPIO_Output", "PA2.Signal=S_USART2_TX", "USART2.BaudRate=57600", "NVIC.USART2_IRQn=true:5:0", "RCC.HCLKFreq_Value=180000000", "Dma.USART2_RX.0.Mode=DMA_CIRCULAR"]);
+    }
+
+    #[test]
+    fn java_properties_are_read_as_java_does() {
+        let ioc = Ioc::parse("a\\ b=1\\\n   2\n ! no\nk\\:x : v\\u0041\\\\\nempty=\n");
+        assert_eq!(ioc.0, [("a b", "12"), ("k:x", "vA\\"), ("empty", "")].map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+}
