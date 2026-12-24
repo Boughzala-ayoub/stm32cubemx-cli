@@ -18,8 +18,8 @@ You write the whole job as one text plan. `stm32mx` starts CubeMX if needed, doe
    - "Nothing was clicked" in `next` means that this chip does not have a pin or a pin function of your plan. The reason names the pins that do. Ask the user when they named the pin themselves, then send the whole plan again.
    - `needs_user_decision` is a question for the user. Show them the question, the evidence and the choices. When they have replied: `stm32mx answer "<choice>" --words "<what they wrote>"`. The words go into the project's decision log, so they must be the user's own.
    - `known_traps` are tested fixes for this chip. Follow them.
-4. **Compare** `saved_file_says`, which is read from the disk, with the request, line by line. Send what is missing or different.
-5. **Clear `doubts`**: settings that compile but hardly ever work on the board, such as an SPI that sends 4 bits. Send the line that each one names, then `save` and `build` again. Leave one as it is only when the request asks for it.
+4. **Compare `rates` with the request.** They are the clock and the SPI, UART and PWM rates that the saved file really gives. Correct a prescaler or period that gives another rate than the user wants. `stm32mx` has already compared each line of the plan with the saved file: `not_done` has what differs. Look up the lines under `not_verified` in `saved_file_says`, and name to the user those that it does not show either.
+5. **Clear `doubts`**: settings that compile but hardly ever work on the board, such as an SPI that sends 4 bits or runs at 80 Mbit/s. Send the line that each one names, then `save` and `build` again. Leave one as it is only when the request asks for it.
 6. **Finished** when `build` says 0 errors and 0 warnings and no doubt is left without a reason. Tell the user the path of the .ioc, the pins, the clock, the build result, and what you chose for them. If a compiler or the firmware package is missing, say that the project is not compiled.
 
 ## Plan
@@ -61,6 +61,10 @@ build
 - With TrustZone, add `context=secure` or `context=non-secure` to peripheral, pin and irq lines.
 - `practice on` is for when the user has said that this is a throwaway project and you may answer for them. It also needs a folder called `practice`. Ordinary CubeMX questions are then answered and logged as your choice.
 - `lesson when=<pattern of the failure>; trap=<what went wrong>; fix=<what worked>; proof=<KEY=VALUE from the saved .ioc>` keeps a fix for all later sessions. Send one when you beat a failure that was not in `known_traps`.
+
+## Check a project without changing it
+
+`stm32mx check C:/work/demo/demo.ioc plan.txt` compares a saved project with a plan and gives `differs`, `not_verified`, `rates` and `doubts`. Without the plan it gives the last two. It needs no CubeMX window. The status is `ok` only when nothing differs and no doubt is left.
 
 ## The user decides
 

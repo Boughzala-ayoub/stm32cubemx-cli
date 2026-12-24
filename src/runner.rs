@@ -5,12 +5,13 @@
 //! plan, then after opening the saved project again. When CubeMX itself stops, it is started again.
 
 use crate::{
+    check::{self, Verdict},
     compile::{self, Built},
     learn::{self, Rule, Taught},
     mx::{Act, Cell, Chip, El, Health, Picture, Rect, Snap, Win, World, first},
     re,
     session::{self, Ask, Entry, Failed, Run, Session},
-    text::{Ioc, Step, best, context_of, covers_exti, exti_wanted, ioc_lines, is_off, is_on, list, mhz, norm, not_in_file, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers, words},
+    text::{Ioc, Step, best, context_of, covers_exti, dma_settings, exti_wanted, gpdma_settings, gpio_words, ioc_lines, is_off, is_on, list, mhz, norm, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers, words},
 };
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +29,8 @@ pub enum Stop {
     Busy,
     /// A question for the user is open (`Session::pending`).
     Ask,
+    /// The time of this command is over while CubeMX still works.
+    Later,
     Gone(Health),
 }
 
@@ -121,6 +124,8 @@ pub struct Runner<'a, W: World> {
     seen: Vec<(String, bool, f64, Rc<Snap>)>,
     chip: Option<Chip>,
     mark: f64,
+    /// Until when this command may take.
+    end: f64,
     saved: bool,
     spoiled: bool,
     /// `Session::ioc` was compared with what CubeMX itself says about the open project.
@@ -153,6 +158,7 @@ impl<'a, W: World> Runner<'a, W> {
             seen: vec![],
             chip: None,
             mark: 0.0,
+            end: 0.0,
             saved: false,
             spoiled: false,
             sure: false,
@@ -423,7 +429,7 @@ impl<'a, W: World> Runner<'a, W> {
             let flat = whole.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
             let buttons: Vec<&El> = els.iter().filter(|e| e.role == "push button" && !e.name.is_empty() && e.is("enabled")).collect();
             let names: Vec<String> = buttons.iter().map(|b| b.name.clone()).collect();
-            let ready = buttons.iter().any(|b| !["cancel", "pause"].contains(&norm(&b.name).as_str()));
+            let ready = asks(&els);
             let mut wanted = answers.iter().find(|(p, _)| flat.contains(&p.to_lowercase())).map_or(String::new(), |(_, a)| a.to_string());
             if !title.is_empty() && (ready || !wanted.is_empty()) {
                 if wanted.is_empty() && generated(&flat, &names) {
@@ -535,7 +541,12 @@ impl<'a, W: World> Runner<'a, W> {
         let mut button = hit("push button", chosen);
         if let Some(radio) = hit("radio button", chosen) {
             self.click(&radio)?;
-            button = ["ok", "finish", "apply"].iter().find_map(|b| hit("push button", b));
+            // "Finish" is grey until the answer allows it; after "I do not accept" there is only "Cancel"
+            let mut free = |names: &[&str], seconds| self.wait(seconds, |r| Ok(r.read_dialog(&ask.subject)?.1.into_iter().find(|e| e.role == "push button" && e.is("enabled") && names.contains(&norm(&e.name).as_str()))));
+            button = free(&["ok", "finish", "apply"], 2.0)?;
+            if button.is_none() {
+                button = free(&["cancel"], 0.5)?;
+            }
         }
         let Some(button) = button else { return fail(format!("The dialog {} has no button {}.", q(&ask.subject), q(chosen))) };
         self.click(&button)?;
@@ -550,7 +561,8 @@ impl<'a, W: World> Runner<'a, W> {
             return if self.s.untitled.is_empty() { String::new() } else { self.target.clone() };
         }
         let open = self.open_name();
-        let known = self.sure && Path::new(&self.s.ioc).file_name().is_some_and(|n| n.eq_ignore_ascii_case(open.as_str()));
+        // while CubeMX is in the middle of our own work, no other project can have been opened
+        let known = (self.sure || self.s.under_way) && Path::new(&self.s.ioc).file_name().is_some_and(|n| n.eq_ignore_ascii_case(open.as_str()));
         if known { self.s.ioc.clone() } else { String::new() }
     }
 
@@ -797,7 +809,7 @@ impl<'a, W: World> Runner<'a, W> {
         };
         match end {
             Err(Stop::Ask) => rec.status = "needs_user_decision",
-            Err(Stop::Busy) => rec.status = "waiting",
+            Err(Stop::Busy | Stop::Later) => rec.status = "waiting",
             Err(stop) => return Err(stop),
             Ok(()) => {
                 if let Some(redo) = redo {
@@ -1525,31 +1537,7 @@ impl<'a, W: World> Runner<'a, W> {
         if row.is_empty() {
             return fail(format!("{pin} is not in the GPIO list; give it a function first."));
         }
-        let mut col = match norm(key).as_str() {
-            "label" => "User Label",
-            "level" => "GPIO output level",
-            "mode" | "edge" => "GPIO mode",
-            "pull" => "GPIO Pull-up/Pull-down",
-            "speed" => "Maximum output speed",
-            "context" => "Pin Context Assignement",
-            _ => key,
-        }
-        .to_string();
-        let mut val = if col == "GPIO mode" && let Some(edge) = edge_of(val) {
-            format!("External Interrupt Mode with {edge} edge trigger detection")
-        } else if col == "User Label" {
-            val.to_string()
-        } else {
-            match norm(val).replace('-', "").as_str() {
-                "up" => "Pull-up",
-                "down" => "Pull-down",
-                "none" => "No pull-up and no pull-down",
-                "pushpull" => "Output Push Pull",
-                "opendrain" => "Output Open Drain",
-                _ => val,
-            }
-            .to_string()
-        };
+        let (mut col, mut val) = gpio_words(key, val);
         if norm(key) == "context" {
             let names = ["Free", "Cortex-M33 secure", "Cortex-M33 non secure"];
             val = names[context_of(&names, &val)?].into();
@@ -1638,23 +1626,7 @@ impl<'a, W: World> Runner<'a, W> {
         if self.first_failed(step) {
             return Ok(());
         }
-        let up = req.to_uppercase();
-        let out = step.opt("direction").map_or(re!(r"_(TX|IN|WRITE)$|^DAC").is_match(&up), |d| norm(d).starts_with("memorytop"));
-        let mut set: Vec<(String, String)> = vec![];
-        let mut add = |key: &str, val: &str| set.push((key.into(), val.into()));
-        if let Some(mode) = step.opt("mode") {
-            add("Circular Mode", if norm(mode) == "circular" { "Enable" } else { "Disable" }); // first: it changes the page
-        }
-        add("Direction", if out { "Memory To Peripheral" } else { "Peripheral To Memory" });
-        add(if out { "Source Address Increment After Transfer" } else { "Destination Address Increment After Transfer" }, "Enabled");
-        if let Some(size) = step.opt("data width").or(re!(r"^(ADC|DAC|TIM)").is_match(&up).then_some("Half Word")) {
-            add("Source Data Setting > Data Width", size);
-            add("Destination Data Setting > Data Width", size);
-        }
-        for (key, val) in step.opts.iter().filter(|(k, _)| !["mode", "direction", "datawidth", "context"].contains(&norm(k).as_str())) {
-            add(key, val);
-        }
-        for (key, val) in set {
+        for (key, val) in gpdma_settings(step) {
             self.todo(&format!("dma {req}: CH{n} > {key}={val}"), Some(step), &mut |r| {
                 r.open_page("GPDMA1")?;
                 r.one_setting(&format!("CH{n} > {key}"), &val)
@@ -1712,11 +1684,11 @@ impl<'a, W: World> Runner<'a, W> {
         if self.first_failed(step) {
             return Ok(());
         }
-        for (key, val) in &step.opts {
+        for (key, val) in dma_settings(step) {
             self.todo(&format!("dma {req}: {key}={val}"), Some(step), &mut |r| {
                 r.open_page(&ip)?;
                 r.tab("DMA Settings")?;
-                r.set_dma(&req, key, val)
+                r.set_dma(&req, &key, &val)
             })?;
         }
         Ok(())
@@ -2752,25 +2724,17 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(());
         }
         self.saved = true;
-        let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.clone()).collect(); // already reported
-        let key = |s: &Step| format!("{} {}", s.kind, s.name()).trim().to_string(); // a clock line has no name
-        let last_of = |steps: &[Step], but: &[String]| {
-            let mut out: Vec<(String, Step)> = vec![];
-            for s in steps.iter().filter(|s| ["pin", "irq", "dma", "task", "queue", "clock"].contains(&s.kind.as_str()) && !but.contains(&key(s))) {
-                out.retain(|(k, _)| *k != key(s));
-                out.push((key(s), s.clone()));
-            }
-            out
-        };
-        let latest = last_of(&self.steps, &[]);
-        let earlier = last_of(&self.s.seen, &latest.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
-        let irqs = self.w.chip(Ioc::read(Path::new(&target))?.text("Mcu.UserName")).unwrap_or_default().irqs;
-        let wrong = |among: &[(String, Step)]| -> R<Vec<(Step, String)>> {
+        let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.to_lowercase()).collect(); // already reported
+        let known = |s: &Step| failed.iter().any(|f| f.strip_prefix(&check::about(s).to_lowercase()).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
+        let mut latest = check::single(&self.steps);
+        let earlier: Vec<Step> = check::single(&self.s.seen).into_iter().filter(|s| !latest.iter().any(|l| l.kind == s.kind && norm(&check::about(l)) == norm(&check::about(s)))).collect();
+        latest.retain(|s| !known(s));
+        let wrong = |r: &Self, among: &[Step]| -> R<Vec<(Step, String)>> {
             let ioc = Ioc::read(Path::new(&target))?;
-            let known = |k: &str| failed.iter().any(|f| f.strip_prefix(k).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
-            Ok(among.iter().filter(|(k, _)| !known(k)).map(|(_, s)| (s.clone(), not_in_file(&ioc, s, &irqs))).filter(|(_, why)| !why.is_empty()).collect())
+            let all = check::by_chip(Some(&*r.w), &ioc, |irqs, names| check::compare(&ioc, among, irqs, names));
+            Ok(all.into_iter().filter_map(|(s, v)| if let Verdict::Differs(why) = v { Some((s, why)) } else { None }).collect())
         };
-        let missing = if self.blind() { vec![] } else { wrong(&latest)? };
+        let missing = if self.blind() { vec![] } else { wrong(self, &latest)? };
         if !missing.is_empty() {
             // a click can be lost although the screen shows it; the file has the last word
             for (s, _) in &missing {
@@ -2788,7 +2752,7 @@ impl<'a, W: World> Runner<'a, W> {
             self.receipts.retain(|r| r.status != BAD || !good.contains(&r.step));
             self.s.failed.retain(|f| !good.contains(&f.step));
             self.todo(&format!("{name} (again)"), None, &mut |r| r.save_as(&target))?;
-            for (s, why) in wrong(&latest)? {
+            for (s, why) in wrong(self, &latest)? {
                 self.receipts.push(Receipt { step: s.line, status: BAD, message: format!("{why}, although the screen shows it. Send the line and the save line again.") });
             }
         }
@@ -2803,7 +2767,7 @@ impl<'a, W: World> Runner<'a, W> {
         if !self.stuck() {
             self.finish_run(&Ioc::read(Path::new(&target))?);
         }
-        for (s, why) in wrong(&earlier)? {
+        for (s, why) in wrong(self, &earlier)? {
             // may have been changed on purpose since: say it, never undo it
             self.receipts.push(Receipt { step: format!("{} ({why})", s.line), status: "differs", message: String::new() });
         }
@@ -2900,8 +2864,8 @@ impl<'a, W: World> Runner<'a, W> {
             Some(b) => self.click(&b)?,
             None => self.keys("alt+k")?,
         }
-        let (begun, mut worked, mut done, mut quiet) = (self.w.now(), false, false, 0.0);
-        while self.w.now() - begun < 240.0 {
+        let (mut worked, mut done, mut quiet) = (false, false, 0.0);
+        loop {
             self.seen.clear();
             let Some(title) = self.dialogs()?.pop() else {
                 // the last message comes a moment after the progress bar has gone
@@ -2921,8 +2885,12 @@ impl<'a, W: World> Runner<'a, W> {
             if generated(&flat, &names) {
                 self.press_in(&title, "Close")?;
                 (worked, done) = (true, true);
-            } else if names.iter().all(|n| ["cancel", "pause"].contains(&norm(n).as_str())) {
+            } else if !asks(&els) {
                 worked = true; // a progress bar
+                if self.w.now() > self.end {
+                    self.s.under_way = true; // a firmware package can take many minutes to arrive
+                    return Err(Stop::Later);
+                }
                 self.w.sleep(0.1);
             } else if flat.contains("not configured or wrong parameter values") {
                 self.press_in(&title, "No")?; // code from wrong values is of no use to anyone
@@ -3060,6 +3028,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.mark = self.w.now();
         self.s.run.calls += 1;
         let end = self.w.now() + seconds;
+        self.end = end;
         let mut taken = false;
         let mut done = loop {
             let got = if taken { Ok(true) } else { self.take(text) };
@@ -3071,8 +3040,8 @@ impl<'a, W: World> Runner<'a, W> {
             taken = true;
         };
         self.s.run.seconds += self.w.now() - self.mark;
-        if let Err(Stop::Busy) = done {
-            self.busy = true;
+        if let Err(Stop::Busy | Stop::Later) = done {
+            self.busy = matches!(done, Err(Stop::Busy));
             done = Ok(false);
         }
         let asks = self.s.pending.is_some();
@@ -3408,8 +3377,17 @@ impl<'a, W: World> Runner<'a, W> {
             put("saved_file", json!(self.s.ioc));
             if let Ok(ioc) = Ioc::read(Path::new(&self.s.ioc)) {
                 put("saved_file_says", json!(ioc_lines(&ioc, &self.s.seen)));
+                let (open, rates, warnings) = check::by_chip(Some(&*self.w), &ioc, |irqs, names| {
+                    let open: Vec<String> = check::compare(&ioc, &self.s.seen, irqs, names).into_iter().filter(|(_, v)| *v == Verdict::Open).map(|(s, _)| s.line).collect();
+                    (open, check::rates(&ioc, names), check::warnings(&ioc, names))
+                });
+                put("note", json!(if open.is_empty() { check::NOTE.into() } else { format!("{}{} They were seen on the screen only.", check::NOTE, check::OPEN) }));
+                if !open.is_empty() {
+                    put("not_verified", json!(open));
+                }
+                put("rates", json!(rates));
+                self.doubts.extend(warnings);
             }
-            put("note", json!("saved_file_says is read from the disk. A setting that is applied above but missing here equals ST's default, which CubeMX never writes; it is in force."));
             self.s.seen.clear();
         }
         if !self.doubts.is_empty() {
@@ -3427,20 +3405,16 @@ impl<'a, W: World> Runner<'a, W> {
     }
 }
 
+/// Does a dialog wait for an answer? One that offers only Cancel or Pause is a progress bar, but a licence has two
+/// answers above a Finish button that is grey until one is chosen.
+fn asks(els: &[El]) -> bool {
+    els.iter().any(|e| e.is("enabled") && (e.role == "radio button" || e.role == "push button" && !["", "cancel", "pause"].contains(&norm(&e.name).as_str())))
+}
+
 /// The message after code generation: Open Folder, Open Project, Close.
 fn generated(flat: &str, buttons: &[String]) -> bool {
     let has = |n: &str| buttons.iter().any(|b| norm(b) == n);
     flat.contains("successfully generated") && has("close") && !has("yes")
-}
-
-fn edge_of(val: &str) -> Option<&'static str> {
-    let letters: String = val.to_lowercase().chars().filter(char::is_ascii_lowercase).collect();
-    match letters.trim_end_matches('s').trim_end_matches("edge") {
-        "falling" => Some("Falling"),
-        "rising" => Some("Rising"),
-        "both" | "risingfalling" | "fallingrising" | "risingandfalling" | "fallingandrising" => Some("Rising/Falling"),
-        _ => None,
-    }
 }
 
 /// Does the title's name of a chip (`STM32U575ZITxQ`, x for any) stand for this part number? What the part has more

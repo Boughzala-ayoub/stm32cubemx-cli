@@ -1,5 +1,6 @@
 //! `stm32mx`: configure STM32CubeMX from one text plan, in its own window. Every answer is JSON.
 
+mod check;
 mod compile;
 mod learn;
 mod mx;
@@ -8,6 +9,7 @@ mod session;
 mod setup;
 mod text;
 
+use check::Verdict;
 use mx::{Act, El, Real, World, first};
 use runner::{Runner, Stop};
 use serde_json::{Value, json};
@@ -19,7 +21,7 @@ use std::{
     process::ExitCode,
     time::{Duration, Instant},
 };
-use text::norm;
+use text::{Ioc, norm};
 
 const HELP: &str = "stm32mx: configure STM32CubeMX from one text plan, in its own window.
 
@@ -28,6 +30,7 @@ const HELP: &str = "stm32mx: configure STM32CubeMX from one text plan, in its ow
   stm32mx answer \"<choice>\" --words \"<what the user wrote>\"     answer an open question, then go on
   stm32mx status                                                what is open, what is left, open question
   stm32mx open <file.ioc>                                       open a project
+  stm32mx check <file.ioc> [plan.txt]                           what a saved project really holds; needs no window
   stm32mx doctor                                                what is installed, what was learned
   stm32mx install                                               give the AI apps on this computer the skill
 
@@ -53,6 +56,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "install" => setup::install().map(|files| json!({"status": "ok", "skill": files, "next": "Start a new session in your AI app and ask for an STM32 project."})),
+        "check" => check(&args),
         "doctor" => alone().and_then(|_lock| doctor()),
         _ => alone().and_then(|_lock| command(&cmd, args)),
     };
@@ -156,6 +160,50 @@ fn command(cmd: &str, mut args: Vec<String>) -> Out {
     }
 }
 
+/// A saved project: its real rates, what looks wrong, and how it differs from a plan. Nothing is opened or changed.
+fn check(args: &[String]) -> Out {
+    let at = args.first().ok_or("Which file? stm32mx check C:/work/demo/demo.ioc [plan.txt]")?;
+    let ioc = Ioc::read(Path::new(at))?;
+    let part = ioc.text("Mcu.UserName");
+    if part.is_empty() {
+        return Err(format!("{at} is not a project of CubeMX: it names no chip."));
+    }
+    let steps = if args.len() > 1 { text::parse_plan(&read_plan(&args[1..])?)? } else { vec![] };
+    let real = setup::Mx::find().ok().map(Real::new);
+    let (lines, rates, mut doubts) = check::by_chip(real.as_ref(), &ioc, |irqs, names| (check::compare(&ioc, &steps, irqs, names), check::rates(&ioc, names), check::warnings(&ioc, names)));
+    let of = |wanted: fn(&Verdict) -> bool| lines.iter().filter(move |(_, v)| wanted(v));
+    let mut differs: Vec<String> = of(|v| matches!(v, Verdict::Differs(_))).map(|(s, v)| if let Verdict::Differs(why) = v { format!("{} ({why})", s.line) } else { s.line.clone() }).collect();
+    let other = steps.iter().filter(|s| s.kind == "new" && !s.target.eq_ignore_ascii_case(ioc.text("Mcu.CPN")) && !runner::is_chip(part, &s.target.to_uppercase(), |_| false));
+    differs.extend(other.map(|s| format!("new {} (the chip is {part} in the saved file)", s.target)));
+    let open: Vec<&str> = of(|v| *v == Verdict::Open).map(|(s, _)| s.line.as_str()).collect();
+    // CubeMX writes .mxproject at the end of each code generation
+    let folder = Path::new(at).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let when = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let fresh = when(&folder.join(".mxproject")).zip(when(Path::new(at))).is_some_and(|(code, ioc)| code + Duration::from_secs(2) >= ioc);
+    if fresh {
+        doubts.extend(compile::doubts(&compile::code(folder), &ioc));
+    }
+    let mut next = vec![];
+    if real.is_none() {
+        next.push("STM32CubeMX was not found on this computer. Its files have the names of the settings, so most settings of a plan stay under not_verified.");
+    }
+    if !differs.is_empty() {
+        next.push("Open the project (stm32mx open) and send the lines under differs with a save line, unless they were changed on purpose.");
+    }
+    if !fresh {
+        next.push("There is no code that is as new as this file: open the project, then stm32mx run build.");
+    }
+    let mut out = json!({"status": if !differs.is_empty() { "differs" } else if !doubts.is_empty() { "doubts" } else { "ok" }, "file": at, "chip": part, "rates": rates, "doubts": doubts});
+    if !steps.is_empty() {
+        out["compared"] = json!(lines.len());
+        out["differs"] = json!(differs);
+        out["not_verified"] = json!(open);
+        out["note"] = json!(if open.is_empty() { check::NOTE.into() } else { format!("{}{}", check::NOTE, check::OPEN) });
+    }
+    out["next"] = json!(next);
+    Ok(out)
+}
+
 /// A file, `-` for the standard input, or the lines themselves.
 fn read_plan(args: &[String]) -> Result<String, String> {
     let raw = match args {
@@ -183,6 +231,7 @@ fn said(stop: Stop) -> String {
         Stop::Fail(why) => why,
         Stop::Interrupted | Stop::Busy => "The user is working in the CubeMX window, so nothing was clicked. Try again in a moment.".into(),
         Stop::Ask => "CubeMX asks something: stm32mx status".into(),
+        Stop::Later => "CubeMX is still working: stm32mx run continue".into(),
         Stop::Gone(_) => "CubeMX is no longer running or does not react.".into(),
     }
 }

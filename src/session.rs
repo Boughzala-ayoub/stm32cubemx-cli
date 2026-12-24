@@ -144,7 +144,7 @@ pub fn in_practice_folder(ioc: &str) -> bool {
 /// Practice mode never answers these: they touch the computer, the ST account or other files, not the
 /// throwaway project.
 pub fn must_ask_user(text: &str) -> bool {
-    crate::re!(r"(?i)firmware|package|download|install|licen[cs]e|sign.?in|log.?in|password|account|update|upgrade|migrat|overwrit|already exist|delete|replace").is_match(text)
+    crate::re!(r"(?i)firmware|package|download|install|licen[cs]|sign.?in|log.?in|password|account|update|upgrade|migrat|overwrit|already exist|delete|replace").is_match(text)
 }
 
 /// The button the AI may press by itself in a practice project; empty when the user has to be asked.

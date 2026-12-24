@@ -90,13 +90,14 @@ That is the hardware setup, the part CubeMX makes. The flight code is still your
 - It checks every pin of the plan against ST's own files before the first click. A pin or function that your chip does not have comes back at once, with the pins that have it. In the video, the first plan used PC4, which this chip does not have. The AI moved the signal to PB0 before anything was clicked.
 - It reads back every setting after the click. A setting that did not arrive is tried up to three times, the last time after leaving and opening the page again.
 - What still fails is tried once more after the rest of the plan, because some settings only exist after others.
-- It checks the saved .ioc against the plan and repeats what is missing. CubeMX sometimes drops an interrupt that was ticked.
+- It compares every line of the plan with the saved .ioc and repeats what is missing: pins, modes, parameters, DMA, interrupts, tasks and the clock. CubeMX sometimes drops an interrupt that was ticked. A few settings leave no clear trace in the file, and the answer names those.
+- It calculates the real SPI, UART and PWM rates from the saved clock. When it cannot be sure of a rate, it says "unknown".
 - If CubeMX loses track of its own pages, it opens the saved project again and checks every line.
 - CubeMX 6.18 has a fault that can freeze it for ever after you type a clock frequency: two of its threads wait for each other. The helper sees this and frees them, and your unsaved work stays.
 - If CubeMX crashes, it starts it again and repeats the work. If it hangs for 3 minutes, it does the same, but asks you first when the project is yours.
 - What helped is kept for the next project on your computer, in one folder that `stm32mx doctor` reads.
 - The job is finished when the compiler says 0 errors and 0 warnings.
-- A clean build can still do nothing on the board. So it also reads the generated code for defaults of CubeMX that hardly ever work: an SPI that sends 4 bits, an ADC that waits for a timer that never triggers it, DMA that the peripheral does not use, a pin interrupt that is not switched on. The AI gets the line that corrects each one.
+- A clean build can still do nothing on the board. So it also reads the generated code for defaults of CubeMX that hardly ever work: an SPI that sends 4 bits, an ADC that waits for a timer that never triggers it, DMA that the peripheral does not use, a pin interrupt that is not switched on. In the .ioc it looks for an SPI left at its fastest rate, a baud rate that the clock cannot give, USB without 48 MHz, interrupts that FreeRTOS cannot hold back, and a data cache together with DMA. The AI gets the way to correct each one.
 
 ## What it asks you
 
@@ -109,6 +110,7 @@ Firmware downloads, licences, sign-ins, updates, and every CubeMX question that 
 | `stm32mx run plan.txt` | Does a plan. Starts CubeMX if it is not open. |
 | `stm32mx run continue` | Goes on with a plan that is not finished. |
 | `stm32mx open board.ioc` | Opens a project. |
+| `stm32mx check board.ioc plan.txt` | Compares a saved project with a plan, and shows its real rates and what looks wrong. Without a plan it shows only the rates and what looks wrong. It opens and changes nothing. |
 | `stm32mx status` | Shows the open project, what is left and any open question. |
 | `stm32mx answer "<choice>" --words "<your words>"` | Answers an open question. |
 | `stm32mx doctor` | Shows what is installed and what it has learned. |
@@ -128,11 +130,14 @@ On Windows 11 with STM32CubeMX 6.18.0, in the real window:
 | Chip family | Complete projects | Compiled |
 |---|---|---|
 | STM32U5 | yes | yes, 0 errors and 0 warnings |
-| STM32F4, G4, H7 | yes | no, the test PC does not have their firmware packages |
+| STM32F4 | yes | yes, 0 errors and 0 warnings (F429 and F446) |
+| STM32G4, H7 | yes | no, the test PC does not have their firmware packages |
 
 **Nobody has tried it on Linux or macOS with a real CubeMX yet.** The program is written for both, and its own tests pass there. If you try it, please [open an issue](https://github.com/Boughzala-ayoub/stm32cubemx-cli/issues) and say what happened.
 
 Pins work on LQFP, QFN, BGA, WLCSP, TSSOP and SO8 packages. On nine chips, one or two of each kind, all 834 pins were opened in the real window, and each list was the one in ST's files. A few modules in an LGA package have no `pin` lines yet, only the peripheral's own settings.
+
+The comparison with the saved file was tried on 552 board projects of ST, turned back into plan lines. Of about 45,900 lines, right and wrong ones, it called none wrongly and left 2% open. The large security tables of a few chips were not part of this. All 101 SPI rates were the ones that CubeMX had noted.
 
 ## Licence
 

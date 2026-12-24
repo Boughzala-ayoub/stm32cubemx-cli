@@ -2,16 +2,19 @@
 //! CubeMX clicks and keys as Java events. The user's mouse and keyboard are never touched, and nothing here
 //! depends on the operating system.
 
-use crate::setup::Mx;
+use crate::{check::Names, setup::Mx};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     fs,
     hash::{BuildHasher, Hasher},
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::PathBuf,
     process::{Command, Stdio},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -203,18 +206,24 @@ pub trait World {
     fn restart(&mut self) -> Result<(), String>;
     /// Package, pins and interrupts of a chip, from ST's own files.
     fn chip(&self, part: &str) -> Result<Chip, String>;
+    /// The names in one of ST's files that `Chip::ips` lists.
+    fn names(&self, _file: &str) -> Option<Rc<Names>> {
+        None
+    }
     fn compile(&mut self, folder: &std::path::Path) -> Result<crate::compile::Built, String> {
         crate::compile::project(folder, 240.0)
     }
 }
 
-/// `pins` are (name, position on the package, functions), `irqs` are (name on the screen, name in the .ioc file).
+/// `pins` are (name, position on the package, functions), `irqs` are (name on the screen, name in the .ioc file),
+/// `ips` are (peripheral, file with its names).
 #[derive(Clone, Debug, Default)]
 pub struct Chip {
     pub part: String,
     pub package: String,
     pub pins: Vec<(String, String, Vec<String>)>,
     pub irqs: Vec<(String, String)>,
+    pub ips: Vec<(String, String)>,
     /// The DMA has a page of its own instead of a table in each peripheral.
     pub gpdma: bool,
 }
@@ -227,6 +236,7 @@ pub struct Real {
     line: Option<BufReader<TcpStream>>,
     version: String,
     started: bool,
+    names: RefCell<BTreeMap<String, Option<Rc<Names>>>>,
 }
 
 fn random_token() -> String {
@@ -301,7 +311,7 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
 
 impl Real {
     pub fn new(mx: Mx) -> Real {
-        Real { mx, begun: Instant::now(), port: 0, token: String::new(), line: None, version: String::new(), started: false }
+        Real { mx, begun: Instant::now(), port: 0, token: String::new(), line: None, version: String::new(), started: false, names: Default::default() }
     }
 
     /// Reach a CubeMX that is running; false when there is none.
@@ -536,13 +546,19 @@ impl World for Real {
             }
         }
         let gpdma = tags().any(|t| t.starts_with("IP ") && of(t, "InstanceName").as_deref() == Some("GPDMA1"));
+        let ips = tags().filter(|t| t.starts_with("IP ")).filter_map(|t| Some((of(t, "InstanceName")?, format!("IP/{}-{}_Modes.xml", of(t, "Name")?, of(t, "Version")?)))).collect();
         let mut irqs = vec![];
         for ip in tags().filter(|t| t.starts_with("IP ")) {
             let (Some(name), Some(version)) = (of(ip, "Name").filter(|n| n.starts_with("NVIC")), of(ip, "Version")) else { continue };
             let table = read(&format!("IP/{name}-{version}_Modes.xml"))?;
             irqs.extend(table.split('<').filter_map(|t| Some((of(t, "Comment")?, of(t, "Value")?.split_once("_IRQn")?.0.to_string() + "_IRQn"))));
         }
-        Ok(Chip { part: part.into(), package, pins, irqs, gpdma })
+        Ok(Chip { part: part.into(), package, pins, irqs, ips, gpdma })
+    }
+
+    fn names(&self, file: &str) -> Option<Rc<Names>> {
+        let read = || Some(Rc::new(Names::parse(&String::from_utf8_lossy(&fs::read(self.mx.dir.join("db").join("mcu").join(file)).ok()?))));
+        self.names.borrow_mut().entry(file.into()).or_insert_with(read).clone()
     }
 
     fn restart(&mut self) -> Result<(), String> {

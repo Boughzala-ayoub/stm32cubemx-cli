@@ -69,6 +69,8 @@ struct Fake {
     after_generate: Vec<Dialog>,
     acts: usize,
     lose: Vec<&'static str>,
+    /// So many saves leave the data size of the SPI out of the file.
+    forgets: u32,
     crash_at: Vec<usize>,
     health: Option<Health>,
     silent: f64,
@@ -147,7 +149,13 @@ impl Fake {
                 return out;
             }
             out.push(el("label", text, "", [700, 400, 300, 20]));
-            out.extend(buttons.iter().enumerate().map(|(i, b)| el("push button", b, "", [700 + 100 * i as i32, 600, 90, 20])));
+            out.extend(buttons.iter().enumerate().map(|(i, b)| {
+                let mut e = el(if b.starts_with("I ") { "radio button" } else { "push button" }, b, "", [700 + 100 * i as i32, 600, 90, 20]);
+                if *b == "Finish" && !self.typed.starts_with("I agree") {
+                    e.states.clear();
+                }
+                e
+            }));
             if [CHOOSER, "Save Project As", "New Project"].contains(title) {
                 out.push(el("text", if *title == "New Project" { "PN_search" } else { "" }, &self.typed, [700, 500, 300, 20]));
             }
@@ -232,9 +240,13 @@ impl Fake {
 
     fn save(&mut self) {
         let path = self.file.clone();
-        let own: String = self.set.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let own: String = self.set.iter().filter(|(k, _)| self.forgets == 0 || *k != "SPI1.Data Size").map(|(k, v)| format!("{k}={v}\n")).collect();
+        self.forgets = self.forgets.saturating_sub(1);
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nPA13.Signal=SWDIO\n{own}")).unwrap();
+        std::fs::write(&path, format!("Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nPA13.Signal=SWDIO\n{own}")).unwrap();
+        // two saves within one tick of the real clock would have the same time
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs_f64(self.t);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
         self.disk.insert(path.clone(), self.set.clone());
         self.title = format!("STM32CubeMX {}: STM32F429ZITx", Path::new(&path).file_name().unwrap().to_string_lossy());
     }
@@ -269,6 +281,7 @@ impl Fake {
             "text" => (self.focus, self.fresh) = (if e.name.is_empty() { "field".into() } else { e.name }, false),
             "combo box" if e.name == "FindPeripheralComboBox" => self.focus = if x < 194 { "search".into() } else { String::new() },
             "combo box" => self.list = e.name,
+            "radio button" if self.dialog().is_some() => self.typed = e.name,
             "radio button" => {
                 let src = if e.rect.y < 350 { "HSI" } else { "PLLCLK" };
                 self.dead_clock &= self.set.get("mux").is_some_and(|m| m == src);
@@ -441,6 +454,9 @@ impl World for Fake {
     fn chip(&self, _: &str) -> Result<Chip, String> {
         self.chip.clone().ok_or("no chip".into())
     }
+    fn names(&self, _: &str) -> Option<Rc<check::Names>> {
+        Some(Rc::new(check::Names::parse(r#"<RefParameter Name="Data Size" Comment="Data Size" DefaultValue="8" Type="integer"/>"#)))
+    }
     fn compile(&mut self, _: &Path) -> Result<Built, String> {
         Ok(Built { ok: true, ..Default::default() })
     }
@@ -488,6 +504,21 @@ fn a_lost_click_is_made_again_at_once() {
     assert_eq!(v["status"], "applied", "{v:#}");
     assert!(steps(&v).contains(&"applied: ADC1: IN0=on (second try)") && steps(&v).contains(&"applied: SPI1: Mode=Transmit Only Master (second try)"));
     assert!(failed_at_first().iter().all(|(_, how)| how == "tried again at once") && learn::rules().len() == learn_shipped());
+}
+
+#[test]
+fn a_setting_that_is_not_in_the_file_is_made_and_saved_again() {
+    let own = own_folder();
+    let chip = Chip { ips: vec![("SPI1".into(), "x".into())], ..Default::default() };
+    let plan = |n: &str| format!("{PLAN}\nsave {}", own.0.join(format!("{n}/{n}.ioc")).display());
+    let (mut w, mut s) = (Fake { chip: Some(chip), forgets: 1, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &plan("a"));
+    assert!(v["status"] == "applied" && steps(&v).iter().any(|s| s.ends_with("(again)")), "{v:#}");
+    // the names of the other peripheral are not known here
+    assert_eq!(v["not_verified"], json!(["SPI1: Mode=Transmit Only Master", "ADC1: IN0=on"]));
+    w.forgets = 2;
+    let v = send(&mut w, &mut s, &plan("b"));
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("SPI1: Data Size is 8, ST's default, in the saved file, although the screen shows it"), "{v:#}");
 }
 
 fn learn_shipped() -> usize {
@@ -706,6 +737,32 @@ fn a_dialog_goes_to_the_user_and_practice_solves_the_supply_warning() {
     assert!(w.get("PWR", "Power Regulator") == "SMPS" && w.pressed.contains(&"Warning: Power: No".into()) && v["not_done"].to_string().contains("was not generated"), "{v:#}");
     let log = std::fs::read_to_string(own.0.join("practice/a/.stm32cubemx_decisions.json")).unwrap();
     assert!(log.contains("ai_practice") && !log.contains("relayed"));
+}
+
+#[test]
+fn a_long_download_hands_back_and_its_licence_is_a_question_for_the_user() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.after_generate = vec![("Downloading selected software packages", "Download File stm32cube_fw_f4_v1280.zip", &["Cancel"])];
+    let v = send(&mut w, &mut s, &format!("practice on\n{PLAN}\nsave {}\nbuild", own.0.join("practice/a/a.ioc").display()));
+    assert!(v["status"] == "not_finished" && v["next"].to_string().contains("continue. It does: generate | build"), "{v:#}");
+    for (answer, button) in [("I do not accept", "Cancel"), ("I agree", "Finish")] {
+        w.dialogs = [("Licensing Agreement", "Please read and accept", &["I agree", "I do not accept", "Finish", "Cancel"][..])].into();
+        let v = send(&mut w, &mut s, "continue");
+        assert!(v["status"] == "needs_user_decision" && v["choices"] == json!(["I agree", "I do not accept", "Cancel"]), "{v:#}");
+        assert!(session::check_answer(&s, answer, "").is_err(), "a licence is never a practice choice");
+        let ask = s.pending.clone().unwrap();
+        let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+        assert!(r.answered(&ask, answer, "relayed", "my words").is_ok());
+        s = r.s;
+        assert_eq!(w.pressed.last().unwrap(), &format!("Licensing Agreement: {button}"));
+        let log = std::fs::read_to_string(own.0.join("practice/a/.stm32cubemx_decisions.json")).unwrap();
+        assert!(log.contains("dialog::Licensing Agreement") && log.contains(&format!("\"{answer}\"")) && log.contains("my words"), "{log}");
+    }
+    w.dialogs.push_back(DONE_MESSAGE);
+    w.after_generate = vec![SMPS];
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "applied" && v["build"]["ok"] == true && w.after_generate.len() == 1, "{v:#}");
 }
 
 #[test]

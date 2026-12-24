@@ -385,6 +385,74 @@ fn same_signal(signal: &str, func: &str) -> bool {
 
 static IRQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^NVIC\d?\..*_IRQn$").expect("ours"));
 
+/// What the file says about a pin: `PC2_C.Signal`, `PA13\ (JTMS/SWDIO).Mode`.
+pub fn pin_line<'a>(ioc: &'a Ioc, pin: &str, what: &str) -> &'a str {
+    let hit = |k: &str| k.strip_prefix(pin).is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit())) && k.rsplit_once('.').is_some_and(|(_, w)| w == what);
+    let hits = || ioc.0.iter().rev().filter(|(k, _)| hit(k));
+    hits().find(|(k, _)| !k[pin.len()..].starts_with("_C")).or_else(|| hits().next()).map_or("", |(_, v)| v.as_str())
+}
+
+/// A pin option in the words of the GPIO table: its column and its choice.
+pub fn gpio_words(key: &str, val: &str) -> (String, String) {
+    let col = match norm(key).as_str() {
+        "label" => "User Label",
+        "level" => "GPIO output level",
+        "mode" | "edge" => "GPIO mode",
+        "pull" => "GPIO Pull-up/Pull-down",
+        "speed" => "Maximum output speed",
+        "context" => "Pin Context Assignement",
+        _ => key,
+    };
+    let word = match norm(val).replace('-', "").as_str() {
+        _ if col == "User Label" => val,
+        "up" => "Pull-up",
+        "down" => "Pull-down",
+        "none" => "No pull-up and no pull-down",
+        "pushpull" => "Output Push Pull",
+        "opendrain" => "Output Open Drain",
+        _ => val,
+    };
+    let edge = edge_of(val).filter(|_| col == "GPIO mode").map(|edge| format!("External Interrupt Mode with {edge} edge trigger detection"));
+    (col.into(), edge.unwrap_or(word.into()))
+}
+
+fn edge_of(val: &str) -> Option<&'static str> {
+    let letters: String = val.to_lowercase().chars().filter(char::is_ascii_lowercase).collect();
+    match letters.trim_end_matches('s').trim_end_matches("edge") {
+        "falling" => Some("Falling"),
+        "rising" => Some("Rising"),
+        "both" | "risingfalling" | "fallingrising" | "risingandfalling" | "fallingandrising" => Some("Rising/Falling"),
+        _ => None,
+    }
+}
+
+/// The settings of a dma line on a chip without GPDMA: a `Data Width` alone is meant for both sides.
+pub fn dma_settings(step: &Step) -> Vec<(String, String)> {
+    let both = |(k, v): &(String, String)| if norm(k) == "datawidth" { ["Peripheral", "Memory"].map(|s| (format!("{s} {k}"), v.clone())).to_vec() } else { vec![(k.clone(), v.clone())] };
+    step.opts.iter().flat_map(both).collect()
+}
+
+/// The settings of a GPDMA channel that a dma line stands for.
+pub fn gpdma_settings(step: &Step) -> Vec<(String, String)> {
+    let up = step.target.to_uppercase();
+    let out = step.opt("direction").map_or(re!(r"_(TX|IN|WRITE)$|^DAC").is_match(&up), |d| norm(d).starts_with("memorytop"));
+    let mut set: Vec<(String, String)> = vec![];
+    let mut add = |key: &str, val: &str| set.push((key.into(), val.into()));
+    if let Some(mode) = step.opt("mode") {
+        add("Circular Mode", if norm(mode) == "circular" { "Enable" } else { "Disable" }); // first: it changes the page
+    }
+    add("Direction", if out { "Memory To Peripheral" } else { "Peripheral To Memory" });
+    add(if out { "Source Address Increment After Transfer" } else { "Destination Address Increment After Transfer" }, "Enabled");
+    if let Some(size) = step.opt("data width").or(re!(r"^(ADC|DAC|TIM)").is_match(&up).then_some("Half Word")) {
+        add("Source Data Setting > Data Width", size);
+        add("Destination Data Setting > Data Width", size);
+    }
+    for (key, val) in step.opts.iter().filter(|(k, _)| !["mode", "direction", "datawidth", "context"].contains(&norm(k).as_str())) {
+        add(key, val);
+    }
+    set
+}
+
 /// Why the saved file contradicts this step; empty when it does not. CubeMX does not write defaults, so only
 /// things that it always writes are looked at. `irqs` are the interrupts of the chip: the name on the screen and the one
 /// in the file.
@@ -393,11 +461,7 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
     match step.kind.as_str() {
         "pin" => {
             let pin = name.to_uppercase();
-            let own = |what: &str| {
-                let hit = |k: &str| k.strip_prefix(pin.as_str()).is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit())) && k.rsplit_once('.').is_some_and(|(_, w)| w == what);
-                let hits = || ioc.0.iter().rev().filter(|(k, _)| hit(k));
-                hits().find(|(k, _)| !k[pin.len()..].starts_with("_C")).or_else(|| hits().next()).map_or("", |(_, v)| v.as_str())
-            };
+            let own = |what: &str| pin_line(ioc, &pin, what);
             let signal = own("Signal");
             if norm(func) == "resetstate" {
                 return if signal.is_empty() { String::new() } else { format!("{name} is {signal} in the saved file") };
