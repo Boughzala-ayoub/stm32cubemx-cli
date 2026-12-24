@@ -16,7 +16,7 @@ You write the whole job as one text plan. `stm32mx` starts CubeMX if needed, doe
 3. **Do what `next` says** until the answer has no `next`:
    - `not_done` gives the reason for each line, with the names that are on offer. Correct those lines and send only them, then the `save` and `build` lines.
    - "Nothing was clicked" in `next` means that this chip does not have a pin or a pin function of your plan. The reason names the pins that do. Ask the user when they named the pin themselves, then send the whole plan again.
-   - `needs_user_decision` is a question for the user. Show them the question, the evidence and the choices. When they have replied: `stm32mx answer "<choice>" --words "<what they wrote>"`. The words go into the project's decision log, so they must be the user's own.
+   - `needs_user_decision` is a question for the user. Show them the question, the evidence and the choices. When they have replied: `stm32mx answer "<choice>" --question <question_id> --words "<what they wrote>"`. The words go into the project's decision log, so they must be the user's own.
    - `known_traps` are tested fixes for this chip. Follow them.
 4. **Compare `rates` with the request.** They are the clock and the SPI, UART and PWM rates that the saved file really gives. Correct a prescaler or period that gives another rate than the user wants. `stm32mx` has already compared each line of the plan with the saved file: `not_done` has what differs. Look up the lines under `not_verified` in `saved_file_says`, and name to the user those that it does not show either.
 5. **Clear `doubts`**: settings that compile but hardly ever work on the board, such as an SPI that sends 4 bits or runs at 80 Mbit/s. Send the line that each one names, then `save` and `build` again. Leave one as it is only when the request asks for it.
@@ -55,11 +55,11 @@ build
 - `new` takes the full part number. To change a project, start with `open C:/work/demo/demo.ioc` instead; the first change makes a backup beside it.
 - `save` is always `<Name>/<Name>.ioc`. A new project needs a new name.
 - Give a `pin` line to every pin the user named. Without one CubeMX picks the pin itself.
-- `Section > Name` picks one of several rows with the same name: `PWM Generation Channel 2 > Pulse=500`.
+- `Section > Name` picks one of several rows with the same name: `PWM Generation Channel 2 > Pulse=500`. The same goes for a rank: `ADC_Injected_ConversionMode > Rank 1 > Sampling Time=20 Cycles`.
 - `dma` also works on chips with GPDMA (U5, H5). Each request takes the lowest free channel of GPDMA1, and direction, memory increment and interrupt are set for you. Add `Direction=Memory To Peripheral` for a timer that the memory feeds, and `Data Width=...` for more than a byte. More settings of a channel: `GPDMA1: CH0 > Transaction Mode=...`.
 - `build` generates the code, compiles it and lists every error and warning. `generate` only makes the code. The compile check needs CMake, which is the default toolchain.
 - With TrustZone, add `context=secure` or `context=non-secure` to peripheral, pin and irq lines.
-- `practice on` is for when the user has said that this is a throwaway project and you may answer for them. It also needs a folder called `practice`. Ordinary CubeMX questions are then answered and logged as your choice.
+- `practice on` is for when the user has said that this is a throwaway project and you may answer for them. It also needs a folder called `practice`. Ordinary CubeMX questions are then answered and logged as your choice. Send it in the first plan after each start of CubeMX: it cannot be switched on while a question is open.
 - `lesson when=<pattern of the failure>; trap=<what went wrong>; fix=<what worked>; proof=<KEY=VALUE from the saved .ioc>` keeps a fix for all later sessions. Send one when you beat a failure that was not in `known_traps`.
 
 ## Check a project without changing it

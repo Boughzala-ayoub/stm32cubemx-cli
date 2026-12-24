@@ -8,7 +8,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    hash::{Hash, Hasher},
+    path::Path,
+};
 
 /// A question of CubeMX. While it is open nothing else is clicked.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -23,6 +27,7 @@ pub struct Ask {
     pub keys: Vec<String>,
     /// The project it is about; empty when that is not certain.
     pub ioc: String,
+    pub n: u64,
 }
 
 /// A line that failed: for a second try, and to learn from.
@@ -107,7 +112,8 @@ pub struct Session {
     /// Pin lines that ST's files rule out. Sent once more they are tried.
     pub refused: Vec<String>,
     pub elements: Vec<El>,
-    pub backed_up: Vec<String>,
+    /// States of project files that need no copy: one is made, or we wrote it. The path and the time of the file.
+    pub safe: Vec<(String, u64)>,
 }
 
 impl Session {
@@ -127,10 +133,17 @@ impl Session {
 }
 
 impl Ask {
+    /// Tells this question from the one that comes after it.
+    pub fn id(&self) -> String {
+        let mut h = std::hash::DefaultHasher::new();
+        (self.n, &self.ioc, &self.kind, &self.subject, &self.question, &self.evidence, &self.choices).hash(&mut h);
+        format!("{:08x}", h.finish() as u32)
+    }
+
     pub fn show(&self) -> Value {
         json!({
-            "status": "needs_user_decision", "question": self.question, "evidence": self.evidence, "choices": self.choices,
-            "next": "Nothing more is clicked until this is answered. Show the user the question, the evidence and the choices, and wait for the reply. Then: stm32mx answer \"<choice>\" --words \"<what the user wrote>\". The user may also click the answer in the CubeMX window; then: stm32mx run continue",
+            "status": "needs_user_decision", "question": self.question, "evidence": self.evidence, "choices": self.choices, "question_id": self.id(),
+            "next": format!("Nothing more is clicked until this is answered. Show the user the question, the evidence and the choices, and wait for the reply. Then: stm32mx answer \"<choice>\" --question {} --words \"<what the user wrote>\". The user may also click the answer in the CubeMX window; then: stm32mx run continue", self.id()),
         })
     }
 }
@@ -210,21 +223,20 @@ pub fn audit(ioc_path: &str, ioc: &Ioc) -> Vec<(String, String, String)> {
     if rtos && (base.is_empty() || base.iter().any(|v| v.contains("systick"))) {
         add(format!("rtos_timebase::{cpn}"), "RTOS with SysTick as HAL timebase", "ST recommends a hardware timer (TIM6 or TIM7) as SYS Timebase Source with an RTOS.".into());
     }
-    let mut zero: Vec<&str> = ioc.0.iter().filter(|(k, v)| k.contains(".Pulse") && ["0", "0x0"].contains(&v.trim())).filter_map(|(k, _)| k.split('.').next()).collect();
-    zero.sort_unstable();
-    zero.dedup();
-    if !zero.is_empty() {
-        let ips = zero.join(",");
-        add(format!("pwm_zero::{ips}"), &format!("PWM pulse is 0 on {ips}"), "The outputs start with 0 % duty. That may be meant as the safe start.".into());
-    }
     let agreed = decisions(ioc_path);
     out.retain(|(key, _, _)| !agreed.iter().any(|d| d["binding_key"] == key.as_str()));
     out
 }
 
-/// Take the user's answer. `Err` says what is missing.
-pub fn check_answer(s: &Session, choice: &str, words: &str) -> Result<(Ask, String, &'static str), String> {
+/// Take the user's answer. `Err` says what is missing. `about` is the id of the question that the user has seen.
+pub fn check_answer(s: &Session, choice: &str, words: &str, about: &str) -> Result<(Ask, String, &'static str), String> {
     let ask = s.pending.clone().ok_or("There is no open question.")?;
+    if about.is_empty() {
+        return Err(format!("Say which question it answers. The open one is {}: {} Then: stm32mx answer \"<choice>\" --question {} --words \"<what the user wrote>\"", q(&ask.subject), ask.question, ask.id()));
+    }
+    if about != ask.id() {
+        return Err(format!("That answer is for another question. The open one is now {}: {} Show it to the user: stm32mx status", q(&ask.subject), ask.question));
+    }
     let chosen = ask.choices.iter().find(|c| c.trim().eq_ignore_ascii_case(choice.trim())).cloned();
     let chosen = chosen.ok_or(format!("{} is not one of the choices: {}", q(choice), crate::text::list(&ask.choices)))?;
     let mine = s.practice && ask.kind == "dialog" && in_practice_folder(&ask.ioc) && !must_ask_user(&format!("{} | {}", ask.subject, ask.evidence));
@@ -288,18 +300,21 @@ pub mod tests {
         let ioc = ioc.to_string_lossy().into_owned();
         let ask = Ask { kind: "dialog".into(), subject: "Clock Wizard".into(), choices: vec!["Cancel".into(), "OK".into()], ioc: ioc.clone(), ..Default::default() };
         let mut s = Session { practice: true, ioc: ioc.clone(), pending: Some(ask.clone()), ..Default::default() };
-        assert_eq!(check_answer(&s, "cancel", "").unwrap().2, "ai_practice");
-        assert_eq!(check_answer(&s, "OK", "ok please").unwrap().2, "relayed");
-        assert!(check_answer(&s, "Maybe", "x").unwrap_err().contains("not one of the choices"));
+        let say = |s: &Session, choice: &str, words: &str| check_answer(s, choice, words, &s.pending.as_ref().unwrap().id());
+        assert_eq!(say(&s, "cancel", "").unwrap().2, "ai_practice");
+        assert_eq!(say(&s, "OK", "ok please").unwrap().2, "relayed");
+        assert!(say(&s, "Maybe", "x").unwrap_err().contains("not one of the choices"));
         s.pending = Some(Ask { evidence: "Download the firmware package?".into(), ..ask.clone() });
-        assert!(check_answer(&s, "OK", "").unwrap_err().contains("for the user"));
+        assert!(say(&s, "OK", "").unwrap_err().contains("for the user"));
         // to end a CubeMX that hangs, or a dialog about another project, is never for the AI
         for other in [Ask { kind: "hangs".into(), ..ask.clone() }, Ask { ioc: "C:/work/a/a.ioc".into(), ..ask.clone() }, Ask { ioc: String::new(), ..ask.clone() }] {
             s.pending = Some(other);
-            assert!(check_answer(&s, "OK", "").unwrap_err().contains("for the user"));
+            assert!(say(&s, "OK", "").unwrap_err().contains("for the user"));
         }
-        s = Session { practice: false, pending: Some(ask), ..s };
-        assert!(check_answer(&s, "OK", "").is_err());
+        s = Session { practice: false, pending: Some(ask.clone()), ..s };
+        let other = Ask { subject: "Another window".into(), ..ask.clone() };
+        assert!(check_answer(&s, "OK", "yes", &ask.id()).is_ok() && check_answer(&s, "OK", "yes", &other.id()).unwrap_err().contains("another question"));
+        assert!(say(&s, "OK", "").is_err() && check_answer(&s, "OK", "yes", "").unwrap_err().contains(&format!("--question {}", ask.id())));
         record(&ioc, "practice::x", "Clock Wizard", "Cancel", "ai_practice", "");
         let saved = fs::read_to_string(ledger(&ioc)).unwrap();
         assert!(saved.contains("ai_practice") && !saved.contains("relayed"));
@@ -311,12 +326,12 @@ pub mod tests {
         let path = own.0.join("a.ioc");
         fs::write(&path, "").unwrap();
         let path = path.to_string_lossy().into_owned();
-        let bad = Ioc::parse("Mcu.CPN=STM32U575ZIT6Q\nMcu.Family=STM32U5\nMcu.ContextProject=TrustZoneEnabled\nMcu.IP0=FREERTOS\nTIM4.Pulse-PWM\\ 1=0\n");
-        assert_eq!(audit(&path, &bad).len(), 5);
+        let bad = Ioc::parse("Mcu.CPN=STM32U575ZIT6Q\nMcu.Family=STM32U5\nMcu.ContextProject=TrustZoneEnabled\nMcu.IP0=FREERTOS\n");
+        assert_eq!(audit(&path, &bad).len(), 4);
         let key = audit(&path, &bad)[0].0.clone();
         record(&path, &key, "SMPS", "proceed", "relayed", "keep it");
-        assert_eq!(audit(&path, &bad).len(), 4);
-        let good = Ioc::parse("Mcu.CPN=STM32U575ZIT6Q\nMcu.Family=STM32U5\nPWR.PowerMode=PWR_SMPS_SUPPLY\nPA13\\ (JTMS/SWDIO).Signal=DEBUG_JTMS-SWDIO\nTIM4.Pulse=9\n");
+        assert_eq!(audit(&path, &bad).len(), 3);
+        let good = Ioc::parse("Mcu.CPN=STM32U575ZIT6Q\nMcu.Family=STM32U5\nPWR.PowerMode=PWR_SMPS_SUPPLY\nPA13\\ (JTMS/SWDIO).Signal=DEBUG_JTMS-SWDIO\n");
         assert!(audit(&path, &good).is_empty(), "{:?}", audit(&path, &good));
     }
 

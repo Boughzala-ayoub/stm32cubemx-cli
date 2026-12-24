@@ -27,7 +27,7 @@ const HELP: &str = "stm32mx: configure STM32CubeMX from one text plan, in its ow
 
   stm32mx run <plan.txt | - | \"line\" \"line\"...> [--seconds 60]   do a plan; it starts CubeMX when needed
   stm32mx run continue                                          go on with a plan that is not finished
-  stm32mx answer \"<choice>\" --words \"<what the user wrote>\"     answer an open question, then go on
+  stm32mx answer \"<choice>\" --question <id> --words \"<what the user wrote>\"   answer an open question, then go on
   stm32mx status                                                what is open, what is left, open question
   stm32mx open <file.ioc>                                       open a project
   stm32mx check <file.ioc> [plan.txt]                           what a saved project really holds; needs no window
@@ -57,8 +57,10 @@ fn main() -> ExitCode {
         }
         "install" => setup::install().map(|files| json!({"status": "ok", "skill": files, "next": "Start a new session in your AI app and ask for an STM32 project."})),
         "check" => check(&args),
-        "doctor" => alone().and_then(|_lock| doctor()),
-        _ => alone().and_then(|_lock| command(&cmd, args)),
+        // these two only tell, so they do not wait for a command that works
+        "doctor" => doctor(alone(0).is_ok()),
+        "status" => alone(0).map_or_else(|_| Ok(at_work(&Session::load())), |_lock| command(&cmd, args)),
+        _ => alone(10).and_then(|_lock| command(&cmd, args)),
     };
     let out = out.unwrap_or_else(|e| json!({"status": "error", "error": e}));
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
@@ -66,10 +68,10 @@ fn main() -> ExitCode {
 }
 
 /// One command at a time. The system frees the lock when the command ends, however it ends.
-fn alone() -> Result<File, String> {
+fn alone(wait: u64) -> Result<File, String> {
     let at = setup::folder();
     let file = fs::create_dir_all(&at).and_then(|_| File::create(at.join("lock"))).map_err(|e| format!("{}: {e}", at.display()))?;
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(wait);
     while file.try_lock().is_err() {
         if Instant::now() > end {
             return Err("Another stm32mx command is still working in CubeMX. Wait for it to end.".into());
@@ -77,6 +79,11 @@ fn alone() -> Result<File, String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(file)
+}
+
+fn at_work(s: &Session) -> Value {
+    let left: Vec<&str> = s.rest.iter().flat_map(|(r, _)| r.iter().map(|s| s.line.as_str())).collect();
+    json!({"status": "ok", "now": "Another stm32mx command is working in CubeMX at the moment.", "file": s.ioc, "left_to_do": left, "practice": s.practice})
 }
 
 /// Take `--name value` out of the arguments.
@@ -97,7 +104,7 @@ fn command(cmd: &str, mut args: Vec<String>) -> Out {
     if !known.contains(&cmd) {
         return Err(format!("There is no command '{cmd}'.\n{HELP}"));
     }
-    let seconds = option(&mut args, "--seconds").map_or(Ok(60.0), |s| s.parse::<f64>().map_err(|_| "--seconds needs a number."))?;
+    let mut seconds = option(&mut args, "--seconds").map_or(Ok(60.0), |s| s.parse::<f64>().map_err(|_| "--seconds needs a number."))?;
     let plan = match cmd {
         "run" => read_plan(&args)?,
         "open" => format!("open {}", args.first().ok_or("Which file? stm32mx open C:/work/demo/demo.ioc")?),
@@ -115,7 +122,9 @@ fn command(cmd: &str, mut args: Vec<String>) -> Out {
         if !["run", "open"].contains(&cmd) {
             return Err("CubeMX is not running. stm32mx run starts it.".into());
         }
+        let begun = Instant::now();
         w.start()?;
+        seconds = (seconds - begun.elapsed().as_secs_f64()).max(10.0);
     }
     if s.token != w.token() {
         s.pending = None; // its dialog went away with the old CubeMX
@@ -124,7 +133,8 @@ fn command(cmd: &str, mut args: Vec<String>) -> Out {
         "run" | "open" => run(&mut w, s, &plan, seconds),
         "answer" => {
             let words = option(&mut args, "--words").unwrap_or_default();
-            let (ask, chosen, source) = session::check_answer(&s, args.first().map_or("", |a| a), &words)?;
+            let about = option(&mut args, "--question").unwrap_or_default();
+            let (ask, chosen, source) = session::check_answer(&s, args.first().map_or("", |a| a), &words, &about)?;
             let mut r = Runner::new(&mut w, s);
             let done = r.answered(&ask, &chosen, source, &words);
             let s = std::mem::take(&mut r.s);
@@ -172,9 +182,7 @@ fn check(args: &[String]) -> Out {
     let real = setup::Mx::find().ok().map(Real::new);
     let (lines, rates, mut doubts) = check::by_chip(real.as_ref(), &ioc, |irqs, names| (check::compare(&ioc, &steps, irqs, names), check::rates(&ioc, names), check::warnings(&ioc, names)));
     let of = |wanted: fn(&Verdict) -> bool| lines.iter().filter(move |(_, v)| wanted(v));
-    let mut differs: Vec<String> = of(|v| matches!(v, Verdict::Differs(_))).map(|(s, v)| if let Verdict::Differs(why) = v { format!("{} ({why})", s.line) } else { s.line.clone() }).collect();
-    let other = steps.iter().filter(|s| s.kind == "new" && !s.target.eq_ignore_ascii_case(ioc.text("Mcu.CPN")) && !runner::is_chip(part, &s.target.to_uppercase(), |_| false));
-    differs.extend(other.map(|s| format!("new {} (the chip is {part} in the saved file)", s.target)));
+    let differs: Vec<String> = of(|v| matches!(v, Verdict::Differs(_))).map(|(s, v)| if let Verdict::Differs(why) = v { format!("{} ({why})", s.line) } else { s.line.clone() }).collect();
     let open: Vec<&str> = of(|v| *v == Verdict::Open).map(|(s, _)| s.line.as_str()).collect();
     // CubeMX writes .mxproject at the end of each code generation
     let folder = Path::new(at).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -338,9 +346,10 @@ fn by_hand(w: &mut Real, s: Session, cmd: &str, mut args: Vec<String>) -> Out {
     Ok(json!({"status": "ok", "project": snap.main().map(|m| &m.title), "dialogs": snap.dialogs().iter().map(|d| &d.title).collect::<Vec<_>>()}))
 }
 
-fn doctor() -> Out {
+fn doctor(free: bool) -> Out {
     let mx = setup::Mx::find();
-    let running = mx.as_ref().ok().cloned().map(|m| Real::new(m).connect());
+    // a second one may not reach for a CubeMX that is just being started
+    let running = mx.as_ref().ok().cloned().filter(|_| free).map(|m| Real::new(m).connect());
     let tools: serde_json::Map<String, Value> = compile::tools().into_iter().map(|(n, p)| (n.into(), p.map_or(json!("not found"), |p| json!(p)))).collect();
     let packages = fs::read_dir(setup::home().join("STM32Cube").join("Repository")).into_iter().flatten().flatten();
     let packages: Vec<String> = packages.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("STM32Cube_FW_") && !n.ends_with(".zip")).collect();
@@ -355,7 +364,7 @@ fn doctor() -> Out {
         "status": if next.is_empty() { "ok" } else { "not_ready" },
         "version": env!("CARGO_PKG_VERSION"),
         "cubemx": match &mx { Ok(m) => json!(m.exe), Err(e) => json!(e) },
-        "running": match running { Some(Ok(on)) => json!(on), Some(Err(e)) => json!(e), None => json!(false) },
+        "running": match running { Some(Ok(on)) => json!(on), Some(Err(e)) => json!(e), None if !free => json!("another stm32mx command is working in it"), None => json!(false) },
         "compiler": tools,
         "firmware_packages": packages,
         "next": next,

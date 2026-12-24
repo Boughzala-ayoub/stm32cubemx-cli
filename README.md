@@ -112,7 +112,7 @@ Firmware downloads, licences, sign-ins, updates, and every CubeMX question that 
 | `stm32mx open board.ioc` | Opens a project. |
 | `stm32mx check board.ioc plan.txt` | Compares a saved project with a plan, and shows its real rates and what looks wrong. Without a plan it shows only the rates and what looks wrong. It opens and changes nothing. |
 | `stm32mx status` | Shows the open project, what is left and any open question. |
-| `stm32mx answer "<choice>" --words "<your words>"` | Answers an open question. |
+| `stm32mx answer "<choice>" --question <id> --words "<your words>"` | Answers an open question. |
 | `stm32mx doctor` | Shows what is installed and what it has learned. |
 
 `stm32mx help` lists the rest: looking at the window, single clicks, keys and screenshots. [`SKILL.md`](skill/SKILL.md) has every kind of line a plan can hold.

@@ -249,7 +249,8 @@ public final class MxHelper {
 
     private static void startFromArgs(String agentArgs) {
         Map<String, String> opts = parseAgentArgs(agentArgs);
-        String token = opts.getOrDefault("token", "");
+        String given = opts.getOrDefault("token", "");
+        final String token = given.isEmpty() ? new java.math.BigInteger(130, new java.security.SecureRandom()).toString(32) : given;
         String infoFile = opts.getOrDefault("info", "");
         int requestedPort = 0;
         try {
@@ -619,7 +620,8 @@ public final class MxHelper {
     private static Component keyTarget() {
         Component c = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
         Window w = keyWindow();
-        if ((c == null || SwingUtilities.getWindowAncestor(c) != w) && w != null) {
+        // the name of the project keeps the focus when its page is hidden: keys sent there rename the project
+        if ((c == null || !c.isShowing() || SwingUtilities.getWindowAncestor(c) != w) && w != null) {
             c = w.getMostRecentFocusOwner();
             if (c == null || !c.isShowing() || c == w) c = w instanceof javax.swing.RootPaneContainer ? ((javax.swing.RootPaneContainer) w).getRootPane() : w;
         }

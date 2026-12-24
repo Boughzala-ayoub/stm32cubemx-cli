@@ -85,7 +85,13 @@ pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 fn own_rules() -> Vec<Rule> {
     let raw = fs::read_to_string(folder().join("rules.json")).unwrap_or_default();
     let rows: Vec<Rule> = serde_json::from_str(&raw).unwrap_or_default(); // a damaged file must not stop the program
-    rows.into_iter().filter(|r| ["late", "write"].contains(&r.act.as_str()) && !r.ip.is_empty() && !r.key.is_empty()).collect()
+    rows.into_iter().filter(|r| ["late", "write"].contains(&r.act.as_str()) && !r.ip.is_empty() && !r.key.is_empty() && !elsewhere(&r.key, r.as_key.as_deref())).collect()
+}
+
+/// 'Rank 2 > Sampling Time' for 'Sampling Time' is a choice for one project, and the other way round something is lost:
+/// no wording for every project (0.2.0 has learned such rules).
+fn elsewhere(key: &str, as_key: Option<&str>) -> bool {
+    as_key.is_some_and(|new| new.matches('>').count() != key.matches('>').count())
 }
 
 fn store(rows: &[Rule]) {
@@ -163,7 +169,7 @@ pub fn reworded(redo: &Step, why: &str, target: &str, key: &str, val: &str) -> T
     let rule = Rule { act: "write".into(), ip: kind_of(target), key: old_key.clone(), ..Default::default() };
     if same_key && same_val {
         Taught::SameLine
-    } else if same_val && crate::re!(r"fits several rows|has no setting|not one clear section").is_match(why) && part(old_key, key) {
+    } else if same_val && crate::re!(r"has no setting|not one clear section").is_match(why) && part(old_key, key) && !elsewhere(old_key, Some(key)) {
         Taught::Rule(Rule { as_key: Some(key.into()), ..rule })
     } else if same_key && why.contains("not one clear choice") && part(old_val, val) {
         Taught::Rule(Rule { value: Some(old_val.clone()), as_value: Some(val.into()), ..rule })
@@ -370,11 +376,15 @@ mod tests {
                 _ => None,
             }
         };
-        let several = "'Prescaler' fits several rows: [...]";
-        assert_eq!(rule("TIM4: Prescaler=0", several, "TIM4: Counter Settings > Prescaler=0").as_deref(), Some("Counter Settings > Prescaler"));
-        assert_eq!(rule("TIM4: Prescaler=0", several, "TIM4: Counter Settings > Prescaler=7"), None); // the AI changed its mind
-        assert_eq!(rule("TIM4: Prescaler=0", several, "TIM4: Counter Period=0"), None);
-        assert_eq!(rule("TIM4: Prescaler=0", several, "TIM3: Counter Settings > Prescaler=0"), None);
+        let unknown = "TIM4 has no setting 'Counter Prescaler'. Mode pane: [...]";
+        assert_eq!(rule("TIM4: Prescaler Counter=0", unknown, "TIM4: Prescaler=0").as_deref(), Some("Prescaler"));
+        assert_eq!(rule("TIM4: Prescaler Counter=0", unknown, "TIM4: Prescaler=7"), None); // the AI changed its mind
+        assert_eq!(rule("TIM4: Prescaler Counter=0", unknown, "TIM4: Period=0"), None);
+        assert_eq!(rule("TIM4: Prescaler Counter=0", unknown, "TIM3: Prescaler=0"), None);
+        // one of several rows is chosen for this project, not for each one to come
+        assert_eq!(rule("ADC1: Sampling Time=480", "'Sampling Time' fits several rows, one for each of [...]", "ADC1: Rank 2 > Sampling Time=480"), None);
+        assert_eq!(rule("TIM4: Selection=Update", "'Selection' fits several rows: [...]", "TIM4: Trigger Event Selection TRGO2=Update"), None);
+        assert_eq!(rule("ADC1: Rank 1 > Sampling Time=480 Cycles", "'Rank 1' is not one clear section: []", "ADC1: Sampling Time=480 Cycles"), None);
         assert_eq!(rule("ADC1: Edge=rising", "'rising' is not one clear choice. On offer: [...]", "ADC1: Edge=Trigger on rising edge").as_deref(), Some("Trigger on rising edge"));
         assert_eq!(rule("ADC1: Edge=rising", "it is greyed out", "ADC1: Edge=Trigger on rising edge"), None);
     }
@@ -383,15 +393,20 @@ mod tests {
     fn a_rule_is_kept_once_dropped_for_good_and_never_guesses() {
         let _own = own_folder();
         let ioc = props("Mcu.Family=STM32F4\n");
-        let one = Rule { act: "write".into(), ip: "TIM".into(), key: "Ratio".into(), as_key: Some("A > Ratio".into()), ..Default::default() };
+        let one = Rule { act: "write".into(), ip: "TIM".into(), key: "Ratio".into(), as_key: Some("Ratio A".into()), ..Default::default() };
         let mine = || rules().into_iter().filter(|r| r.key == "Ratio").count();
         assert_eq!((keep(std::slice::from_ref(&one), &ioc).len(), keep(std::slice::from_ref(&one), &ioc).len(), mine()), (1, 0, 1));
-        keep(&[Rule { as_key: Some("B > Ratio".into()), ..one.clone() }], &ioc);
+        keep(&[Rule { as_key: Some("Ratio B".into()), ..one.clone() }], &ioc);
         assert_eq!(mine(), 0); // two meanings were seen, so it stays a question
         let two = Rule { key: "Mode".into(), ..one };
         keep(std::slice::from_ref(&two), &ioc);
         drop_rule(&Rule { family: "STM32F4".into(), ..two.clone() });
         assert!(keep(&[two], &ioc).is_empty() && !rules().iter().any(|r| r.key == "Mode"));
+        // learned by 0.2.0
+        for (key, new) in [("Rank 1 > Sampling Time", "Sampling Time"), ("Sampling Time", "Rank 2 > Sampling Time")] {
+            store(&[Rule { act: "write".into(), ip: "ADC".into(), key: key.into(), as_key: Some(new.into()), ..Default::default() }]);
+            assert!(!rules().iter().any(|r| r.key == key));
+        }
     }
 
     #[test]

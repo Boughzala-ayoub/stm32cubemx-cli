@@ -70,9 +70,11 @@ const NO_SOLVER: &[(&str, &str)] = &[("automatic clock issues solver", "No")]; /
 const REFRESH: &[(&str, &str)] = &[("Download selected Files", "cancel"), ("Error during Data Refresh", "ok"), ("Problem during Download and/or Unzip of selected Files", "ok")];
 
 /// A second try cannot help.
+const MADE: &str = "The chip and its security are chosen when a project is made";
+
 fn hopeless(why: &str) -> bool {
     re!(
-        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|already has its own file|always saves as|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
+        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
     )
     .is_match(why)
 }
@@ -108,6 +110,8 @@ pub struct Runner<'a, W: World> {
     pub w: &'a mut W,
     pub s: Session,
     pub receipts: Vec<Receipt>,
+    /// Heads of sections with nothing in them, so that they are opened once only.
+    empty: BTreeSet<String>,
     built: Option<Built>,
     learned_now: Vec<String>,
     busy: bool,
@@ -144,6 +148,7 @@ impl<'a, W: World> Runner<'a, W> {
             w,
             s,
             receipts: vec![],
+            empty: BTreeSet::new(),
             built: None,
             learned_now: vec![],
             busy: false,
@@ -473,7 +478,15 @@ impl<'a, W: World> Runner<'a, W> {
         let confirms = |b: &String| ["ok", "finish", "apply"].contains(&norm(b).as_str());
         choices = if choices.is_empty() { buttons } else { choices.into_iter().chain(buttons.into_iter().filter(|b| !confirms(b))).collect() };
         let ioc = self.project_path(text);
-        Ask { kind: "dialog".into(), subject: title.into(), question: format!("STM32CubeMX asks: {title}"), evidence: text.chars().take(700).collect(), choices, keys: vec![], ioc }
+        Ask { kind: "dialog".into(), subject: title.into(), question: format!("STM32CubeMX asks: {title}"), evidence: text.chars().take(700).collect(), choices, ioc, ..Default::default() }
+    }
+
+    /// Each question gets a number of its own, so that an answer never counts for a later one with the same words.
+    fn ask<T>(&mut self, ask: Ask) -> R<T> {
+        let still = self.s.pending.as_ref().filter(|p| Ask { n: 0, ..(*p).clone() } == ask).map(|p| p.n);
+        let n = still.unwrap_or_else(|| self.s.id());
+        self.s.pending = Some(Ask { n, ..ask });
+        Err(Stop::Ask)
     }
 
     fn ask_dialog(&mut self, title: &str, text: &str, els: &[El]) -> R {
@@ -487,8 +500,7 @@ impl<'a, W: World> Runner<'a, W> {
             let (_, chosen) = self.s.answers.remove(i);
             return self.click_answer(&ask, &chosen);
         }
-        self.s.pending = Some(ask);
-        Err(Stop::Ask)
+        self.ask(ask)
     }
 
     /// The dialog of an open question is no longer there: the user answered it in the window.
@@ -534,8 +546,7 @@ impl<'a, W: World> Runner<'a, W> {
         let (text, els) = self.read_dialog(&ask.subject)?;
         let now = self.ask_of(&ask.subject, &text, &els);
         if (&now.evidence, &now.choices) != (&ask.evidence, &ask.choices) {
-            self.s.pending = Some(now); // another question under the same title: the answer was not for this one
-            return Err(Stop::Ask);
+            return self.ask(now); // another question under the same title: the answer was not for this one
         }
         let hit = |role: &str, name: &str| els.iter().find(|e| e.role == role && norm(&e.name) == norm(name)).cloned();
         let mut button = hit("push button", chosen);
@@ -594,6 +605,7 @@ impl<'a, W: World> Runner<'a, W> {
             let stem = Path::new(&name).with_extension("");
             let all = [folder.join(&name), place.join(stem).join(&name), place.join(&name)].map(|p| full(&p.to_string_lossy()));
             if !all.iter().any(|p| same_file(p, &self.s.ioc)) {
+                self.s.ours &= self.s.ioc.is_empty(); // the user has opened another one with this name
                 self.s.ioc = all.into_iter().find(|p| Path::new(p).is_file()).unwrap_or_default();
             }
         }
@@ -608,13 +620,13 @@ impl<'a, W: World> Runner<'a, W> {
         if self.sure || self.open_name().is_empty() {
             return Ok(true);
         }
-        let was = self.s.ioc.clone();
+        let (was, ours) = (self.s.ioc.clone(), self.s.ours);
         let now = self.locate()?;
         if !self.sure || was.is_empty() || same_file(&was, &now) {
             return Ok(true); // the same, or a dialog is in the way and it cannot be seen
         }
         if self.going {
-            self.s.ioc = was;
+            (self.s.ioc, self.s.ours) = (was, ours);
             self.start_over()?;
             return Ok(false);
         }
@@ -904,6 +916,11 @@ impl<'a, W: World> Runner<'a, W> {
                 "clock" => self.op_clock(step),
                 "toolchain" => self.todo(&format!("toolchain {}", step.target), Some(step), &mut |r| r.set_toolchain(&step.target)),
                 "save" => self.op_save(step),
+                // the AI has to send these lines again anyway, and after a failed save it could be another project
+                "generate" | "build" if self.still_bad().iter().any(|r| r.step != "generate") => {
+                    self.receipts.push(Receipt { step: step.kind.clone(), status: "skipped", message: String::new() });
+                    Ok(())
+                }
                 "generate" => self.todo("generate", None, &mut |r| {
                     r.s.stale = true;
                     let done = r.generate(true)?;
@@ -1266,7 +1283,8 @@ impl<'a, W: World> Runner<'a, W> {
                 }
             }
         }
-        if !there && focus.role == "text" {
+        // no role: a field that is not on the screen any more, such as the name of the project
+        if !there && ["", "text"].contains(&focus.role.as_str()) {
             return fail("The cursor went to another field, so nothing was typed.");
         }
         // a small spinner ignores typed digits but obeys the arrow keys
@@ -1283,40 +1301,48 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(val.into())
     }
 
-    /// Row name and value cell for `Name`, `Section > Name` or `Rank 2 > Sampling Time`.
+    /// Row name and value cell for `Name`, `Section > Name`, `Rank 2 > Sampling Time` or `Section > Rank 2 > Name`.
     fn param(&mut self, key: &str) -> R<Option<(String, Cell)>> {
         let rows: Vec<Vec<Cell>> = self.table_rows("")?.into_iter().filter(|r| r.len() == 2).collect();
         let names: Vec<String> = rows.iter().map(|r| r[0].title().to_string()).collect();
-        let (parent, name) = key.rsplit_once('>').map_or((None, key.trim()), |(p, n)| (Some(p.trim()), n.trim()));
+        let mut path: Vec<&str> = key.split('>').map(str::trim).collect();
+        let name = path.pop().unwrap_or("");
+        let is_rank = |i: usize| norm(&names[i]).ends_with("rank"); // 'Rank' or 'Injected Rank', a row that can be folded
+        let whole = |i: usize| if is_rank(i) { format!("{} {}", names[i], rows[i][1].shown()) } else { names[i].clone() };
+        let is_head = |i: usize| rows[i][1].shown().is_empty() && !rows[i][1].editable;
         let (mut start, mut stop) = (0, rows.len());
-        if let Some(parent) = parent {
-            let whole: Vec<String> = names.iter().zip(&rows).map(|(n, r)| if norm(n) == "rank" { norm(&format!("{n}{}", r[1].shown())) } else { norm(n) }).collect();
-            let hits = |test: &dyn Fn(&String) -> bool| (0..rows.len()).filter(|i| test(&whole[*i])).collect::<Vec<_>>();
-            let mut heads = hits(&|w| *w == norm(parent));
+        for parent in &path {
+            let hits = |test: &dyn Fn(&str) -> bool| (start..stop).filter(|i| test(&norm(&whole(*i)))).collect::<Vec<_>>();
+            let mut heads = hits(&|w| w == norm(parent));
             if heads.is_empty() {
                 heads = hits(&|w| w.contains(&norm(parent)));
             }
-            let [head] = heads[..] else {
-                let mut offer: Vec<String> = if heads.is_empty() { names } else { heads.iter().map(|i| names[*i].clone()).collect() };
-                offer.dedup();
-                return fail(format!("{} is not one clear section: {}", q(parent), list(&offer)));
+            let head = match heads[..] {
+                [head] => head,
+                [] => return Ok(None), // it may be on another tab
+                _ => {
+                    let (offer, sections): (Vec<String>, Vec<&str>) = (heads.iter().map(|i| whole(*i)).collect(), (0..rows.len()).filter(|i| is_head(*i)).map(|i| names[i].as_str()).collect());
+                    return fail(format!("{} is not one clear section: {}. Put the section before it, one of {}", q(parent), list(&offer), list(&sections)));
+                }
             };
             start = head + 1;
-            let is_rank = norm(&names[head]) == "rank";
-            let ends = |i: &usize| if is_rank { norm(&names[*i]) == "rank" } else { rows[*i][1].shown().is_empty() && !rows[*i][1].editable };
-            stop = (start..rows.len()).find(ends).unwrap_or(rows.len());
-            if is_rank && (start == rows.len() || norm(&names[start]) != "channel") {
-                self.unfold(&names[head], &rows[head])?;
-                // under this rank, not under another one that is open already
-                let rank = rows[head][1].shown().to_string();
-                let open = self.until(1.0, |r| {
-                    let rows: Vec<Vec<Cell>> = r.table_rows("")?.into_iter().filter(|r| r.len() == 2).collect();
-                    let at = rows.iter().position(|r| norm(r[0].title()) == "rank" && r[1].shown() == rank);
-                    Ok(at.and_then(|i| rows.get(i + 1)).is_some_and(|r| norm(r[0].title()) == "channel"))
-                })?;
-                return if open { self.param(key) } else { Ok(None) };
+            stop = (start..stop).find(|i| is_head(*i) || is_rank(head) && is_rank(*i)).unwrap_or(stop);
+            // a rank is folded at first, and CubeMX may fold a section when a click makes it draw the table anew
+            if start == stop {
+                return if self.open_row(&rows, head)? { self.param(key) } else { Ok(None) };
             }
         }
+        // what a folded section holds counts too: the name may fit a row in there as well
+        for i in (start..stop).filter(|i| is_head(*i) && (i + 1 == rows.len() || is_head(i + 1))) {
+            if !self.empty.contains(&names[i]) {
+                if self.open_row(&rows, i)? {
+                    return self.param(key);
+                }
+                self.empty.insert(names[i].clone());
+            }
+        }
+        let ranks: Vec<String> = (0..rows.len()).filter(|i| path.is_empty() && is_rank(*i)).map(whole).collect();
+        let each_rank = format!("{} fits several rows, one for each of {}. Write '{} > {name}'", q(name), list(&ranks), ranks.first().map_or("", |r| r));
         let n = norm(name);
         let bare = |t: &str| norm(t.split('(').next().unwrap_or("")); // 'Prescaler (PSC - 16 bits value)'
         let tests: [&dyn Fn(&str) -> bool; 4] = [&|t| norm(t) == n, &|t| bare(t) == n, &|t| norm(t).starts_with(&n), &|t| norm(t).contains(&n)];
@@ -1325,7 +1351,11 @@ impl<'a, W: World> Runner<'a, W> {
             // 'Trigger Event Selection TRGO', not its second one, 'Trigger Event Selection TRGO2'
             let plain = hits.first().map(|i| norm(&names[*i])).filter(|t| !t.ends_with(|c: char| c.is_ascii_digit()));
             let copies = plain.is_some_and(|t| hits[1..].iter().all(|i| norm(&names[*i]).strip_prefix(&t).is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))));
-            if hits.len() == 1 || copies || !hits.is_empty() && parent.is_some() {
+            let in_rank = |i: usize| (0..i).rev().find(|j| is_head(*j) || is_rank(*j)).is_some_and(is_rank);
+            if ranks.len() > 1 && hits.iter().any(|i| in_rank(*i)) {
+                return fail(each_rank);
+            }
+            if hits.len() == 1 || copies || !hits.is_empty() && !path.is_empty() {
                 return Ok(Some((names[hits[0]].clone(), rows[hits[0]][1].clone())));
             }
             if !hits.is_empty() {
@@ -1334,17 +1364,42 @@ impl<'a, W: World> Runner<'a, W> {
                 return fail(format!("{} fits several rows: {}. Write 'Section > {name}'; sections: {}", q(name), list(&several), list(&sections)));
             }
         }
-        Ok(None)
+        // 'Sampling Time' stands in the folded row of a rank
+        let Some(first) = ranks.first() else { return Ok(None) };
+        let found = self.param(&format!("{first} > {name}"))?;
+        if found.is_some() && ranks.len() > 1 { fail(each_rank) } else { Ok(found) }
     }
 
-    fn unfold(&mut self, name: &str, row: &[Cell]) -> R {
+    /// Open the folded row of a rank or of a section. False when nothing comes out of it.
+    fn open_row(&mut self, rows: &[Vec<Cell>], i: usize) -> R<bool> {
+        let same = |r: &Vec<Cell>| r[0].title() == rows[i][0].title() && r[1].shown() == rows[i][1].shown();
+        let rank = |r: &Vec<Cell>| norm(r[0].title()).ends_with("rank");
+        // on most chips the injected ranks have the same names as the regular ones above them
+        let before = rows[..i].iter().filter(|r| same(r)).count();
+        // the first click may only move the rows: the box with the help text under them comes or goes
+        for _ in 0..2 {
+            self.unfold(rows[i][0].title(), &rows[i], before)?;
+            // under this rank, not under another one that is open already
+            let open = self.until(1.0, |r| {
+                let now: Vec<Vec<Cell>> = r.table_rows("")?.into_iter().filter(|r| r.len() == 2).collect();
+                let at = (0..now.len()).filter(|i| same(&now[*i])).nth(before);
+                Ok(at.and_then(|i| now.get(i + 1)).is_some_and(|r| !(rank(&rows[i]) && rank(r)) && (r[1].editable || !r[1].shown().is_empty())))
+            })?;
+            if open {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn unfold(&mut self, name: &str, row: &[Cell], before: usize) -> R {
         let (name, shown) = (name.to_string(), row[1].shown().to_string());
         let mut hit = |r: &mut Self, e: &El| -> R<bool> {
             if e.row_label != name || e.col != 0 || !e.value.is_empty() {
                 return Ok(false);
             }
             // where the row with this name and value is now: it moves while scrolling
-            let y = r.table_rows("")?.iter().find(|c| c.len() == 2 && c[0].name == name && c[1].shown() == shown).map_or(-1, |c| c[0].screen_y);
+            let y = r.table_rows("")?.iter().filter(|c| c.len() == 2 && c[0].name == name && c[1].shown() == shown).nth(before).map_or(-1, |c| c[0].screen_y);
             Ok((e.rect.cy() - y).abs() < 6)
         };
         let Some(at) = self.reveal("table cell", &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
@@ -1352,8 +1407,10 @@ impl<'a, W: World> Runner<'a, W> {
         self.settle(0.08)
     }
 
+    /// The settings of this tab; the head of a section as 'Section >'.
     fn param_names(&mut self) -> R<Vec<String>> {
-        Ok(self.table_rows("")?.iter().filter(|r| r.len() == 2 && r[1].editable).map(|r| r[0].title().to_string()).collect())
+        let rows = self.table_rows("")?;
+        Ok(rows.iter().filter(|r| r.len() == 2).map(|r| format!("{}{}", r[0].title(), if r[1].editable || !r[1].shown().is_empty() { "" } else { " >" })).collect())
     }
 
     // ---- pins -----------------------------------------------------------------------------------------------
@@ -1679,7 +1736,7 @@ impl<'a, W: World> Runner<'a, W> {
             return self.op_gpdma(step);
         }
         let req = step.target.clone();
-        let ip = req.split(if req.contains('/') { '/' } else { '_' }).next().unwrap_or("").to_string();
+        let ip = req.split(['/', '_']).next().unwrap_or("").to_string(); // 'ADC1/ADC2', 'TIM3_CH4/UP'
         self.todo(&format!("dma {req}"), Some(step), &mut |r| r.add_dma(&ip, &req))?;
         if self.first_failed(step) {
             return Ok(());
@@ -2144,13 +2201,14 @@ impl<'a, W: World> Runner<'a, W> {
             r.guard(&[("no solution found using the current selected sources", "Cancel"), ("frequency searched for is out of range", "OK")])?;
             Ok(refused || r.real_hclk()?.is_none_or(|now| (now - goal).abs() < 0.01))
         })?;
-        if self.real_hclk()?.is_none_or(|now| (now - goal).abs() < 0.01) {
+        // a page that does not show the real clock: the saved file tells it
+        if self.real_hclk()?.map_or(!refused, |now| (now - goal).abs() < 0.01) {
             return Ok(DONE);
         }
         if self.mend_units()? {
             return self.set_hclk(val, free);
         }
-        let real = self.real_hclk()?.unwrap_or(0.0);
+        let Some(real) = self.real_hclk()? else { return fail(format!("CubeMX found no way to HCLK={val} with these sources.")) };
         let at = self.hclk_field()?.unwrap_or(at);
         self.click(&at)?;
         self.overwrite(&real.to_string())?;
@@ -2457,6 +2515,13 @@ impl<'a, W: World> Runner<'a, W> {
         self.todo(&format!("new {}", step.target), None, &mut |r| r.new_project(&part, step))
     }
 
+    /// What the saved file says against the new line of a plan. No later line can change that.
+    fn made_otherwise(&self, step: &Step) -> R<Option<String>> {
+        let ioc = Ioc::read(Path::new(&self.target))?;
+        let all = check::by_chip(Some(&*self.w), &ioc, |irqs, names| check::compare(&ioc, std::slice::from_ref(step), irqs, names));
+        Ok(all.into_iter().find_map(|(_, v)| if let Verdict::Differs(why) = v { Some(format!("{why} {}. {MADE}: use another file name for the new one.", self.target)) } else { None }))
+    }
+
     fn new_project(&mut self, part: &str, step: &Step) -> R<Status> {
         for key in ["trustzone", "mpu"] {
             step.opt(key).map_or(Ok(""), |v| tick(key, v))?;
@@ -2469,11 +2534,17 @@ impl<'a, W: World> Runner<'a, W> {
                     self.begin(step); // a question came in between, and CubeMX went on when it was answered
                     return Ok(DONE);
                 }
-                if self.target.is_empty() || self.s.begun_for.is_empty() || same_file(&self.s.begun_for, &self.target) {
+                let side = |s: &Step| s.opt("trustzone").map(is_on);
+                let same = step.opt("trustzone").is_none() || self.s.begun.as_ref().is_some_and(|b| side(b) == side(step));
+                if same && (self.target.is_empty() || self.s.begun_for.is_empty() || same_file(&self.s.begun_for, &self.target)) {
                     return Ok(SAME); // the same plan sent again goes on where it stopped
                 }
             }
-            if !self.target.is_empty() && Path::new(&self.target).exists() && same_file(&open, &self.target) {
+            if self.s.ours && !self.target.is_empty() && Path::new(&self.target).exists() && same_file(&open, &self.target) {
+                if let Some(why) = self.made_otherwise(step)? {
+                    return fail(why);
+                }
+                self.backup()?; // the user may have saved it since
                 return Ok(SAME);
             }
         }
@@ -2623,13 +2694,13 @@ impl<'a, W: World> Runner<'a, W> {
         let path = full(&step.target);
         self.todo(&format!("open {}", step.target), None, &mut |r| {
             let was = r.s.ioc.clone();
+            let made_by_us = r.s.ours && same_file(&was, &path);
             if same_file(&r.locate()?, &path) {
                 if !same_file(&was, &path) {
                     r.not_ours();
                 }
                 return Ok(SAME);
             }
-            let made_by_us = r.s.ours && same_file(&was, &path);
             r.load(&path)?;
             r.not_ours();
             r.s.ours = made_by_us;
@@ -2702,23 +2773,67 @@ impl<'a, W: World> Runner<'a, W> {
         self.refresh()
     }
 
-    /// One copy of a file that was there before us, before the first change. No copy, no change.
+    /// The state of a file: what we have written, or copied, needs no copy.
+    fn state(path: &str) -> (String, u64) {
+        let time = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        (path.into(), time.map_or(0, |t| t.as_micros() as u64))
+    }
+
+    fn is_safe(&mut self, path: &str) {
+        self.s.safe.retain(|(p, _)| p != path);
+        self.s.safe.push(Self::state(path));
+    }
+
+    /// A copy of a file that we have not written, before the first change. No copy, no change.
     fn backup(&mut self) -> R {
         let path = self.project_path("");
-        if path.is_empty() || self.s.ours || self.s.backed_up.contains(&path) || !Path::new(&path).is_file() {
+        if path.is_empty() || !Path::new(&path).is_file() || self.s.safe.contains(&Self::state(&path)) {
             return Ok(());
         }
         let stamp: String = learn::now_utc().chars().filter(char::is_ascii_digit).collect();
-        if let Err(e) = std::fs::copy(&path, format!("{path}.stm32mx_backup_{stamp}")) {
+        let names = (1..).map(|n| format!("{path}.stm32mx_backup_{stamp}{}", if n == 1 { String::new() } else { format!("_{n}") }));
+        let free = names.into_iter().find(|p| !Path::new(p).exists()).unwrap_or_default();
+        if let Err(e) = std::fs::copy(&path, free) {
             return fail(format!("{path} could not be copied before the first change ({e}), so nothing was changed."));
         }
-        self.s.backed_up.push(path);
+        self.is_safe(&path);
         Ok(())
+    }
+
+    /// Before the first change: may the plan save where it wants to?
+    fn check_target(&mut self, steps: &[Step]) -> R {
+        let target = self.target.clone();
+        if !steps.iter().any(|s| s.kind == "save") {
+            return Ok(());
+        }
+        let first = steps.first().cloned().unwrap_or_default();
+        let open = if ["open", "reopen"].contains(&first.kind.as_str()) { full(&first.target) } else { self.locate()? };
+        if first.kind == "new" {
+            let goes_on = self.s.ours && same_file(&open, &target) && self.is_chip(&first.target.to_uppercase());
+            if Path::new(&target).exists() && !goes_on {
+                return fail(format!("{target} already exists, so nothing was changed. To work on that project start the plan with 'open {target}' instead of the new line. For a new project choose another name."));
+            }
+        } else if !open.is_empty() && !same_file(&open, &target) {
+            return fail(format!("Nothing was changed, because the project {open} cannot be saved as {target}: CubeMX saves a project in its own file only. Use its own path, or make a new project."));
+        }
+        Ok(())
+    }
+
+    /// All lines are done again. Only a project of the wrong kind stays one.
+    fn forget_failed(&mut self) {
+        self.receipts.retain(|r| r.status != BAD || r.message.contains(MADE));
+    }
+
+    /// What failed and did not work later on.
+    fn still_bad(&self) -> Vec<Receipt> {
+        let same = |r: &Receipt, b: &Receipt| r.status != BAD && r.step.strip_prefix(&b.step).is_some_and(|x| x.is_empty() || x.starts_with(" ("));
+        self.receipts.iter().enumerate().filter(|(i, b)| b.status == BAD && !self.receipts[i + 1..].iter().any(|r| same(r, b))).map(|(_, r)| r.clone()).collect()
     }
 
     fn op_save(&mut self, step: &Step) -> R {
         let target = full(&step.target);
         let name = format!("save {}", step.target);
+        let begun = self.s.begun.clone();
         self.todo(&name, None, &mut |r| r.save_as(&target))?;
         if self.receipts.last().is_none_or(|r| r.status != DONE) {
             return Ok(());
@@ -2726,7 +2841,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.saved = true;
         let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.to_lowercase()).collect(); // already reported
         let known = |s: &Step| failed.iter().any(|f| f.strip_prefix(&check::about(s).to_lowercase()).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
-        let mut latest = check::single(&self.steps);
+        let mut latest = check::single(&self.s.all); // also what an earlier command did of this plan
         let earlier: Vec<Step> = check::single(&self.s.seen).into_iter().filter(|s| !latest.iter().any(|l| l.kind == s.kind && norm(&check::about(l)) == norm(&check::about(s)))).collect();
         latest.retain(|s| !known(s));
         let wrong = |r: &Self, among: &[Step]| -> R<Vec<(Step, String)>> {
@@ -2756,10 +2871,16 @@ impl<'a, W: World> Runner<'a, W> {
                 self.receipts.push(Receipt { step: s.line, status: BAD, message: format!("{why}, although the screen shows it. Send the line and the save line again.") });
             }
         }
+        if let Some(new) = begun
+            && let Some(message) = self.made_otherwise(&new)?
+        {
+            self.receipts.push(Receipt { step: new.line, status: BAD, message });
+        }
         // byte for byte, whatever its letters are written in
         let raw: String = std::fs::read(&target).unwrap_or_default().into_iter().map(char::from).collect();
         if let Some(good) = without_spoiled_clock(&raw).filter(|_| !self.s.reopened) {
             std::fs::write(&target, good.chars().map(|c| c as u8).collect::<Vec<_>>()).map_err(|e| format!("{target}: {e}"))?;
+            self.is_safe(&target);
             let id = self.s.id();
             self.s.run.failed.push(Entry { id, step: "saved clock".into(), why: "CubeMX wrote names instead of values into the clock part of the file".into(), solved: "lines taken out and the project opened again".into() });
             self.spoiled = true;
@@ -2822,6 +2943,7 @@ impl<'a, W: World> Runner<'a, W> {
             return fail(format!("CubeMX did not write {target}."));
         }
         self.refresh()?;
+        self.is_safe(target);
         (self.s.ioc, self.s.begun, self.sure) = (target.into(), None, true);
         self.s.untitled.clear();
         for (subject, chosen) in std::mem::take(&mut self.s.choices) {
@@ -2844,7 +2966,7 @@ impl<'a, W: World> Runner<'a, W> {
                     guessed.push(format!("{what}: {why}"));
                 }
             } else if !found.is_empty() {
-                self.s.pending = Some(Ask {
+                return self.ask(Ask {
                     kind: "audit".into(),
                     subject: "Doubtful defaults before the code is generated".into(),
                     question: "These settings were left at a default that is often not meant. Generate the code like this, or change them first?".into(),
@@ -2852,8 +2974,8 @@ impl<'a, W: World> Runner<'a, W> {
                     choices: vec!["proceed as configured".into(), "change them first".into()],
                     keys: found.into_iter().map(|(key, ..)| key).collect(),
                     ioc,
+                    n: 0,
                 });
-                return Err(Stop::Ask);
             }
         }
         let before = compile::newest(&folder);
@@ -2909,6 +3031,9 @@ impl<'a, W: World> Runner<'a, W> {
                 self.ask_dialog(&title, &text, &els)?;
                 self.s.under_way = false;
             }
+        }
+        if Path::new(&ioc).is_file() {
+            self.is_safe(&ioc); // CubeMX saves the project with the code
         }
         if done || compile::newest(&folder) > before {
             self.doubts = compile::doubts(&compile::code(&folder), &Ioc::read(Path::new(&ioc)).unwrap_or_default());
@@ -3074,8 +3199,8 @@ impl<'a, W: World> Runner<'a, W> {
         }
         if self.s.token != self.w.token() {
             // another CubeMX: what is remembered is about projects that are no longer open
-            let Session { ids, failures, shown_traps, run, backed_up, .. } = std::mem::take(&mut self.s);
-            self.s = Session { token: self.w.token(), ids, failures, shown_traps, run, backed_up, ..Default::default() };
+            let Session { ids, failures, shown_traps, run, safe, .. } = std::mem::take(&mut self.s);
+            self.s = Session { token: self.w.token(), ids, failures, shown_traps, run, safe, ..Default::default() };
         }
         self.going = false;
         self.s.bad.clear();
@@ -3163,10 +3288,16 @@ impl<'a, W: World> Runner<'a, W> {
         }
         self.refresh()?;
         let starts = |s: Option<&Step>| s.is_some_and(|s| STARTS.contains(&s.kind.as_str()));
-        if !starts(steps.first()) {
-            if !self.same_project()? {
-                return self.work(end);
+        if !starts(steps.first()) && !self.same_project()? {
+            return self.work(end);
+        }
+        if let Err(stop) = self.check_target(&steps) {
+            if matches!(stop, Stop::Fail(_)) {
+                self.s.rest = None;
             }
+            return Err(stop);
+        }
+        if !starts(steps.first()) {
             self.backup()?;
         }
         for (i, step) in steps.iter().enumerate() {
@@ -3178,6 +3309,7 @@ impl<'a, W: World> Runner<'a, W> {
                     return self.work(end); // the user has opened another one
                 }
             }
+            self.s.bad = self.receipts.iter().filter(|r| r.status == BAD).map(|r| (r.step.clone(), r.message.clone())).collect();
             self.s.save(); // a command that is stopped from outside can go on here
             if i > 0 && self.w.now() > end {
                 return Ok(false);
@@ -3192,11 +3324,14 @@ impl<'a, W: World> Runner<'a, W> {
                 }
                 continue; // all lines are done again after the project was saved and opened again
             }
-            if step.kind == "save" && !blind {
+            // code is made without a save line too
+            if ["save", "generate"].contains(&step.kind.as_str()) && !blind {
                 if !self.second_round(end)? {
                     return Ok(false);
                 }
-                self.todo("check values", None, &mut |r| r.check_errors())?;
+                if step.kind == "save" {
+                    self.todo("check values", None, &mut |r| r.check_errors())?;
+                }
             }
             let (mut tries, mut entry) = (0, 0);
             loop {
@@ -3242,7 +3377,7 @@ impl<'a, W: World> Runner<'a, W> {
                 let again = Step { kind: "reopen".into(), target: self.target.clone(), line: "open the saved project again and check every line".into(), ..Default::default() };
                 (self.s.reopened, self.spoiled) = (true, false);
                 self.s.failed.clear();
-                self.receipts.retain(|r| r.status != BAD); // each of these lines gets its answer in the next round
+                self.forget_failed(); // each of these lines gets its answer in the next round
                 self.s.rest = Some(([vec![again], self.s.all.clone()].concat(), self.target.clone()));
                 return if self.w.now() > end { Ok(false) } else { self.work(end) };
             }
@@ -3261,7 +3396,7 @@ impl<'a, W: World> Runner<'a, W> {
             return fail("The user closed CubeMX, so nothing more was done. If the work should go on: stm32mx run continue. It opens CubeMX again and repeats what was not saved.");
         }
         if how == Health::Stuck && !(self.s.ours && self.w.only_ours()) {
-            self.s.pending = Some(Ask {
+            return self.ask(Ask {
                 kind: "hangs".into(),
                 subject: "CubeMX hangs".into(),
                 question: format!("CubeMX {}. End it and start it again? What was not saved in the open project is lost.", if self.blind() { "does not open its pages any more" } else { "has not reacted for 3 minutes" }),
@@ -3269,7 +3404,6 @@ impl<'a, W: World> Runner<'a, W> {
                 choices: vec!["end it and start again".into(), "wait".into()],
                 ..Default::default()
             });
-            return Err(Stop::Ask);
         }
         if self.s.restarts >= RESTARTS {
             return fail(format!("CubeMX stopped {} times in this plan. Send a smaller plan, or ask the user to look at the CubeMX window.", RESTARTS + 1));
@@ -3304,7 +3438,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.s.title.clear();
         self.s.bad.clear();
         self.s.under_way = false;
-        self.receipts.retain(|r| r.status != BAD); // each of these lines gets a new answer
+        self.forget_failed(); // each of these lines gets a new answer
         (self.s.token, self.s.ours, self.sure) = (self.w.token(), ours, false);
         self.s.rest = Some(([vec![first], lines].concat(), target));
         self.seen.clear();
@@ -3314,9 +3448,7 @@ impl<'a, W: World> Runner<'a, W> {
     /// The answer for the AI.
     pub fn answer(&mut self, end: R<bool>, seconds: f64) -> Value {
         let mut out = serde_json::Map::new();
-        // not what failed in an earlier command and works now
-        let same = |r: &Receipt, b: &Receipt| r.status != BAD && r.step.strip_prefix(&b.step).is_some_and(|x| x.is_empty() || x.starts_with(" ("));
-        let bad: Vec<Receipt> = self.receipts.iter().enumerate().filter(|(i, b)| b.status == BAD && !self.receipts[i + 1..].iter().any(|r| same(r, b))).map(|(_, r)| r.clone()).collect();
+        let bad = self.still_bad(); // not what failed in an earlier command and works now
         self.receipts.retain(|r| r.status != BAD || bad.contains(r));
         self.s.failures.extend(bad.iter().map(|r| format!("{}: {}", r.step, r.message)));
         let over = self.s.failures.len().saturating_sub(60);
@@ -3344,6 +3476,8 @@ impl<'a, W: World> Runner<'a, W> {
                     format!("Not finished yet. Run now: stm32mx run continue. It does: {}", if left.is_empty() { "a second try of the failed lines".into() } else { left.join(" | ") })
                 } else if self.refused {
                     "Nothing was clicked: by ST's files the lines under not_done cannot work on this chip. Correct them, or ask the user when they named the pin, and send the whole plan again.".into()
+                } else if self.receipts.iter().any(|r| r.status == "skipped") {
+                    "Everything else is done, but no code was made. Correct the lines under not_done and send only those, then the save line and build again.".into()
                 } else if !bad.is_empty() {
                     "Everything else is done. Correct the lines under not_done and send only those, then the save line (and build) again.".into()
                 } else if self.receipts.iter().any(|r| r.status == "differs") {
@@ -3371,7 +3505,11 @@ impl<'a, W: World> Runner<'a, W> {
             self.s.bad = bad.iter().map(|r| (r.step.clone(), r.message.clone())).collect();
         }
         let left = self.s.rest.as_ref().map_or(0, |(s, _)| s.len());
-        let done_now: Vec<Step> = self.steps.iter().take(self.steps.len().saturating_sub(left)).filter(|s| !["new", "open", "reopen", "save", "generate", "build", "lesson"].contains(&s.kind.as_str())).cloned().collect();
+        // also those of a command that was stopped from outside, before its answer
+        let done = |s: &&Step| !["new", "open", "reopen", "save", "generate", "build", "lesson"].contains(&s.kind.as_str());
+        let to_do: Vec<u64> = self.s.rest.iter().flat_map(|(s, _)| s.iter().map(|s| s.id)).collect();
+        let before = self.s.all.iter().filter(|s| self.going && !to_do.contains(&s.id) && !self.s.seen.iter().any(|o| o.id == s.id) && !self.steps.iter().any(|o| o.id == s.id));
+        let done_now: Vec<Step> = before.chain(self.steps.iter().take(self.steps.len().saturating_sub(left))).filter(done).cloned().collect();
         self.s.seen.extend(done_now);
         if self.saved {
             put("saved_file", json!(self.s.ioc));

@@ -65,7 +65,8 @@ impl Names {
         let mut n = Names::default();
         // the Mode elements that are open: where its field is, its names, and whether it has choices of its own
         let mut open: Vec<(usize, String, String, bool)> = vec![];
-        let (mut in_param, mut in_mode) = (false, false); // a RefMode only names its parameters
+        let mut in_param = false;
+        let mut in_mode: Vec<usize> = vec![]; // a RefMode only names its parameters: its section, and a heading in it
         for tag in xml.split('<') {
             let word = tag.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or("").trim_end_matches('/');
             let word = if tag.starts_with('/') { &tag[..=word.len().max(1) - 1] } else { word };
@@ -92,11 +93,18 @@ impl Names {
                 "RefMode" => {
                     let a = attributes(tag);
                     n.sections.push(Section { label: get(&a, "Group"), mode: get(&a, "Name"), keys: vec![] });
-                    in_mode = !ends;
+                    in_mode = if ends { vec![] } else { vec![n.sections.len() - 1] };
                 }
-                "Parameter" if in_mode => {
-                    if let Some(s) = n.sections.last_mut() {
-                        s.keys.push(get(&attributes(tag), "Name"));
+                "Parameter" if !in_mode.is_empty() => {
+                    let name = get(&attributes(tag), "Name");
+                    // '____ Parameters for Channel 1 ____'
+                    if let Some(p) = n.params.iter().find(|p| p.key == name && p.label.starts_with("__")) {
+                        let mode = n.sections[in_mode[0]].mode.clone();
+                        n.sections.push(Section { label: p.label.clone(), mode, keys: vec![] });
+                        in_mode = vec![in_mode[0], n.sections.len() - 1];
+                    }
+                    for i in &in_mode {
+                        n.sections[*i].keys.push(name.clone());
                     }
                 }
                 "Mode" => {
@@ -113,7 +121,7 @@ impl Names {
                     }
                 }
                 _ if tag.starts_with("/Mode>") => n.close(&mut open),
-                _ if tag.starts_with("/RefMode>") => in_mode = false,
+                _ if tag.starts_with("/RefMode>") => in_mode.clear(),
                 _ if tag.starts_with("/RefParameter>") => in_param = false,
                 _ => {}
             }
@@ -278,7 +286,8 @@ fn of_mode(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Option<V
 }
 
 /// The lines of the file that these parameters have, or the defaults of those that have none, against the wanted value.
-fn weigh<'a>(hits: &[&'a Param], val: &str, what: &str, lines: &dyn Fn(&str) -> Vec<&'a str>, defaults: &dyn Fn(&str) -> Vec<&'a str>) -> Verdict {
+/// `named`: they all stand in one place, so the one that the file has is meant, not one that is shown in its stead.
+fn weigh<'a>(hits: &[&'a Param], val: &str, what: &str, named: bool, lines: &dyn Fn(&str) -> Vec<&'a str>, defaults: &dyn Fn(&str) -> Vec<&'a str>) -> Verdict {
     // not one that only repeats another
     let hits: Vec<&Param> = hits.iter().filter(|p| !hits.iter().any(|other| p.default.strip_prefix('=') == Some(&other.key))).copied().collect();
     let choices: Vec<&(String, String)> = hits.iter().flat_map(|p| &p.choices).collect();
@@ -294,9 +303,11 @@ fn weigh<'a>(hits: &[&'a Param], val: &str, what: &str, lines: &dyn Fn(&str) -> 
     // CubeMX leaves out what is at ST's default
     let defaults: Vec<&str> = absent.iter().flat_map(|k| defaults(k)).collect();
     let not = |v: &str, note: &str| Verdict::Differs(format!("{what} is {}{note} in the saved file", choices.iter().find(|(_, name)| name == v).map_or(v, |(l, _)| l)));
-    if !there.is_empty() && good == there.len() || there.is_empty() && defaults.iter().all(|d| is(d)) {
+    if there.is_empty() && defaults.is_empty() {
+        Verdict::Open
+    } else if !there.is_empty() && good == there.len() || there.is_empty() && defaults.iter().all(|d| is(d)) {
         Verdict::Saved
-    } else if good > 0 || defaults.iter().any(|d| d.is_empty() || d.starts_with('=') || is(d)) {
+    } else if good > 0 || (there.is_empty() || !named) && defaults.iter().any(|d| d.is_empty() || d.starts_with('=') || is(d)) {
         Verdict::Open // one of several channels, or a default that depends on something
     } else if let Some(v) = there.first() {
         not(v, "")
@@ -311,8 +322,12 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
         return Verdict::Differs(format!("{ip} is not in the saved file"));
     }
     let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
-    let rank = crate::re!(r"(?i)(?:^|>)\s*rank\s*(\d+)\s*$").captures(above).and_then(|m| m[1].parse::<u32>().ok());
-    let above: Vec<String> = above.split('>').map(norm).filter(|a| !a.is_empty() && !(rank.is_some() && a.starts_with("rank"))).collect();
+    // the endings of the lines of a rank, such as `2#ChannelRegularConversion`: their number is not that of the rank
+    let rank: Option<Vec<&str>> = crate::re!(r"(?i)(?:^|>)\s*(?:injected\s+)?rank\s*(\d+)\s*$").captures(above).map(|m| {
+        let row = if norm(above).contains("injected") { "InjectedRank" } else { "Rank" };
+        ioc.0.iter().filter(|(_, v)| *v == m[1]).filter_map(|(k, _)| k.strip_prefix(ip)?.strip_prefix('.')?.strip_prefix(row)?.strip_prefix('-')).collect()
+    });
+    let above: Vec<String> = above.split('>').map(norm).filter(|a| !a.is_empty() && !(rank.is_some() && (a.contains("rank") || a.ends_with("conversionmode")))).collect();
     // a heading that stands for one of several channels: the ending of its lines in the file, and their names
     let parts: Vec<&Section> = names.sections.iter().filter(|s| above.contains(&norm(&s.label))).collect();
     let below = |p: &Param| above.iter().all(|a| p.under.iter().any(|u| norm(u) == *a) || parts.iter().any(|s| norm(&s.label) == *a && s.keys.contains(&p.key)));
@@ -323,13 +338,23 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
     let tests: [&dyn Fn(&str) -> bool; 4] = [&|t| norm(t) == n, &|t| bare(t) == n, &|t| norm(t).starts_with(&n), &|t| norm(t).contains(&n)];
     let hits = tests.iter().map(|test| names.params.iter().filter(|p| !p.label.is_empty() && test(&p.label) && below(p) && possible(p)).collect::<Vec<_>>()).find(|h| !h.is_empty()).unwrap_or_default();
     let lines = |key: &str| {
-        in_file(key, &|end| match (end.strip_prefix('-'), rank) {
-            (Some(e), Some(rank)) => e.split('#').next() == Some(&(rank.max(1) - 1).to_string()),
+        in_file(key, &|end| match (end.strip_prefix('-'), &rank) {
+            (Some(e), Some(ends)) => ends.contains(&e),
             (Some(e), None) => parts.is_empty() || parts.iter().any(|s| s.mode == e),
             (None, rank) => rank.is_none() && end.is_empty(),
         })
     };
-    weigh(&hits, val, &format!("{ip}: {key}"), &lines, &|k| names.defaults(ioc, ip, k, 2))
+    // a default counts only for a channel or a rank that is there
+    let on = modes_on(ioc, ip);
+    let is_there = match &rank {
+        Some(ends) => !ends.is_empty(),
+        // the tab of a GPDMA channel
+        None if above.iter().any(|a| crate::re!(r"^ch\d+$").is_match(a)) && ip.contains("DMA") => {
+            ioc.0.iter().filter_map(|(k, _)| k.strip_prefix(ip)).any(|k| k.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| above.iter().any(|a| w.to_lowercase().ends_with(&format!("dma{a}")))))
+        }
+        None => parts.is_empty() || parts.iter().any(|s| on.contains(s.mode.as_str())),
+    };
+    weigh(&hits, val, &format!("{ip}: {key}"), rank.is_some() || !parts.is_empty(), &lines, &|k| if is_there { names.defaults(ioc, ip, k, 2) } else { vec![] })
 }
 
 /// `16`, `0x10` or `17-1`: CubeMX keeps a number as it was typed.
@@ -353,12 +378,15 @@ fn of_pin(ioc: &Ioc, names: Option<&Names>, pin: &str, key: &str, val: &str) -> 
         return on_side(&what, &[pin_line(ioc, pin, "PinAttribute")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>(), &val);
     }
     let signal = pin_line(ioc, pin, "Signal");
+    if norm(&col) == "gpiomode" && ["GPIO_Input", "GPIO_Analog"].contains(&signal) {
+        return if norm(&val).starts_with(&norm(&signal[5..])) { Verdict::Saved } else { Verdict::Open }; // it has one choice only
+    }
     let kind = if signal.contains("GPXTI") || signal.starts_with("GPIO_EXTI") { "GPIO_ModeDefaultEXTI" } else { "GPIO_ModeDefaultOutputPP" };
     // ST has more versions, for the pins of peripherals
     let own = |p: &&Param| !(signal.starts_with("GP") && (p.key.contains("GPIO_Mode") && p.key != kind || ["GPIO_PuPdOD", "GPIO_Pu", "GPIO_Speed_High_Default"].contains(&p.key.as_str())));
     let Some(names) = names else { return Verdict::Open };
     let hits: Vec<&Param> = names.params.iter().filter(|p| !p.label.is_empty() && norm(&p.label) == norm(&col)).filter(own).collect();
-    weigh(&hits, &val, &what, &|k| Some(pin_line(ioc, pin, k)).filter(|v| !v.is_empty()).into_iter().collect(), &|k| names.defaults(ioc, "GPIO", k, 2))
+    weigh(&hits, &val, &what, true, &|k| Some(pin_line(ioc, pin, k)).filter(|v| !v.is_empty()).into_iter().collect(), &|k| names.defaults(ioc, "GPIO", k, 2))
 }
 
 /// An option of a DMA request on a chip with DMA streams or channels: the file always has them all.
@@ -374,7 +402,7 @@ fn of_dma(ioc: &Ioc, names: Option<&Names>, request: &str, key: &str, val: &str)
     };
     let hits: Vec<&Param> = names.iter().flat_map(|n| &n.params).filter(|p| !p.label.is_empty() && [&p.label, &p.key].iter().any(|t| norm(t) == norm(known))).collect();
     let line = |k: &str| -> Vec<&str> { ioc.0.iter().filter(|(l, _)| l.strip_prefix("Dma.").and_then(|l| l.strip_suffix(k)?.strip_suffix('.')?.rsplit_once('.')).is_some_and(|(r, _)| norm(r) == norm(request))).map(|(_, v)| v.as_str()).collect() };
-    weigh(&hits, val, &format!("dma {request}: {key}"), &line, &|_| vec![""])
+    weigh(&hits, val, &format!("dma {request}: {key}"), true, &line, &|_| vec![""])
 }
 
 /// An option of a task or queue: `name,24,512,StartTask,...`.
@@ -464,14 +492,18 @@ impl<'a> Dictionary<'a> {
                 "pin" => of_pin(ioc, self.of("GPIO").map(|(n, _)| n).as_deref(), &step.name().to_uppercase(), key, val),
                 "task" | "queue" => of_rtos(ioc, step, key, val),
                 "clock" => of_clock(ioc, key, val),
+                "new" if norm(key) == "trustzone" => match ioc.text("Mcu.ContextProject") {
+                    now @ ("TrustZoneEnabled" | "TrustZoneDisabled") if is_on(val) || is_off(val) => {
+                        if is_on(val) == (now == "TrustZoneEnabled") { Verdict::Saved } else { Verdict::Differs(format!("the saved file says {now}")) }
+                    }
+                    _ => Verdict::Open,
+                },
                 "irq" if norm(key) == "priority" && !irqs.is_empty() => Verdict::Saved,
                 _ => Verdict::Open,
             });
         }
         if step.kind == "dma" {
-            let channel = |k: &str| k.rsplit_once(".REQUEST_").and_then(|(ip, c)| Some((ip.to_string(), c.rsplit_once("DMACH")?.1.to_string())));
-            let own = ioc.0.iter().find(|(k, v)| k.contains("DMA1.REQUEST_") && norm(v).ends_with(&norm(&format!("_REQUEST_{}", step.name())))).and_then(|(k, _)| channel(k));
-            all = match own {
+            all = match gpdma_of(ioc, step.name()) {
                 Some((ip, n)) => {
                     let mut all: Vec<Verdict> = gpdma_settings(step).iter().map(|(key, val)| self.setting(ioc, &ip, &format!("CH{n} > {key}"), val)).collect();
                     all.extend(step.opt("context").map(|c| self.setting(ioc, &ip, "context", c)));
@@ -525,7 +557,25 @@ pub fn by_chip<W: World, T>(w: Option<&W>, ioc: &Ioc, job: impl FnOnce(&[(String
 
 /// Each line of a plan compared with the saved file, one for each setting. `irqs` as in `not_in_file`.
 pub fn compare(ioc: &Ioc, steps: &[Step], irqs: &[(String, String)], names: &Dictionary) -> Vec<(Step, Verdict)> {
-    single(steps).into_iter().map(|s| (s.clone(), names.verdict(ioc, &s, irqs))).collect()
+    let all = single(steps);
+    let by_hand = all.iter().any(|s| s.kind == "irq" && is_off(s.func()) && s.name().to_uppercase().contains("DMA"));
+    let judge = |s: &Step| match names.verdict(ioc, s, irqs) {
+        Verdict::Saved | Verdict::Open if s.kind == "dma" && !by_hand && no_interrupt(ioc, s.name()) => Verdict::Differs(format!("the interrupt of the DMA channel of {} is not on in the saved file", s.name())),
+        v => v,
+    };
+    all.iter().map(|s| (s.clone(), judge(s))).collect()
+}
+
+/// The GPDMA and the channel that has this request: `("GPDMA1", "4")`.
+fn gpdma_of(ioc: &Ioc, request: &str) -> Option<(String, String)> {
+    let hit = ioc.0.iter().find(|(k, v)| k.contains("DMA1.REQUEST_") && norm(v).ends_with(&norm(&format!("_REQUEST_{request}"))));
+    let (ip, channel) = hit?.0.rsplit_once(".REQUEST_")?;
+    Some((ip.into(), channel.rsplit_once("DMACH")?.1.into()))
+}
+
+/// A dma line turns the interrupt on too; other chips than those with GPDMA do that by themselves.
+fn no_interrupt(ioc: &Ioc, request: &str) -> bool {
+    gpdma_of(ioc, request).is_some_and(|(ip, n)| !ioc.0.iter().any(|(k, v)| k.starts_with("NVIC") && k.ends_with(&format!(".{ip}_Channel{n}_IRQn")) && v.starts_with("true")))
 }
 
 /// What a line is about: the setting of a peripheral or a pin, or else the thing itself.
@@ -541,7 +591,7 @@ pub fn about(s: &Step) -> String {
 pub fn single(steps: &[Step]) -> Vec<Step> {
     let mut out: Vec<Step> = vec![];
     let same = |a: &Step, b: &Step| a.kind == b.kind && norm(&about(a)) == norm(&about(b));
-    for s in steps.iter().filter(|s| ["pin", "set", "irq", "dma", "task", "queue", "clock"].contains(&s.kind.as_str())) {
+    for s in steps.iter().filter(|s| ["new", "pin", "set", "irq", "dma", "task", "queue", "clock", "toolchain"].contains(&s.kind.as_str())) {
         let gpio = s.func().is_empty() || ["gpio", "input", "output", "analog", "exti"].iter().any(|f| norm(s.func()).starts_with(f));
         let own = |(k, v): &(String, String)| Step {
             line: if s.kind == "set" { format!("{}: {k}={v}", s.target) } else { format!("pin {}; {k}={v}", s.name()) },
@@ -644,16 +694,42 @@ fn spi(ioc: &Ioc, ip: &str) -> Option<(u32, f64, Option<f64>)> {
     Some((by, clock_of(ioc, ip)? / by as f64, noted))
 }
 
-/// The baud rate that the divider really gives, what was asked for, and whether the chip can do it at all.
+/// The baud rate that the divider really gives, what was asked for, and whether the chip can do it at all. The divider
+/// is rounded as the HAL does it.
 fn uart(ioc: &Ioc, ip: &str, default: Option<String>) -> Option<(f64, f64, bool)> {
     let asked = ioc.get(&format!("{ip}.BaudRate")).map(String::from).or(default)?.trim().parse::<f64>().ok().filter(|b| *b > 0.0)?;
     let by = |key: &str| ioc.get(&format!("{ip}.{key}")).unwrap_or("1").rsplit("DIV").next().and_then(|d| d.parse::<f64>().ok());
     let clock = clock_of(ioc, ip)? / by("ClockPrescaler")?;
     let small = ip.starts_with("LP");
-    let steps = if small { 256.0 } else if ioc.text(&format!("{ip}.OverSampling")).ends_with("_8") { 2.0 } else { 1.0 };
-    let divider = (clock * steps / asked).round();
-    let (low, high) = if small { (768.0, 1048575.0) } else { (16.0, 65535.0) };
-    Some((clock * steps / divider.max(1.0), asked, (low..=high).contains(&divider)))
+    let eight = !small && ioc.text(&format!("{ip}.OverSampling")).ends_with("_8");
+    let nearest = |steps: f64| ((clock * steps + (asked / 2.0).floor()) / asked).floor();
+    let divider = if small {
+        nearest(256.0)
+    } else if ["STM32F1", "STM32F2", "STM32F4", "STM32L1"].contains(&ioc.text("Mcu.Family")) {
+        let (parts, by) = if eight { (8.0, 2.0) } else { (16.0, 4.0) };
+        let hundredths = (clock * 25.0 / (by * asked)).floor();
+        let whole = (hundredths / 100.0).floor();
+        whole * parts + (((hundredths - whole * 100.0) * parts + 50.0) / 100.0).floor()
+    } else if eight {
+        (nearest(2.0) / 2.0).floor() // the register has no place for the last bit
+    } else {
+        nearest(1.0)
+    };
+    let (low, high) = if small { (768.0, 1048575.0) } else if eight { (8.0, 32767.0) } else { (16.0, 65535.0) };
+    Some((clock * if small { 256.0 } else { 1.0 } / divider.max(1.0), asked, (low..=high).contains(&divider)))
+}
+
+/// The clock of an I2C that is set by its speed, as the HAL divides it, and the speed that was asked for. The newer
+/// ones have a timing register, and their speed depends on the board as well.
+fn i2c(ioc: &Ioc, ip: &str) -> Option<(f64, f64)> {
+    if !["STM32F1", "STM32F2", "STM32F4", "STM32L1"].contains(&ioc.text("Mcu.Family")) {
+        return None;
+    }
+    let default = if ioc.text(&format!("{ip}.I2C_Mode")) == "I2C_Fast" { 400e3 } else { 100e3 };
+    let (clock, asked) = (number(ioc, "RCC.APB1Freq_Value")?, ioc.get(&format!("{ip}.ClockSpeed")).map_or(Some(default), |s| s.trim().parse().ok())?);
+    let (parts, least) = if asked <= 100e3 { (2.0, 4.0) } else if ioc.text(&format!("{ip}.DutyCycle")).ends_with("16_9") { (25.0, 1.0) } else { (3.0, 1.0) };
+    let divider = f64::max(((clock - 1.0) / (asked * parts)).floor() + 1.0, least);
+    Some((clock / (divider * parts), asked))
 }
 
 /// What a timer with PWM channels gives, or why that is not known.
@@ -720,6 +796,11 @@ pub fn rates(ioc: &Ioc, names: &Dictionary) -> Vec<String> {
             Some((real, asked, true)) => format!("{ip}: {asked} baud, really {real:.0} ({:+.2}%)", ((real / asked - 1.0) * 1e4).round() / 100.0 + 0.0),
             None => format!("{ip}: unknown, the file does not give its clock or baud rate"),
         });
+    }
+    for ip in all_of(ioc, crate::re!(r"^I2C\d+$")) {
+        if let Some((real, asked)) = i2c(ioc, ip) {
+            out.push(format!("{ip}: {}, really {}", say(asked, "Hz"), say(real, "Hz")));
+        }
     }
     for ip in all_of(ioc, crate::re!(r"^TIM\d+$")) {
         match pwm(ioc, ip, &|key| names.default_of(ioc, ip, key)) {
@@ -817,17 +898,17 @@ mod tests {
     fn a_setting_is_found_in_the_file_by_the_names_of_st() {
         let read = |_: &str| Some(Rc::new(Names::parse(XML)));
         let names = Dictionary { ips: vec![("X1".into(), "x".into()), ("X2".into(), "x".into())], read: &read };
-        let ioc = Ioc::parse("Mcu.IP0=X1\nPA5.Signal=X1_SCK\nPA5.Mode=Master\nPA6.Signal=X10_SCK\nPA6.Mode=Slave\nX1.BaudRatePrescaler=P_16\nX1.Pulse-PWM1\\ CH1=100\nX1.Pulse-PWM2\\ CH2=200\nX1.Channel-0\\#Regular=C_1\nX1.Channel-1\\#Regular=C_12\nSH.S_X1_CH1.0=X1_CH1,IN1\n");
+        let ioc = Ioc::parse("Mcu.IP0=X1\nPA5.Signal=X1_SCK\nPA5.Mode=Master\nPA6.Signal=X10_SCK\nPA6.Mode=Slave\nX1.BaudRatePrescaler=P_16\nX1.Pulse-PWM1\\ CH1=100\nX1.Pulse-PWM2\\ CH2=200\nX1.Rank-4\\#Regular=1\nX1.Channel-4\\#Regular=C_1\nX1.Rank-1\\#Regular=2\nX1.Channel-1\\#Regular=C_12\nX1.InjectedRank-0\\#Injected=1\nX1.Channel-0\\#Injected=C_12\nSH.S_X1_CH1.0=X1_CH1,IN1\n");
         let say = |line: &str| match names.verdict(&ioc, &step(line), &[]) {
             Verdict::Saved => "saved".to_string(),
             Verdict::Open => "open".into(),
             Verdict::Differs(why) => why,
         };
-        for good in ["X1: Mode=Full-Duplex Master", "x1: Prescaler=16", "X1: IN1=on", "X1: PWM Channel 2 > Pulse=200", "X1: Rank 2 > Channel=Channel 12", "X1: Activated=off"] {
+        for good in ["X1: Mode=Full-Duplex Master", "x1: Prescaler=16", "X1: IN1=on", "X1: PWM Channel 2 > Pulse=200", "X1: Rank 2 > Channel=Channel 12", "X1: Injected Rank 1 > Channel=Channel 12", "X1: X_Injected_ConversionMode > Rank 1 > Channel=Channel 12", "X1: Activated=off"] {
             assert_eq!(say(good), "saved", "{good}");
         }
         // two defaults and no line in the file, a default that is calculated, two channels, a word on no list, no such name
-        for open in ["X1: Data Size=8 Bits", "X1: Rate=5", "X1: Pulse=100", "X1: Prescaler=7", "X1: Colour=red", "X9: Mode=Slave", "X1: Clock Source=Internal Clock", "X1: Elsewhere > Pulse=1"] {
+        for open in ["X1: Data Size=8 Bits", "X1: Rate=5", "X1: Pulse=100", "X1: Prescaler=7", "X1: Colour=red", "X9: Mode=Slave", "X1: Clock Source=Internal Clock", "X1: Elsewhere > Pulse=1", "X1: Rank 5 > Channel=Channel 1"] {
             assert_eq!(say(open), "open", "{open}");
         }
         for (bad, why) in [
@@ -899,6 +980,61 @@ mod tests {
         assert_eq!(single(&steps).iter().map(|s| s.line.as_str()).collect::<Vec<_>>(), ["pin PA5=GPIO_Output", "TIM3: Pulse=5", "tim3: prescaler=2"]);
     }
 
+    #[test]
+    fn a_default_counts_only_for_what_is_there() {
+        let xml = r#"<IP><RefParameter Name="Sep-1" Comment="  ____ Parameters for Channel 1 ____" Type="subtitle"/><RefParameter Name="Sep-2" Comment="  ____ Parameters for Channel 2 ____" Type="subtitle"/>
+            <RefParameter Name="IC1Filter" Comment="Input Filter" DefaultValue="0" Type="integer"/><RefParameter Name="IC2Filter" Comment="Input Filter" DefaultValue="0" Type="integer"/>
+            <RefParameter Name="Pulse" Comment="Pulse" DefaultValue="0" Type="integer"/><RefParameter Name="SamplingTime" Comment="Sampling Time" DefaultValue="3" Type="integer"/>
+            <RefParameter Name="Odd" Comment="Odd" DefaultValue="1" Type="integer"><Condition Expression="STM32X9"/></RefParameter>
+            <RefMode Name="PWM Generation1 CH1" Group="PWM Generation Channel 1"><Parameter Name="Pulse"/></RefMode><RefMode Name="PWM Generation3 CH3" Group="PWM Generation Channel 3"><Parameter Name="Pulse"/></RefMode>
+            <RefMode Name="Encoder" Group="Encoder"><Parameter Name="Sep-1"/><Parameter Name="IC1Filter"/><Parameter Name="Sep-2"/><Parameter Name="IC2Filter"/></RefMode></IP>"#;
+        let read = |_: &str| Some(Rc::new(Names::parse(xml)));
+        let names = Dictionary { ips: vec![("TIM1".into(), "x".into())], read: &read };
+        let ioc = Ioc::parse("Mcu.UserName=STM32F446RETx\nMcu.IP0=TIM1\nTIM1.Channel-PWM\\ Generation1\\ CH1=1\nTIM1.Rank-0\\#Regular=1\nTIM1.VirtualMode=Encoder\nTIM1.IC1Filter=6\nTIM1.IC2Filter=7\nTIM1.Odd-Dummy=1\nPA0.Signal=GPIO_Input\n");
+        let of = |line: &str| names.verdict(&ioc, &step(line), &[]);
+        for good in ["TIM1: PWM Generation Channel 1 > Pulse=0", "TIM1: Rank 1 > Sampling Time=3", "TIM1: Parameters for Channel 1 > Input Filter=6", "TIM1: Parameters for Channel 2 > Input Filter=7"] {
+            assert_eq!(of(good), Verdict::Saved, "{good}");
+        }
+        for open in ["TIM1: PWM Generation Channel 3 > Pulse=0", "TIM1: Rank 2 > Sampling Time=3", "TIM1: Rank 1 > Odd=999"] {
+            assert_eq!(of(open), Verdict::Open, "{open}");
+        }
+        assert!(matches!(of("TIM1: Parameters for Channel 1 > Input Filter=5"), Verdict::Differs(_)));
+        assert_eq!(compare(&ioc, &parse_plan("pin PA0=GPIO_Input; mode=Input mode").unwrap(), &[], &names)[1].1, Verdict::Saved);
+    }
+
+    #[test]
+    fn what_stands_in_the_file_counts_and_not_what_could_stand_there() {
+        let read = |_: &str| {
+            Some(Rc::new(Names::parse(
+                r#"<RefParameter Name="PulsePlain_1" Comment="Pulse (16 bits value)" DefaultValue="0" Type="integer"/><RefParameter Name="PulseDither_1" Comment="Pulse (28 bits value)" DefaultValue="0" Type="integer"/>
+                <RefMode Name="PWM1 CH1" Group="PWM Channel 1"><Parameter Name="PulsePlain_1"/><Parameter Name="PulseDither_1"/></RefMode>
+                <RefParameter Name="WIDTH_GPDMACH0" Comment="Data Width" DefaultValue="Byte" TabName="CH0" Type="string"/><RefParameter Name="WIDTH_GPDMACH5" Comment="Data Width" DefaultValue="Byte" TabName="CH5" Type="string"/>"#,
+            )))
+        };
+        let names = Dictionary { ips: vec![("TIM3".into(), "x".into()), ("GPDMA1".into(), "x".into())], read: &read };
+        let ioc = Ioc::parse("Mcu.IP0=TIM3\nMcu.IP1=GPDMA1\nPA6.Signal=TIM3_CH1\nPA6.Mode=PWM1 CH1\nTIM3.PulsePlain_1=1000\nGPDMA1.REQUEST_GPDMACH0=GPDMA1_REQUEST_SPI1_TX\n");
+        let say = |line: &str| compare(&ioc, &parse_plan(line).unwrap(), &[], &names).remove(0).1;
+        assert!(matches!(say("TIM3: PWM Channel 1 > Pulse=0"), Verdict::Differs(w) if w.contains("is 1000")));
+        // channel 5 is not in use, so its default says nothing
+        assert_eq!([say("GPDMA1: CH0 > Data Width=Byte"), say("GPDMA1: CH5 > Data Width=Byte")], [Verdict::Saved, Verdict::Open]);
+        // a dma line stands for its interrupt too
+        assert!(matches!(say("dma SPI1_TX"), Verdict::Differs(w) if w.contains("interrupt")));
+        let with = Ioc(ioc.0.iter().cloned().chain([("NVIC.GPDMA1_Channel0_IRQn".to_string(), "true:0:0".to_string())]).collect());
+        assert!(!matches!(compare(&with, &parse_plan("dma SPI1_TX").unwrap(), &[], &names)[0].1, Verdict::Differs(_)));
+        assert!(!matches!(say("irq GPDMA1 Channel 0 global interrupt=off\ndma SPI1_TX"), Verdict::Differs(w) if w.contains("interrupt")));
+    }
+
+    #[test]
+    fn the_chip_the_security_and_the_toolchain_are_compared_too() {
+        let ioc = Ioc::parse("Mcu.CPN=STM32U575ZIT6Q\nMcu.UserName=STM32U575ZITxQ\nMcu.ContextProject=TrustZoneDisabled\nProjectManager.TargetToolchain=STM32CubeIDE\n");
+        let of = |plan: &str| compare(&ioc, &parse_plan(plan).unwrap(), &[], &Dictionary { ips: vec![], read: &|_| None }).remove(0).1;
+        assert!([of("new STM32U575ZIT6Q; trustzone=off"), of("toolchain CubeIDE"), of("toolchain STM32CubeIDE")].iter().all(|v| *v == Verdict::Saved));
+        for wrong in ["new STM32U575ZIT6Q; trustzone=on", "new STM32F446RET6", "toolchain CMake"] {
+            assert!(matches!(of(wrong), Verdict::Differs(_)), "{wrong}");
+        }
+        assert_eq!(of("new STM32U575ZIT6Q; mpu=no"), Verdict::Open);
+    }
+
     fn numbers(text: &str) -> Vec<String> {
         rates(&Ioc::parse(text), &Dictionary { ips: vec![], read: &|_| None })
     }
@@ -917,6 +1053,13 @@ mod tests {
         assert_eq!(numbers(&format!("{motor}TIM1.OCPolarity_1=TIM_OCPOLARITY_LOW")), ["TIM1: PWM of 39.99 kHz: CH1 CH1N"]);
         let ports = "Mcu.IP0=SPI1\nMcu.IP1=USART3\nMcu.IP2=LPUART1\nMcu.IP3=SPI2\nRCC.SPI123Freq_Value=160000000\nRCC.USART234578Freq_Value=160000000\nRCC.LPUART1Freq_Value=48000000\nSPI1.Mode=SPI_MODE_MASTER\nSPI1.BaudRatePrescaler=SPI_BAUDRATEPRESCALER_16\nSPI2.Mode=SPI_MODE_SLAVE\nUSART3.BaudRate=420000\nUSART3.VirtualMode=VM_ASYNC\nLPUART1.BaudRate=9600\nPA2.Signal=LPUART1_TX\nPA2.Mode=Asynchronous\n";
         assert_eq!(numbers(ports), ["SPI1: 10 Mbit/s (prescaler 16)", "LPUART1: 9600 baud is not possible with its clock", "USART3: 420000 baud, really 419948 (-0.01%)"]);
+        let bus = "Mcu.Family=STM32F4\nMcu.IP0=I2C1\nRCC.APB1Freq_Value=45000000\n";
+        assert_eq!([numbers(bus), numbers(&format!("{bus}I2C1.I2C_Mode=I2C_Fast"))].concat(), ["I2C1: 100 kHz, really 100 kHz", "I2C1: 400 kHz, really 394.737 kHz"]);
+        // by eight, an F4 can only give 45 MHz / 22 or / 23, and the U5 drops the last bit
+        let fast = "Mcu.Family=STM32F4\nMcu.IP0=USART3\nRCC.APB1Freq_Value=45000000\nUSART3.VirtualMode=VM_ASYNC\nUSART3.BaudRate=2000000\nUSART3.OverSampling=UART_OVERSAMPLING_8\n";
+        assert_eq!(numbers(fast), ["USART3: 2000000 baud, really 2045455 (+2.27%)"]);
+        assert_eq!(numbers(&fast.replace("STM32F4", "STM32U5").replace("=2000000", "=1900000")), ["USART3: 1900000 baud, really 1956522 (+2.97%)"]);
+        assert_eq!(numbers(&fast.replace("=2000000", "=9600").replace("_8", "_16")), ["USART3: 9600 baud, really 9601 (+0.01%)"]);
         assert!(numbers(&format!("{ports}SPI1.CalculateBaudRate=5.0 MBits/s"))[0].starts_with("SPI1: unknown. By its clock it is 10 Mbit/s, but CubeMX noted 5 Mbit/s"));
         assert_eq!(numbers(&format!("{ports}LPUART1.ClockPrescaler=PRESCALER_DIV2"))[1], "LPUART1: 9600 baud, really 9600 (+0.00%)");
         assert_eq!(numbers("Mcu.IP0=USART2\nUSART2.VirtualMode=VM_ASYNC"), ["USART2: unknown, the file does not give its clock or baud rate"]);
@@ -952,9 +1095,48 @@ mod tests {
         });
     }
 
+    /// Plan lines that say what a file says, and the same lines with something else.
+    fn lines_of(ioc: &Ioc, gpio: &Names, dma: &Names, irqs: &[(String, String)]) -> Vec<(String, bool)> {
+        let mut out = vec![];
+        let signals: Vec<(&str, &str)> = ioc.0.iter().filter_map(|(k, v)| Some((crate::re!(r"^P[A-Z]\d+(_C)?").find(k.strip_suffix(".Signal")?)?.as_str(), v.strip_prefix("S_").unwrap_or(v)))).collect();
+        for (i, (pin, signal)) in signals.iter().enumerate() {
+            out.push((format!("pin {pin}={signal}"), true));
+            // ETH_CLK is a part of ETH_REF_CLK, and a pin has only one EXTI line
+            let part = |a: &str, b: &str| a.split('_').all(|a| b.split('_').any(|b| a == b)) || a.contains("XTI");
+            let other = signals[(i + 1) % signals.len()].1;
+            let shared = ["", "S_"].iter().find_map(|s| ioc.get(&format!("SH.{s}{signal}.0"))).and_then(|v| v.split(',').next());
+            out.extend(shared.map(|own| (format!("pin {pin}={own}"), true)));
+            out.extend((!part(other, signal) && shared.is_none_or(|own| !part(other, own))).then(|| (format!("pin {pin}={other}"), false)));
+            for p in gpio.params.iter().filter(|p| !p.label.is_empty() && p.choices.iter().any(|(_, name)| name == pin_line(ioc, pin, &p.key))) {
+                out.extend(p.choices.iter().map(|(l, name)| (format!("pin {pin}; {}={l}", p.label), name == pin_line(ioc, pin, &p.key))));
+            }
+        }
+        for (k, v) in ioc.0.iter().filter(|(k, _)| k.starts_with("Dma.")) {
+            let [_, request, _, key] = k.split('.').collect::<Vec<_>>()[..] else { continue };
+            for p in dma.params.iter().filter(|p| p.key == key && !p.label.is_empty() && p.choices.iter().any(|(_, name)| name == v)) {
+                out.extend(p.choices.iter().map(|(l, name)| (format!("dma {request}; {}={l}", p.label), name == v)));
+            }
+        }
+        for (shown, _) in irqs {
+            // a chip with two cores or two sides has two tables
+            let same: Vec<&String> = irqs.iter().filter(|(s, _)| s == shown).map(|(_, key)| key).collect();
+            let now: Vec<&str> = ioc.0.iter().filter(|(k, v)| k.starts_with("NVIC") && k.split_once('.').is_some_and(|(_, k)| same.iter().any(|s| *s == k)) && v.starts_with("true")).map(|(_, v)| v.as_str()).collect();
+            out.push((format!("irq {shown}"), !now.is_empty()));
+            if let Some(priority) = now.first().and_then(|v| v.split(':').nth(1)) {
+                out.extend([(format!("irq {shown}; priority={priority}"), true), (format!("irq {shown}; priority=1{priority}"), false)]);
+            }
+        }
+        for (key, line) in [("hclk", "RCC.HCLKFreq_Value"), ("sysclk", "RCC.SYSCLKFreq_VALUE"), ("hse", "RCC.HSE_VALUE")] {
+            if let Some(mhz) = number(ioc, line).map(|hz| hz / 1e6) {
+                out.extend([(format!("clock {key}={mhz}"), true), (format!("clock {key}={}", mhz + 1.0), false)]);
+            }
+        }
+        out
+    }
+
     fn agree_with_themselves(mx: Mx, boards: &[std::path::PathBuf]) {
         let real = Real::new(mx);
-        let (mut sure, mut all, mut bad) = (0, 0, vec![]);
+        let (mut count, mut bad) = (BTreeMap::new(), vec![]);
         for at in boards {
             let ioc = Ioc::read(at).unwrap();
             let Ok(chip) = real.chip(ioc.text("Mcu.UserName")) else { continue };
@@ -965,6 +1147,14 @@ mod tests {
                     bad.push(format!("{}: {ip} {real} {noted}", at.display()));
                 }
             }
+            let mut judge = |s: Step, right: bool| {
+                let v = names.verdict(&ioc, &s, &chip.irqs);
+                let n = count.entry(s.kind.clone()).or_insert((0, 0));
+                *n = (n.0 + (v != Verdict::Open) as u32, n.1 + 1);
+                if matches!(v, Verdict::Differs(_)) == right && v != Verdict::Open {
+                    bad.push(format!("{}: {} -> {v:?}", at.display(), s.line));
+                }
+            };
             // the security tables of ST's largest chips have thousands of lines of one kind
             for (ip, file) in chip.ips.iter().filter(|(ip, _)| !ip.starts_with("RIF") && !ip.starts_with("GTZC")) {
                 let Some(n) = real.names(file).filter(|_| has(&ioc, ip)) else { continue };
@@ -986,18 +1176,20 @@ mod tests {
                     if !right && lines.contains(&(key.clone(), val.clone(), true)) {
                         continue; // two lists with the same name
                     }
-                    let (key, val, right) = (key.clone(), val.clone(), *right);
-                    let s = Step { id: 0, kind: "set".into(), line: format!("{ip}: {key}={val}"), target: ip.clone(), opts: vec![(key, val)], rank: 0.0, learned: vec![] };
-                    let v = names.verdict(&ioc, &s, &chip.irqs);
-                    (sure, all) = (sure + (v != Verdict::Open) as u32, all + 1);
-                    if matches!(v, Verdict::Differs(_)) == right && v != Verdict::Open {
-                        bad.push(format!("{}: {} -> {v:?}", at.display(), s.line));
-                    }
+                    let s = Step { kind: "set".into(), line: format!("{ip}: {key}={val}"), target: ip.clone(), opts: vec![(key.clone(), val.clone())], ..Default::default() };
+                    judge(s, *right);
                 }
+            }
+            let n = |ip: &str| names.of(ip).map(|(n, _)| n).unwrap_or_default();
+            for (line, right) in lines_of(&ioc, &n("GPIO"), &n("DMA"), &chip.irqs) {
+                judge(step(&line), right);
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
-        assert!(sure * 100 > all * 90, "only {sure} of {all} are decided");
+        for (kind, (sure, all)) in count {
+            // ST's lists of pin options differ by kind of pin, so an option of another kind stays open
+            assert!(sure * 100 > all * if kind == "pin" { 70 } else { 90 }, "only {sure} of {all} lines of the kind {kind} are decided");
+        }
     }
 
     /// `STM32MX_LOOK=<folder with plans and projects> cargo test the_plans_that -- --ignored --nocapture`

@@ -47,7 +47,7 @@ pub struct Step {
 
 impl Step {
     pub fn opt(&self, key: &str) -> Option<&str> {
-        self.opts.iter().rev().find(|(k, _)| norm(k) == key).map(|(_, v)| v.as_str())
+        self.opts.iter().rev().find(|(k, _)| norm(k) == norm(key)).map(|(_, v)| v.as_str())
     }
     /// `PA5` of `PA5=GPIO_Output`.
     pub fn name(&self) -> &str {
@@ -98,9 +98,9 @@ pub fn is_off(text: &str) -> bool {
     ["off", "false", "0", "no", "uncheck", "unchecked", "disable", "disabled"].contains(&norm(text).as_str())
 }
 
-/// The number at the start; None when more digits hang on it, as in `0x10` or `12ab3`.
+/// The number at the start; None when more digits hang on it, as in `0x10`, `12ab3` or `90-1`.
 fn leading_number(text: &str) -> Option<f64> {
-    let m = re!(r"^\s*(-?\d+(?:\.\d+)?)([\w.]*)").captures(text)?;
+    let m = re!(r"^\s*(-?\d+(?:\.\d+)?)([\w.]*(?:\s*[-+*/]\s*\d)?)").captures(text)?;
     if m[2].contains(|c: char| c.is_ascii_digit()) { None } else { m[1].parse().ok() }
 }
 
@@ -118,10 +118,13 @@ pub fn words(text: &str) -> BTreeSet<String> {
     re!(r"[a-z]+|\d+").find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
 }
 
-/// Has the option each number of the name as a whole one? `Channel 1` is not `Channel 12`.
+/// Has the option each number of the name as a whole one, and at the same word? `Channel 1` is not `Channel 12`, and
+/// neither `DMA2 stream1` nor `XDMA1 stream2` is `DMA1 stream2`.
 pub fn whole_numbers(option: &str, wanted: &str) -> bool {
-    let has = words(option);
-    words(wanted).iter().all(|w| !w.starts_with(|c: char| c.is_ascii_digit()) || has.contains(w))
+    let parts = |t: &str| -> Vec<(String, String)> { re!(r"([a-z]*)(\d*)").captures_iter(&t.to_lowercase()).map(|m| (m[1].into(), m[2].into())).filter(|(a, n): &(String, String)| !(a.is_empty() && n.is_empty())).collect() };
+    let has = parts(option);
+    let free = |n: &String| has.iter().any(|(a, number)| a.is_empty() && number == n);
+    parts(wanted).iter().filter(|(_, n)| !n.is_empty()).all(|(word, n)| if word.is_empty() { has.iter().any(|h| h.1 == *n) } else { has.iter().any(|h| h.0 == *word && (h.1 == *n || h.1.is_empty() && free(n))) })
 }
 
 /// The function of a pin that is meant: whole parts of a name only, as TIM1_CH1N is not TIM1_CH1. What is SYS_SWDIO and
@@ -143,7 +146,7 @@ pub fn best<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String>
     let (w, all) = (norm(wanted), words(wanted));
     let numbers = |o: &str| whole_numbers(o, wanted);
     let tests: [&dyn Fn(&str) -> bool; 5] =
-        [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| norm(o).starts_with(&w) && numbers(o), &|o| norm(o).contains(&w) && numbers(o), &|o| all.is_subset(&words(o))];
+        [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| norm(o).starts_with(&w) && numbers(o), &|o| norm(o).contains(&w) && numbers(o), &|o| all.is_subset(&words(o)) && numbers(o)];
     for test in tests {
         let hits: Vec<usize> = options.iter().enumerate().filter(|(_, o)| !o.as_ref().is_empty() && test(o.as_ref())).map(|(i, _)| i).collect();
         match hits.len() {
@@ -178,7 +181,7 @@ pub fn parse_plan(text: &str) -> Result<Vec<Step>, String> {
             continue;
         }
         // 'pin PB12: pull=up' and 'irq USART2 global interrupt: priority=5', as the answers word it
-        let line = re!(r"(?i)^(pin\s+[\w/()\- ]+(?:=\s*[\w\-]+)?|(?:irq|dma)\s+[^:;=]+(?:=\s*\w+)?)\s*:").replace(line, "$1;").into_owned();
+        let line = re!(r"(?i)^(pin\s+[\w/()\- ]+(?:=\s*[\w\-]+)?|(?:irq|dma)\s+(?:[^:;=\[]|\[[^\]]*\])+(?:=\s*\w+)?)\s*:").replace(line, "$1;").into_owned();
         let end = line.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(line.len());
         let (word, rest) = (line[..end].to_lowercase(), &line[end..]);
         let is_kind = KINDS.contains(&word.as_str()) && (rest.is_empty() || rest.starts_with([' ', '\t']) && !rest.trim_start().starts_with('='));
@@ -368,19 +371,24 @@ pub fn mhz(text: &str) -> String {
 
 /// Is this signal of the file the function that was asked for? `S_TIM1_CH1` is TIM1_CH1, `ADCx_IN3` is ADC1_IN3,
 /// `GPXTI13` is GPIO_EXTI13 and `DEBUG_JTMS-SWDIO` is SYS_SWDIO.
-fn same_signal(signal: &str, func: &str) -> bool {
-    let (signal, func) = (signal.to_uppercase(), func.to_uppercase());
+/// A pin of several peripherals has a name of its own, such as `SharedAnalog_PA1`, and a line for each of them.
+fn same_signal(ioc: &Ioc, signal: &str, func: &str) -> bool {
+    let (up, func) = (signal.to_uppercase(), func.to_uppercase());
     if func.contains("EXTI") {
-        return signal.contains("XTI");
-    }
-    if signal.contains("SHARED") || signal.contains("GROUP") {
-        return true; // several peripherals on one pin: the name does not say which
+        return up.contains("XTI");
     }
     let parts = |t: &str| -> BTreeSet<String> {
-        let part = |w: &str| re!(r"^ADC\w+$").replace(&re!(r"^IN[PN]?(\d+)$").replace(w, "IN$1"), "ADC").replace("DEBUG", "SYS");
+        let part = |w: &str| re!(r"^IN[PN]?(\d+)$").replace(w, "IN$1").replace("DEBUG", "SYS");
         t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(part).collect()
     };
-    parts(&func).is_subset(&parts(&signal))
+    let adc = |a: &str, b: &str| a.starts_with("ADC") && b.starts_with("ADC") && (a == "ADC" || b == "ADC");
+    let is = |signal: &str| {
+        let has = parts(&signal.to_uppercase());
+        // I2S3_ext_SD is the other half of I2S3_SD
+        parts(&func).iter().all(|f| has.iter().any(|h| h == f || adc(h, f))) && has.contains("EXT") == parts(&func).contains("EXT")
+    };
+    let on_it: Vec<&str> = ioc.0.iter().filter(|(k, _)| k.strip_prefix("SH.").and_then(|k| k.strip_prefix(signal)?.strip_prefix('.')).is_some_and(|n| n.parse::<u32>().is_ok())).map(|(_, v)| v.split(',').next().unwrap_or(v)).collect();
+    up.strip_prefix("S_").unwrap_or(&up) == func || if on_it.is_empty() { is(&up.replace("ADCX", "ADC")) } else { on_it.into_iter().any(is) }
 }
 
 static IRQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^NVIC\d?\..*_IRQn$").expect("ours"));
@@ -469,7 +477,7 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
             if !func.is_empty() && signal.is_empty() {
                 return format!("{name} has no function in the saved file");
             }
-            if !func.is_empty() && !same_signal(signal, func) {
+            if !func.is_empty() && !same_signal(ioc, signal, func) {
                 return format!("{name} is {signal} in the saved file");
             }
             let label = own("GPIO_Label");
@@ -484,7 +492,8 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
             // one clear choice as on the screen, or else all that could be meant
             let names: Vec<&str> = on.iter().map(|(n, _)| *n).collect();
             let meant = best(&names, name).ok().map(|i| names[i]);
-            let is = |shown: &str| exti_line(name).map_or_else(|| meant.map_or_else(|| best(&[shown], name).is_ok(), |m| m == shown), |line| covers_exti(shown, line));
+            let exact = irqs.iter().any(|(shown, _)| norm(shown) == norm(name)); // 'Secure fault' is not the 'Secure Hard fault'
+            let is = |shown: &str| if exact { norm(shown) == norm(name) } else { exti_line(name).map_or_else(|| meant.map_or_else(|| best(&[shown], name).is_ok(), |m| m == shown), |line| covers_exti(shown, line)) };
             let hits: Vec<&str> = on.iter().filter(|(shown, _)| is(shown)).map(|(_, v)| *v).collect();
             if hits.is_empty() {
                 return format!("the interrupt {} is not on in the saved file", q(name));
@@ -496,6 +505,15 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
             }
         }
         "dma" if !ioc.0.iter().any(|(k, v)| k.starts_with("Dma.") && norm(&format!("{k}{v}")).contains(&norm(name)) || k.contains("DMA1.REQUEST_") && norm(v).ends_with(&norm(&format!("_REQUEST_{name}")))) => return format!("there is no DMA request {name} in the saved file"),
+        "new" => {
+            // the file names the very part; an old one only the kind, such as STM32F429ZITx
+            let (up, cpn, kind) = (name.to_uppercase(), ioc.text("Mcu.CPN").to_uppercase(), ioc.text("Mcu.UserName"));
+            let reel = |t: &str| t.strip_suffix("TR").unwrap_or(t).to_string();
+            if if cpn.is_empty() { !kind.is_empty() && !crate::runner::is_chip(kind, &up, |_| false) } else { reel(&cpn) != reel(&up) } {
+                return format!("the chip is {} in the saved file", if cpn.is_empty() { kind } else { &cpn });
+            }
+        }
+        "toolchain" if ioc.get("ProjectManager.TargetToolchain").is_some_and(|t| !norm(t).contains(&norm(name))) => return format!("it is {} in the saved file", ioc.text("ProjectManager.TargetToolchain")),
         "task" | "queue" => {
             let whole = |v: &str| v.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
             if !ioc.0.iter().any(|(k, v)| k.starts_with("FREERTOS.") && whole(v)) {
@@ -607,6 +625,11 @@ mod tests {
     #[test]
     fn values_and_names_are_matched_without_guessing() {
         assert!(same_value("57600 Bits/s", "57600") && same_value("47.5 Cycles", "47.5") && same_value("48", "48 MHz") == same_value("48", "48MHz"));
+        let irq = |line: &str| parse_plan(line).map(|p| (p[0].target.clone(), p[0].opts.len())).unwrap();
+        assert_eq!([irq("irq EXTI line[15:10] interrupts=off"), irq("irq EXTI line[15:10] interrupts: priority=5"), irq("irq USART2 global interrupt: priority=5")], [("EXTI line[15:10] interrupts=off".into(), 0), ("EXTI line[15:10] interrupts".into(), 1), ("USART2 global interrupt".into(), 1)]);
+        let width = |line: &str| gpdma_settings(&parse_plan(line).unwrap().remove(0)).into_iter().filter(|(k, _)| k.ends_with("Data Width")).map(|(_, v)| v).collect::<Vec<_>>();
+        assert_eq!([width("dma ADC1; Data Width=Word"), width("dma ADC1")], [["Word", "Word"], ["Half Word", "Half Word"]]);
+        assert!(!same_value("90-1", "90") && !same_value("90 - 1", "90") && same_value("90-1", "90-1") && same_value("4-bit wide", "4"));
         assert!(!same_value("115200 Bits/s", "11520") && !same_value("n/a", "0") && !same_value("0x10", "0"));
         assert_eq!(best(&["Disable", "Asynchronous", "Synchronous Master"], "asynchronous"), Ok(1));
         assert_eq!(best(&["/ 1", "/ 2", "/ 16"], "/ 1"), Ok(0));
@@ -617,6 +640,9 @@ mod tests {
         assert!(best(&["PA10", "Channel 1 - 2 Words"], "Channel 12").is_err() && best(&["PA10"], "PA1").is_err() && best(&["DIV16"], "16") == Ok(0));
         assert!(pin_function(&["TIM1_CH1N"], "TIM1_CH1").is_err() && pin_function(&["TIM2_CH1_ETR", "TIM5_CH1"], "TIM2_CH1") == Ok(0));
         assert_eq!([pin_function(&["USB_OTG_FS_DM", "DEBUG_JTMS-SWDIO"], "SYS_SWDIO"), pin_function(&["ADC1_INN2", "ADC1_INP3"], "ADC1_IN3")], [Ok(1), Ok(1)]);
+        // on the screen are only the interrupts of what is configured
+        assert!(best(&["DMA1 stream2 global interrupt"], "DMA2 stream1").is_err() && best(&["XSPI1 global interrupt"], "SPI1").is_err() && best(&["TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts"], "TIM2").is_err());
+        assert_eq!((best(&["EXTI line[15:10] interrupts"], "EXTI15_10"), best(&["Channel 1 Single-ended"], "Channel1"), best(&["DMA1 stream2 global interrupt"], "DMA1 stream 2")), (Ok(0), Ok(0), Ok(0)));
         assert!(tick("x", "enbale").is_err() && tick("x", "on") == Ok("true") && tick("x", "0") == Ok("false"));
         assert!(best(&["Input Capture direct mode", "Input Capture indirect mode"], "Input Capture").unwrap_err().contains("On offer"));
         let names = ["Cortex-M33 secure", "Cortex-M33 non secure"];
@@ -661,12 +687,14 @@ mod tests {
         for good in ["pin PA5=GPIO_Output; label=LED", "pin PC14=RCC_OSC32_IN", "pin PA6=Reset_State", "irq EXTI13", "irq EXTI12", "irq EXTI line3 interrupt; priority=5", "irq Window watchdog", "irq USART2 global interrupt; priority=5", "irq USB On The Go FS global interrupt", "irq TIM2 global interrupt=off", "dma USART2_RX; Mode=Circular", "task commTask", "clock hclk=180 MHz", "USART2: Baud Rate=1"] {
             assert_eq!(not_in_file(&ioc, &one(good), &irqs), "", "{good}");
         }
-        let file = "PA8.Signal=S_TIM1_CH1\nPC3.Signal=ADCx_IN13\nPA3.Signal=ADC1_INP3\nPC13.Signal=GPXTI13\nPA13(JTMS/SWDIO).Signal=DEBUG_JTMS-SWDIO\nPA0.Signal=SharedAnalog_PA0\nPB8.Signal=TIM4_CH3\nPA2.Signal=S_TIM2_CH1_ETR\nNVIC.DMA1_Stream1_IRQn=true\nNVIC.TIM10_IRQn=true\nNVIC.ADC1_2_IRQn=true\nNVIC.TIM6_DAC_IRQn=true\nNVIC.TIM8_UP_TIM13_IRQn=true\nNVIC.DMA2_Channel2_3_IRQn=true\nGPDMA1.REQUEST_GPDMACH0=GPDMA1_REQUEST_USART2_RX\nGPDMA1.RECAP_GPDMACH1=SPI1_TX\nPC2.Signal=ADC1_INP12\nPC2_C.Signal=GPIO_Analog\n";
+        let part = Ioc::parse("Mcu.CPN=STM32U575ZIT6\nMcu.UserName=STM32U575ZITx\n");
+        assert!(not_in_file(&part, &one("new STM32U575ZIT6TR"), &irqs).is_empty() && not_in_file(&part, &one("new STM32U575ZIT6Q"), &irqs).contains("STM32U575ZIT6 in"));
+        let file = "PA8.Signal=S_TIM1_CH1\nPC3.Signal=ADCx_IN13\nPA3.Signal=ADC1_INP3\nPC13.Signal=GPXTI13\nPA13(JTMS/SWDIO).Signal=DEBUG_JTMS-SWDIO\nPA0.Signal=SharedAnalog_PA0\nSH.SharedAnalog_PA0.0=ADC1_IN0,IN0-Single-Ended\nSH.SharedAnalog_PA0.ConfNb=1\nPC11.Signal=I2S3_ext_SD\nPB8.Signal=TIM4_CH3\nPA2.Signal=S_TIM2_CH1_ETR\nNVIC.DMA1_Stream1_IRQn=true\nNVIC.TIM10_IRQn=true\nNVIC.ADC1_2_IRQn=true\nNVIC.TIM6_DAC_IRQn=true\nNVIC.TIM8_UP_TIM13_IRQn=true\nNVIC.DMA2_Channel2_3_IRQn=true\nGPDMA1.REQUEST_GPDMACH0=GPDMA1_REQUEST_USART2_RX\nGPDMA1.RECAP_GPDMACH1=SPI1_TX\nPC2.Signal=ADC1_INP12\nPC2_C.Signal=GPIO_Analog\n";
         let ioc2 = Ioc::parse(file);
         for good in ["pin PA8=TIM1_CH1", "pin PC3=ADC1_IN13", "pin PA3=ADC1_IN3", "pin PC13=GPIO_EXTI13", "pin PA13=SYS_JTMS-SWDIO", "pin PA0=ADC1_IN0", "pin PA2=TIM2_CH1", "irq DMA1 stream1 global interrupt", "irq ADC2 global interrupt", "irq TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts", "irq TIM8 update interrupt and TIM13 global interrupt", "irq DMA2 channel3", "irq TIM10", "dma USART2_RX", "pin PC2=ADC1_IN12", "pin PC2_C=GPIO_Analog"] {
             assert_eq!(not_in_file(&ioc2, &one(good), &irqs), "", "{good}");
         }
-        for bad in ["pin PB8=I2C1_SCL", "pin PA8=TIM1_CH2", "pin PC13=GPIO_Output", "pin PC3=ADC1_IN1", "irq DMA1 stream0 global interrupt", "irq TIM1 break interrupt", "irq ADC3 global interrupt", "dma SPI1_TX", "dma USART2"] {
+        for bad in ["pin PB8=I2C1_SCL", "pin PA8=TIM1_CH2", "pin PC13=GPIO_Output", "pin PC3=ADC1_IN1", "irq DMA1 stream0 global interrupt", "irq TIM1 break interrupt", "irq ADC3 global interrupt", "dma SPI1_TX", "dma USART2", "pin PC11=I2S3_SD", "pin PA0=SPI1_SCK", "pin PA0=ADC2_IN0", "pin PA3=ADC2_IN3", "irq TIM2 global interrupt", "irq TIM2", "irq DMA2 stream1 global interrupt", "irq DMA2 stream1"] {
             assert_ne!(not_in_file(&ioc2, &one(bad), &irqs), "", "{bad}");
         }
         for bad in ["pin PA5=GPIO_Input", "pin PA5=Reset_State", "pin PA5=GPIO_Output; label=LED2", "pin PA50=GPIO_Output", "pin PA6=SPI1_MISO", "irq EXTI2", "irq EXTI line3 interrupt; priority=4", "irq TIM2 global interrupt", "irq USART2 global interrupt; priority=4", "dma USART2_TX", "queue rxQueue", "clock sysclk=180; hclk=168"] {

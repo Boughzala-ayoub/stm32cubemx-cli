@@ -28,6 +28,12 @@ const SETTINGS: &[Setting] = &[
     ("ADC1", "Event Selection TRGO2", Param, "Reset", None),
     ("ADC1", "A > Ratio", Param, "1", None),
     ("ADC1", "B > Ratio", Param, "1", None),
+    ("ADC1", "Rank 1", Param, "1", None),
+    ("ADC1", "Rank 1 > Sampling Time", Param, "3", None),
+    ("ADC1", "Rank 2", Param, "2", None),
+    ("ADC1", "Rank 2 > Sampling Time", Param, "3", None),
+    ("ADC1", "Injected > Rank 1", Param, "1", None),
+    ("ADC1", "Injected > Rank 1 > Sampling Time", Param, "3", None),
     ("PWR", "Power Regulator", List(&["LDO", "SMPS"]), "LDO", None),
     ("RCC", "Low Speed Clock (LSE)", List(&["Disable", "BYPASS Clock Source", "Crystal/Ceramic Resonator"]), "Crystal/Ceramic Resonator", None),
     ("GPDMA1", "Channel 10 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
@@ -55,8 +61,13 @@ struct Fake {
     set: BTreeMap<String, String>,
     tab: String,
     page: String,
-    /// The tab of the GPDMA page.
+    /// The tab of the GPDMA page, and of the ADC page when it is set.
     channel: String,
+    ranks: usize,
+    injected: bool,
+    unfolded: String,
+    /// Sections that are folded, one entry for each click that it takes to open them.
+    folded: Vec<&'static str>,
     chip: Option<Chip>,
     search: String,
     divider: i32,
@@ -129,12 +140,29 @@ impl Fake {
     /// Rows of the table: the name, and the key of a value or nothing for the head of a section.
     fn params(&self) -> Vec<(&'static str, Option<&'static str>)> {
         let mut out = vec![];
-        let hidden = |s: &Setting| s.1 == "Number Of Conversion" && self.get("ADC1", "Enable Regular Conversions") != "Enable";
+        let hidden = |s: &Setting| match s.1.strip_prefix("Rank ").map(|r| r.split_at(1)) {
+            Some((n, rest)) => n.parse::<usize>().unwrap() > self.ranks || !rest.is_empty() && self.unfolded != n,
+            None => s.1 == "Number Of Conversion" && self.get("ADC1", "Enable Regular Conversions") != "Enable",
+        };
+        if self.page == "ADC1" && self.channel == "NVIC Settings" {
+            return out;
+        }
         for s in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 == Param && !hidden(s) && !self.lost_track) {
             if s.0 == "GPDMA1" {
                 out.extend(s.1.split_once(" > ").filter(|(tab, _)| *tab == self.channel).map(|(_, name)| (name, Some(s.1))));
+            } else if let Some(name) = s.1.strip_prefix("Injected > ") {
+                match name.split_once(" > ") {
+                    _ if !self.injected => {}
+                    None if self.folded.contains(&"Injected") => out.push(("Injected", None)),
+                    _ if self.folded.contains(&"Injected") => {}
+                    None => out.extend([("Injected", None), ("Rank", Some(s.1))]),
+                    Some((_, name)) => out.extend(self.unfolded.ends_with("> Rank 1").then_some((name, Some(s.1)))),
+                }
+            } else if s.1.starts_with("Rank ") {
+                out.push((s.1.split_once(" > ").map_or("Rank", |r| r.1), Some(s.1)));
             } else if let Some((section, name)) = s.1.split_once(" > ") {
-                out.extend([(section, None), (name, Some(s.1))]);
+                out.push((section, None));
+                out.extend((!self.folded.contains(&section)).then_some((name, Some(s.1))));
             } else {
                 out.push((s.1, Some(s.1)));
             }
@@ -224,6 +252,11 @@ impl Fake {
             tab.states.extend((self.channel == *name).then(|| "selected".into()));
             out.push(tab);
         }
+        for (i, name) in ["Parameter Settings", "NVIC Settings"].iter().enumerate().filter(|_| self.page == "ADC1" && self.channel.ends_with("Settings")) {
+            let mut tab = el("page tab", name, "", [400 + 200 * i as i32, self.divider + 25, 190, 20]);
+            tab.states.extend((self.channel == *name).then(|| "selected".into()));
+            out.push(tab);
+        }
         for (i, (name, key)) in self.params().into_iter().enumerate() {
             let y = self.divider + 60 + 20 * i as i32;
             out.push(El { row_label: name.into(), col: 0, ..el("table cell", name, "", [400, y, 300, 20]) });
@@ -297,6 +330,14 @@ impl Fake {
                     self.page = e.name;
                 }
                 self.search = String::new();
+            }
+            "table cell" if self.folded.contains(&e.name.as_str()) => {
+                let i = self.folded.iter().position(|f| *f == e.name).unwrap();
+                self.folded.remove(i);
+            }
+            "table cell" if e.name == "Rank" => {
+                let row = (e.rect.y - self.divider - 60) / 20;
+                self.unfolded = self.params()[row as usize].1.unwrap_or("")[5..].into();
             }
             "table cell" if e.col == 1 => {
                 let row = (e.rect.y - self.divider - 60) / 20;
@@ -402,6 +443,7 @@ impl World for Fake {
             Act::Drag { y2, .. } => self.divider = *y2,
             Act::Scroll { .. } => {}
             Act::Type(text) => {
+                assert!(!self.focus.is_empty() || !self.dialogs.is_empty(), "{text} is typed, but the cursor is in no field that can be seen");
                 let field = if self.focus == "search" { &mut self.search } else { &mut self.typed };
                 if std::mem::take(&mut self.fresh) {
                     field.clear();
@@ -506,6 +548,15 @@ fn a_lost_click_is_made_again_at_once() {
     assert!(failed_at_first().iter().all(|(_, how)| how == "tried again at once") && learn::rules().len() == learn_shipped());
 }
 
+/// The name of the project may still have the cursor, on a page that is hidden: a value typed there renames the project.
+#[test]
+fn nothing_is_typed_while_the_cursor_is_in_no_field_of_the_table() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake { lose: vec!["Data Size"; 12], ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &format!("{PLAN}\nsave {}", own.0.join("a/a.ioc").display()));
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16", "{v:#}");
+}
+
 #[test]
 fn a_setting_that_is_not_in_the_file_is_made_and_saved_again() {
     let own = own_folder();
@@ -538,16 +589,50 @@ fn what_came_too_early_works_at_the_end_and_is_right_the_next_time() {
 }
 
 #[test]
-fn an_unclear_name_is_for_the_ai_to_correct_and_is_learned() {
+fn an_unclear_name_is_for_the_ai_to_correct_each_time() {
     let own = own_folder();
     let (mut w, mut s) = (Fake::new(), Session::default());
     let save = format!("save {}", own.0.join("a/a.ioc").display());
     let v = send(&mut w, &mut s, &format!("{PLAN}\nADC1: Ratio=3\n{save}"));
     assert!(v["status"] == "not_applied" && v["not_done"].as_array().unwrap().len() == 1 && v["not_done"].to_string().contains("fits several rows"), "{v:#}");
+    w.folded = vec!["B"];
     let v = send(&mut w, &mut s, &format!("ADC1: B > Ratio=3; Event Selection=Update\n{save}"));
     assert!(v["status"] == "applied" && w.get("ADC1", "B > Ratio") == "3" && w.get("ADC1", "A > Ratio") == "1", "{v:#}");
     assert_eq!([w.get("ADC1", "Event Selection TRGO"), w.get("ADC1", "Event Selection TRGO2")], ["Update", "Reset"]);
-    assert!(learn::rules().iter().any(|r| r.as_key.as_deref() == Some("B > Ratio")));
+    // which of the two was meant holds for this project only, also when one of them is in a folded section
+    w.folded = vec!["A"];
+    let v = send(&mut w, &mut s, "ADC1: Ratio=5");
+    assert!(v["status"] == "not_applied" && w.get("ADC1", "B > Ratio") == "3", "{v:#}");
+}
+
+#[test]
+fn the_folded_row_of_a_rank_is_opened_also_from_another_tab() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake { ranks: 1, channel: "NVIC Settings".into(), ..Fake::new() }, Session::default());
+    let save = format!("save {}", own.0.join("a/a.ioc").display());
+    let v = send(&mut w, &mut s, &format!("{PLAN}\nADC1: Rank 1 > Sampling Time=480\n{save}"));
+    assert!(v["status"] == "applied" && w.get("ADC1", "Rank 1 > Sampling Time") == "480", "{v:#}");
+    w.unfolded = String::new();
+    let v = send(&mut w, &mut s, "ADC1: Sampling Time=15"); // one rank, so it is clear which
+    assert!(v["status"] == "applied" && w.get("ADC1", "Rank 1 > Sampling Time") == "15", "{v:#}");
+    w.ranks = 2; // the first one is still open, but the second has the setting as well
+    let v = send(&mut w, &mut s, "ADC1: Sampling Time=28");
+    assert!(v["not_done"].to_string().contains("one for each of ['Rank 1', 'Rank 2']"), "{v:#}");
+    let v = send(&mut w, &mut s, "ADC1: Rank 2 > Sampling Time=28");
+    assert!(v["status"] == "applied" && [w.get("ADC1", "Rank 1 > Sampling Time"), w.get("ADC1", "Rank 2 > Sampling Time")] == ["15", "28"], "{v:#}");
+    // most chips call an injected rank 'Rank' too
+    (w.injected, w.unfolded) = (true, String::new());
+    let v = send(&mut w, &mut s, "ADC1: Injected > Rank 1 > Sampling Time=84");
+    assert!(v["status"] == "applied" && [w.get("ADC1", "Rank 1 > Sampling Time"), w.get("ADC1", "Injected > Rank 1 > Sampling Time")] == ["15", "84"], "{v:#}");
+    // a click made CubeMX draw the table anew: the section is folded, and the first click on it only moves the rows
+    (w.folded, w.unfolded) = (vec!["Injected"; 2], String::new());
+    let v = send(&mut w, &mut s, "ADC1: Injected > Rank 1 > Sampling Time=15");
+    assert!(v["status"] == "applied" && w.get("ADC1", "Injected > Rank 1 > Sampling Time") == "15", "{v:#}");
+    let v = send(&mut w, &mut s, "ADC1: Rank 1 > Sampling Time=3");
+    assert!(v["not_done"].to_string().contains("not one clear section"), "{v:#}");
+    w.injected = false;
+    let v = send(&mut w, &mut s, "ADC1: Rank 7 > Sampling Time=28");
+    assert!(v["not_done"].to_string().contains("'A >', 'Ratio'"), "{v:#}");
 }
 
 #[test]
@@ -662,7 +747,7 @@ fn it_stops_when_the_user_closed_cubemx_or_when_it_crashes_again_and_again() {
 
     let (mut w, mut s) = (Fake::new(), Session::default());
     w.crash_at = vec![5, 10, 15, 20, 25];
-    let v = send(&mut w, &mut s, &plan);
+    let v = send(&mut w, &mut s, &plan.replace("a/a.ioc", "b/b.ioc"));
     assert!(v["error"].as_str().unwrap().contains("stopped 3 times") && w.starts == 3, "{v:#}");
 }
 
@@ -750,7 +835,7 @@ fn a_long_download_hands_back_and_its_licence_is_a_question_for_the_user() {
         w.dialogs = [("Licensing Agreement", "Please read and accept", &["I agree", "I do not accept", "Finish", "Cancel"][..])].into();
         let v = send(&mut w, &mut s, "continue");
         assert!(v["status"] == "needs_user_decision" && v["choices"] == json!(["I agree", "I do not accept", "Cancel"]), "{v:#}");
-        assert!(session::check_answer(&s, answer, "").is_err(), "a licence is never a practice choice");
+        assert!(session::check_answer(&s, answer, "", "").is_err(), "a licence is never a practice choice");
         let ask = s.pending.clone().unwrap();
         let mut r = Runner::new(&mut w, std::mem::take(&mut s));
         assert!(r.answered(&ask, answer, "relayed", "my words").is_ok());
@@ -927,6 +1012,27 @@ fn the_rest_of_a_plan_never_lands_in_a_project_that_the_user_has_opened() {
     assert!(v["status"] == "applied" && !s.ours && s.ioc == mine && w.file == mine, "{v:#}");
 }
 
+/// How many copies are beside a project.
+fn copies(file: &str) -> usize {
+    std::fs::read_dir(Path::new(file).parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("backup")).count()
+}
+
+#[test]
+fn every_state_that_the_user_made_gets_a_copy_and_ours_does_not() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let file = mine(&mut w, &own.0, "prod/a/a.ioc");
+    for size in [5, 6] {
+        send(&mut w, &mut s, &format!("SPI1: Data Size={size}\nsave {file}"));
+        assert_eq!(copies(&file), 1);
+    }
+    for (_, stamp) in &mut s.safe {
+        *stamp -= 1; // the user has saved it by hand since
+    }
+    send(&mut w, &mut s, "SPI1: Data Size=7");
+    assert_eq!(copies(&file), 2); // within one second
+}
+
 /// The user's own project, with its file on the disk.
 fn mine(w: &mut Fake, own: &Path, name: &str) -> String {
     let file = own.join(name).to_string_lossy().replace('\\', "/");
@@ -952,11 +1058,123 @@ fn a_save_under_another_name_does_not_touch_the_open_project() {
     let file = mine(&mut w, &own.0, "prod/motor/motor.ioc");
     w.set.insert("SPI1.Data Size".into(), "5".into()); // changed, not saved
     for to in ["demo/demo.ioc", "other/motor/motor.ioc"] {
-        let v = send(&mut w, &mut s, &format!("save {}", own.0.join(to).display()));
-        assert!(v["not_done"].to_string().contains("Nothing was saved") && w.disk[&file]["SPI1.Data Size"] == "4" && w.disk.len() == 1, "{to}: {v:#}");
+        let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nsave {}\nbuild", own.0.join(to).display()));
+        assert!(v["error"].to_string().contains("Nothing was changed") && v["build"].is_null() && w.get("SPI1", "Data Size") == "5" && w.disk[&file]["SPI1.Data Size"] == "4" && w.disk.len() == 1, "{to}: {v:#}");
+        assert!(w.pressed.is_empty() && s.rest.is_none());
     }
     let v = send(&mut w, &mut s, &format!("save {file}"));
     assert!(v["status"] == "applied" && w.disk[&file]["SPI1.Data Size"] == "5", "{v:#}");
+}
+
+#[test]
+fn a_new_project_never_takes_the_place_of_one_that_is_there() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let file = mine(&mut w, &own.0, "prod/motor/motor.ioc");
+    let plan = |chip: &str, size: u32| format!("new {chip}\nSPI1: Data Size={size}\nsave {file}");
+    // open or not, and with the same chip or another one
+    for (open, chip) in [(true, "STM32F429ZIT6"), (false, "STM32F429ZIT6"), (true, "STM32F446RET6")] {
+        if !open {
+            w = Fake { disk: w.disk, ..Fake::new() };
+        }
+        let v = send(&mut w, &mut s, &plan(chip, 16));
+        assert!(v["error"].to_string().contains("already exists") && w.disk[&file]["SPI1.Data Size"] == "4" && w.acts < 9, "{v:#}");
+        w.load(&file);
+    }
+    // the plan that made it can be sent again
+    let ours = plan("STM32F429ZIT6", 16).replace("motor", "ours");
+    w = Fake { disk: w.disk, ..Fake::new() };
+    for _ in 0..2 {
+        let v = send(&mut w, &mut s, &ours);
+        assert!(["applied", "already_set"].contains(&v["status"].as_str().unwrap()), "{v:#}");
+    }
+}
+
+#[test]
+fn a_file_with_the_same_name_in_another_folder_is_not_ours() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let theirs = mine(&mut w, &own.0, "prod/a/a.ioc");
+    let ours = theirs.replace("prod", "test");
+    let plan = |file: &str| format!("new STM32F429ZIT6\nSPI1: Data Size=16\nsave {file}");
+    assert_eq!(send(&mut w, &mut s, &plan(&ours))["status"], "applied");
+    w.load(&theirs); // the title stays the same
+    let v = send(&mut w, &mut s, &plan(&theirs));
+    assert!(v["error"].to_string().contains("already exists") && w.disk[&theirs]["SPI1.Data Size"] == "4", "{v:#}");
+    // nobody has touched ours since we wrote it; what the user has saved in it gets a copy
+    let v = send(&mut w, &mut s, &format!("open {ours}\nSPI1: Data Size=16"));
+    assert!(v["status"] == "applied" && copies(&ours) == 0, "{v:#}");
+    w.load(&ours);
+    s = Session::default();
+    w = Fake { disk: w.disk, ..Fake::new() };
+    let again = plan(&ours.replace("test", "third"));
+    send(&mut w, &mut s, &again);
+    w.set.insert("SPI1.Data Size".into(), "7".into());
+    w.t += 5.0;
+    w.save();
+    let v = send(&mut w, &mut s, &again);
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && copies(&ours.replace("test", "third")) == 1, "{v:#}");
+}
+
+#[test]
+fn a_plan_that_goes_on_finds_its_project_among_two_with_the_same_name() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let theirs = mine(&mut w, &own.0, "prod/a/a.ioc");
+    let ours = mine(&mut w, &own.0, "test/a/a.ioc");
+    let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+    let done = r.run(&format!("SPI1: Data Size=16\nsave {ours}"), 0.01);
+    assert_eq!(r.answer(done, 1.0)["status"], "not_finished");
+    s = r.s;
+    w.load(&theirs);
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "applied" && w.disk[&ours]["SPI1.Data Size"] == "16" && w.disk[&theirs]["SPI1.Data Size"] == "4", "{v:#}");
+}
+
+#[test]
+fn a_project_of_another_kind_is_not_taken_for_the_new_one() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let file = own.0.join("a/a.ioc").to_string_lossy().replace('\\', "/");
+    let plan = |new: &str| format!("new {new}\nSPI1: Data Size=16\nsave {file}\nbuild");
+    w.after_generate = vec![DONE_MESSAGE];
+    send(&mut w, &mut s, &plan("STM32F429ZIT6; trustzone=off"));
+    w.set.insert("Mcu.ContextProject".into(), "TrustZoneDisabled".into());
+    w.save();
+    let v = send(&mut w, &mut s, &plan("STM32F429ZIT6; trustzone=on"));
+    assert!(v["not_done"][0]["why"].to_string().contains("TrustZoneDisabled") && v["build"].is_null(), "{v:#}");
+    // the title does not show the whole part number, but the file has it
+    let v = send(&mut w, &mut s, &plan("STM32F429ZIT6E").replace("a/a.ioc", "b/b.ioc"));
+    assert!(v["not_done"].to_string().contains("the chip is STM32F429ZIT6 in") && v["build"].is_null() && steps(&v).contains(&"skipped: generate"), "{v:#}");
+}
+
+#[test]
+fn a_plan_that_goes_on_is_judged_like_one_that_was_never_cut() {
+    for cut in [false, true] {
+        let own = own_folder();
+        let chip = Chip { ips: vec![("SPI1".into(), "x".into())], ..Default::default() };
+        let (mut w, mut s) = (Fake { chip: Some(chip), ..Fake::new() }, Session::default());
+        let file = mine(&mut w, &own.0, "prod/motor/motor.ioc");
+        w.forgets = 1; // the first save leaves the line out
+        let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+        let done = r.run(&format!("SPI1: Data Size=16\nsave {file}"), if cut { 0.01 } else { 600.0 });
+        let mut v = r.answer(done, 1.0);
+        s = r.s;
+        if cut {
+            assert_eq!(v["status"], "not_finished");
+            v = send(&mut w, &mut s, "continue");
+        }
+        assert!(v["status"] == "applied" && w.disk[&file]["SPI1.Data Size"] == "16", "{cut}: {v:#}");
+    }
+    // the command is ended from outside while it compiles
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.after_generate = vec![DONE_MESSAGE];
+    let v = send(&mut w, &mut s, &format!("{PLAN}\nADC1: Ratio=3\nsave {}\nbuild", own.0.join("a/a.ioc").display()));
+    let mut s = Session::load();
+    assert!(v["status"] == "not_applied" && s.rest.as_ref().is_some_and(|(r, _)| r.len() == 1 && r[0].kind == "build"));
+    let v = send(&mut w, &mut s, "continue");
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("fits several rows"), "{v:#}");
 }
 
 #[test]
@@ -977,8 +1195,8 @@ fn two_projects_with_the_same_file_name_are_not_mixed_up() {
     w.load(&theirs);
     w.after_generate = vec![("Clock Wizard", "Something to solve", &["Cancel", "OK"])];
     let v = send(&mut w, &mut s, "SPI1: Data Size=16\ngenerate");
-    assert_eq!((&w.file, s.ours, &s.ioc, &s.backed_up), (&theirs, false, &theirs, &vec![theirs.clone()]), "{v:#}");
-    assert!(v["status"] == "needs_user_decision" && session::check_answer(&s, "Cancel", "").is_err(), "{v:#}");
+    assert_eq!((&w.file, s.ours, &s.ioc, copies(&theirs)), (&theirs, false, &theirs, 1), "{v:#}");
+    assert!(v["status"] == "needs_user_decision" && session::check_answer(&s, "Cancel", "", "").is_err(), "{v:#}");
 }
 
 #[test]
@@ -1055,7 +1273,7 @@ fn what_failed_is_still_said_after_continue() {
     let (mut w, mut s) = (5..300).find_map(cut).unwrap();
     w.after_generate = vec![DONE_MESSAGE];
     let v = send(&mut w, &mut s, "continue");
-    assert!(v["status"] == "not_applied" && v["not_done"].as_array().unwrap().len() == 1 && v["build"]["ok"] == true, "{v:#}");
+    assert!(v["status"] == "not_applied" && v["not_done"].as_array().unwrap().len() == 1 && v["build"].is_null() && v["next"].to_string().contains("no code was made"), "{v:#}");
 }
 
 #[test]
@@ -1068,6 +1286,16 @@ fn old_code_is_never_compiled_after_a_failed_generation() {
     s.rest = Some((vec![Step { kind: "build".into(), line: "build".into(), ..Default::default() }], String::new())); // the time was up here
     let v = send(&mut w, &mut s, "continue");
     assert!(v["not_done"].to_string().contains("Not compiled") && v.get("build").is_none(), "{v:#}");
+}
+
+#[test]
+fn code_without_a_save_line_waits_for_what_works_at_the_end() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let file = mine(&mut w, &own.0, "a/a.ioc");
+    w.after_generate = vec![DONE_MESSAGE];
+    let v = send(&mut w, &mut s, &format!("open {file}\nADC1: Continuous Requests=Enabled\nSPI1: Mode=Transmit Only Master\ngenerate"));
+    assert!(v["status"] == "applied" && steps(&v).contains(&"applied: generate") && w.get("ADC1", "Continuous Requests") == "Enabled", "{v:#}");
 }
 
 #[test]
@@ -1101,6 +1329,27 @@ fn an_answer_is_only_for_the_question_that_the_user_saw() {
 }
 
 #[test]
+fn an_answer_does_not_count_for_the_same_question_that_comes_later() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let mut ids = vec![];
+    for name in ["a", "b", "b"] {
+        w.after_generate = vec![SMPS];
+        send(&mut w, &mut s, &format!("{PLAN}\nsave {}\ngenerate", own.0.join(format!("{name}/{name}.ioc")).display()));
+        let ask = s.pending.clone().unwrap();
+        send(&mut w, &mut s, "continue"); // it is still the same question
+        assert_eq!(s.pending.as_ref().unwrap().id(), ask.id());
+        ids.push(ask.id());
+        if ids.len() < 3 {
+            let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+            assert!(r.answered(&ask, "No", "relayed", "no").is_ok());
+            s = r.s;
+        }
+    }
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && session::check_answer(&s, "Yes", "yes", &ids[1]).unwrap_err().contains("another question"));
+}
+
+#[test]
 fn opening_goes_on_after_the_question_about_the_old_project() {
     let own = own_folder();
     let (mut w, mut s) = (Fake::new(), Session::default());
@@ -1126,7 +1375,7 @@ fn practice_answers_nothing_about_a_project_of_the_user() {
     let ours = mine(&mut w, &own.0, "practice/x/x.ioc");
     w.load(&theirs);
     let v = send(&mut w, &mut s, &format!("practice on\nopen {ours}\nsave {ours}"));
-    assert!(v["status"] == "needs_user_decision" && session::check_answer(&s, "Yes", "").is_err() && w.pressed.is_empty(), "{v:#}");
+    assert!(v["status"] == "needs_user_decision" && session::check_answer(&s, "Yes", "", &s.pending.as_ref().unwrap().id()).is_err() && w.pressed.is_empty(), "{v:#}");
 }
 
 #[test]

@@ -9,7 +9,6 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fs,
-    hash::{BuildHasher, Hasher},
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::PathBuf,
@@ -239,11 +238,6 @@ pub struct Real {
     names: RefCell<BTreeMap<String, Option<Rc<Names>>>>,
 }
 
-fn random_token() -> String {
-    let part = || std::hash::RandomState::new().build_hasher().finish(); // seeded by the system for each process
-    format!("{:016x}{:016x}", part(), part().rotate_left(17))
-}
-
 pub fn url(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -256,7 +250,12 @@ fn helper() -> Result<PathBuf, String> {
         return Ok(jar);
     }
     let part = jar.with_extension(format!("{}.tmp", std::process::id()));
-    fs::create_dir_all(crate::setup::folder()).and_then(|_| fs::write(&part, HELPER)).and_then(|_| fs::rename(&part, &jar)).map_err(|e| format!("{}: {e}", jar.display()))?;
+    let own = |at: &std::path::Path| -> std::io::Result<()> {
+        #[cfg(unix)]
+        fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o700))?; // the note with the token goes here
+        fs::metadata(at).map(|_| ())
+    };
+    fs::create_dir_all(crate::setup::folder()).and_then(|_| own(&crate::setup::folder())).and_then(|_| fs::write(&part, HELPER)).and_then(|_| fs::rename(&part, &jar)).map_err(|e| format!("{}: {e}", jar.display()))?;
     Ok(jar)
 }
 
@@ -264,10 +263,11 @@ fn note() -> PathBuf {
     crate::setup::folder().join("helper.json")
 }
 
-/// The options of a new helper. It takes a free port and writes it into the note itself.
+/// The options of a new helper. It takes a free port and a random token and writes them into the note itself: other
+/// users of the computer can read the options of a program.
 fn agent() -> String {
     let _ = fs::remove_file(note());
-    format!("port=0,token={},closed={},info={}", random_token(), url(&closed().to_string_lossy()), url(&note().to_string_lossy()))
+    format!("port=0,closed={},info={}", url(&closed().to_string_lossy()), url(&note().to_string_lossy()))
 }
 
 /// CubeMX writes its token here when it is closed in the normal way.
