@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "stm32mx"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "regex",
  "serde",

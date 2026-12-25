@@ -98,6 +98,8 @@ struct Fake {
     no_drive: bool,
     /// A value that CubeMX does not take before the clock is set.
     refuses: Option<&'static str>,
+    /// A value that is no more than a pink cross.
+    crossed: Option<&'static str>,
     user_until: f64,
     lost_track: bool,
     lost_for_good: bool,
@@ -124,6 +126,15 @@ impl Fake {
     fn get(&self, page: &str, key: &str) -> String {
         let new = SETTINGS.iter().find(|s| s.0 == page && s.1 == key).map_or("", |s| s.3);
         self.set.get(&format!("{page}.{key}")).cloned().unwrap_or(new.into())
+    }
+
+    fn shows(&self, key: &str) -> String {
+        if self.crossed == Some(key) { String::new() } else { self.get(&self.page, key) }
+    }
+
+    /// CubeMX puts a star before the name for a while.
+    fn starred(&self, name: &str, key: Option<&str>) -> String {
+        if key.is_some() && self.crossed == key { format!("* {name}") } else { name.into() }
     }
 
     fn put(&mut self, page: &str, key: &str, val: &str) {
@@ -269,8 +280,11 @@ impl Fake {
         }
         for (i, (name, key)) in self.params().into_iter().enumerate() {
             let y = self.divider + 60 + 20 * i as i32;
+            let name = &self.starred(name, key);
             out.push(El { row_label: name.into(), col: 0, ..el("table cell", name, "", [400, y, 300, 20]) });
-            out.push(El { row_label: name.into(), col: 1, ..el("table cell", "", &key.map_or(String::new(), |k| self.get(&self.page, k)), [700, y, 300, 20]) });
+            // the helper leaves out a cell without a text
+            let value = key.map_or(String::new(), |k| self.shows(k));
+            out.extend((!value.is_empty()).then(|| El { row_label: name.into(), col: 1, ..el("table cell", "", &value, [700, y, 300, 20]) }));
         }
         out
     }
@@ -305,6 +319,12 @@ impl Fake {
     }
 
     fn click(&mut self, x: i32, y: i32) {
+        let row = |k: &str| self.divider + 60 + 20 * self.params().iter().position(|p| p.1 == Some(k)).map_or(-99, |i| i as i32);
+        if self.dialog().is_none() && self.crossed.is_some_and(|k| (700..1000).contains(&x) && (row(k)..row(k) + 20).contains(&y)) {
+            self.crossed = None;
+            self.dialogs.extend([("Parameter Error", "The old value is wrong", &["OK"][..]); 2]);
+            return;
+        }
         let all: Vec<El> = self.elements().into_iter().filter(|e| inside(e, x, y)).collect();
         let (list, was) = (std::mem::take(&mut self.list), std::mem::take(&mut self.focus));
         let Some(e) = all.iter().find(|e| e.role == "list item").or(all.last()).cloned() else { return };
@@ -397,7 +417,7 @@ impl Fake {
                 }
             }
             None if self.refuses == Some(self.focus.as_str()) && !self.set.contains_key("mux") => {
-                self.dialogs.push_back(("Parameter Error", "Please set Prescaler more than 6", &["OK"]));
+                self.dialogs.push_back(("Parameter Error", "It cannot be so. Please set Prescaler more than 6", &["OK"]));
             }
             None if !self.focus.is_empty() && self.focus != "search" => self.put(&self.page.clone(), &self.focus.clone(), &typed),
             None => {}
@@ -435,8 +455,9 @@ impl World for Fake {
         if tables && self.dialog().is_none() && self.tab.starts_with("Pinout") {
             let cells = |(i, (name, key)): (usize, (&str, Option<&str>))| {
                 let y = self.divider + 70 + 20 * i as i32;
-                let val = key.map_or(String::new(), |k| self.get(&self.page, k));
-                vec![Cell { name: name.into(), text: name.into(), screen_y: y, ..Default::default() }, Cell { text: val.clone(), value: val, editable: key.is_some(), screen_y: y, ..Default::default() }]
+                let val = key.map_or(String::new(), |k| self.shows(k));
+                let name = self.starred(name, key);
+                vec![Cell { name: name.clone(), text: name, screen_y: y, ..Default::default() }, Cell { text: val.clone(), value: val, editable: key.is_some(), screen_y: y, ..Default::default() }]
             };
             s.tables = vec![Table { table_rect: Rect { x: 400, y: self.divider + 60, width: 600, height: 400 }, rows: self.params().into_iter().enumerate().map(cells).collect(), ..Default::default() }];
         }
@@ -704,9 +725,20 @@ fn a_value_that_cubemx_refuses_is_tried_again_after_the_clock() {
     let save = format!("save {}", own.0.join("a/a.ioc").display());
     let (mut w, mut s) = (Fake { refuses: Some("Data Size"), ..Fake::new() }, Session::default());
     let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\n{save}"));
-    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("does not take this value: Please set Prescaler more than 6"), "{v:#}");
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("does not take this value: It cannot be so. Please set Prescaler more than 6"), "{v:#}");
     let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nclock source=PLL\n{save}"));
     assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && w.pressed.iter().all(|p| p == "Parameter Error: OK" || p.starts_with("Save")), "{v:#} {:?}", w.pressed);
+    let tries = |w: &Fake| w.pressed.iter().filter(|p| p.starts_with("Parameter")).count();
+    // at its place and at the end of the first plan, and at its place in this one; it is about this value, so no rule for the next project
+    assert!(tries(&w) == 3 && v["learned"].is_null(), "{v:#} {:?}", w.pressed);
+    // a value that is wrong already is only a pink cross, and CubeMX complains about it before it takes another one
+    (w.crossed, w.pressed) = (Some("Data Size"), vec![]);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=4");
+    assert!(steps(&v) == ["applied: SPI1: Data Size=4"] && w.get("SPI1", "Data Size") == "4" && tries(&w) == 2, "{v:#} {:?}", w.pressed);
+    // and when that is the value of the plan, it is not said to be fine
+    (w.crossed, w.pressed) = (Some("Data Size"), vec![]);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=4");
+    assert!(steps(&v) == ["already_set: SPI1: Data Size=4 (worked at the end)"] && tries(&w) == 2, "{v:#} {:?}", w.pressed);
     // one that the plan did not cause is not pressed away
     (w.dialogs, w.pressed) = ([("Parameter Error", "Please set Prescaler more than 6", &["OK"][..])].into(), vec![]);
     let v = send(&mut w, &mut s, "SPI1: Data Size=8");

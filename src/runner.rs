@@ -71,11 +71,15 @@ const NO_SOLVER: &[(&str, &str)] = &[("automatic clock issues solver", "No")]; /
 /// CubeMX starts a 44 MB download of its catalogue for each new project. Declining it opens the chip list at once.
 const REFRESH: &[(&str, &str)] = &[("Download selected Files", "cancel"), ("Error during Data Refresh", "ok"), ("Problem during Download and/or Unzip of selected Files", "ok")];
 
+const PARAMETER_ERROR: &str = "Parameter Error";
+/// It depends on the other values and on the clock, so it is tried again after them.
+const REFUSED: &str = "CubeMX does not take this value";
+
 /// A second try cannot help.
 const MADE: &str = "The chip and its security are chosen when a project is made";
 
 fn hopeless(why: &str) -> bool {
-    re!(
+    !why.starts_with(REFUSED) && re!(
         r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
     )
     .is_match(why)
@@ -428,7 +432,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.guard_for(answers, 30.0, false)
     }
 
-    /// Right after a value was entered: a window "Parameter Error" is no question then, but the reason why CubeMX does
+    /// Right after a value was entered: the window PARAMETER_ERROR is no question then, but the reason why CubeMX does
     /// not take it. CubeMX may take it when the clock is set.
     fn guard_value(&mut self) -> R {
         self.guard_for(&[], 30.0, true)
@@ -436,10 +440,13 @@ impl<'a, W: World> Runner<'a, W> {
 
     fn guard_for(&mut self, answers: &[(&str, &str)], seconds: f64, entered: bool) -> R {
         let end = self.w.now() + seconds;
+        let mut refused = String::new();
         loop {
             self.seen.clear();
             let ours = |r: &Self, t: &str| t.starts_with("New Project") || r.opening && t == CHOOSER;
-            let Some(title) = self.dialogs()?.into_iter().rfind(|t| !ours(self, t)) else { return Ok(()) };
+            let Some(title) = self.dialogs()?.into_iter().rfind(|t| !ours(self, t)) else {
+                return if refused.is_empty() { Ok(()) } else { fail(refused) };
+            };
             let (text, els) = self.read_dialog(&title)?;
             let whole = format!("{title} | {text}");
             let flat = whole.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -447,11 +454,14 @@ impl<'a, W: World> Runner<'a, W> {
             let names: Vec<String> = buttons.iter().map(|b| b.name.clone()).collect();
             let ready = asks(&els);
             let mut wanted = answers.iter().find(|(p, _)| flat.contains(&p.to_lowercase())).map_or(String::new(), |(_, a)| a.to_string());
-            if entered && title == "Parameter Error" && names == ["OK"] {
+            if entered && title == PARAMETER_ERROR && names == ["OK"] && self.w.now() < end {
                 let ok = buttons[0].clone();
                 self.click(&ok)?;
                 self.settle(0.1)?;
-                return fail(format!("CubeMX does not take this value: {text}"));
+                if refused.is_empty() {
+                    refused = format!("{REFUSED}: {text}"); // more may follow, about other values
+                }
+                continue;
             }
             if !title.is_empty() && (ready || !wanted.is_empty()) {
                 if wanted.is_empty() && generated(&flat, &names) {
@@ -851,7 +861,7 @@ impl<'a, W: World> Runner<'a, W> {
                     if tries == 1 {
                         entry = self.note_failure(name, &why);
                     }
-                    let last = tries >= TRIES || hopeless(&why);
+                    let last = tries >= TRIES || hopeless(&why) || why.starts_with(REFUSED);
                     (rec.status, rec.message) = (BAD, why);
                     if last {
                         break Ok(());
@@ -929,7 +939,10 @@ impl<'a, W: World> Runner<'a, W> {
         }
         let Some((key, val)) = redo.opts.first().filter(|_| redo.kind == "set").cloned() else { return };
         if self.round == Round::OneSetting {
-            self.s.learned.push(learn::late(&redo.target, &key)); // failed in its place and works now: it was too early
+            // failed in its place and works now: it was too early. When CubeMX refused it, that was about the values of this project
+            if !self.s.failed.iter().any(|f| !f.old && !f.tried && f.why.starts_with(REFUSED) && (&f.redo.target, &f.redo.opts) == (&redo.target, &redo.opts)) {
+                self.s.learned.push(learn::late(&redo.target, &key));
+            }
             return;
         }
         // the AI's own correction, a call later
@@ -1280,7 +1293,7 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     fn set_param(&mut self, key: &str, val: &str) -> R<Status> {
-        let Some((label, value)) = self.wait(0.6, |r| r.param(key))? else {
+        let Some((mut label, mut value)) = self.wait(0.6, |r| r.param(key))? else {
             let names = self.param_names()?;
             return fail(format!("No setting called {}. On this page: {}", q(key), list(&names)));
         };
@@ -1289,28 +1302,65 @@ impl<'a, W: World> Runner<'a, W> {
         if same_value(value.shown(), &val) {
             return Ok(SAME);
         }
-        let first_y = value.screen_y;
-        let name = label.clone();
-        let mut cell = move |r: &mut Self, e: &El| Ok(e.row_label == name && e.col == 1 && (e.rect.cy() - r.param(key)?.map_or(first_y, |(_, c)| c.screen_y)).abs() < 6);
-        let Some(at) = self.reveal("table cell", &mut cell)? else { return fail(format!("{} exists but could not be scrolled into view.", q(&label))) };
+        let (name, first) = (label.clone(), value.clone());
+        let plain = |label: &str| label.trim_start_matches("* ").to_string(); // the star of a value that has just changed comes and goes
+        let mut cell = move |r: &mut Self, e: &El| {
+            if plain(&e.row_label) != plain(&name) || !(0..=1).contains(&e.col) {
+                return Ok(false);
+            }
+            let now = r.param(key)?.map_or(first.clone(), |(_, c)| c);
+            Ok((e.rect.cy() - now.screen_y).abs() < 6 && e.col == i32::from(!now.shown().is_empty()))
+        };
+        let hidden = format!("{} exists but could not be scrolled into view.", q(&label));
+        let Some(mut at) = self.value_cell(&mut cell)? else { return fail(hidden) };
         if is_box {
             self.click_at(at.rect.x + 10, at.rect.cy(), 1)?;
             self.settle(0.05)?;
+            self.guard_value()?;
         } else {
-            self.click(&at)?;
-            if self.until(0.12, |r| Ok(!r.els(&["list item"])?.is_empty()))? {
-                val = self.pick(&at, &val, true)?;
-            } else {
-                val = self.type_cell(&mut cell, value.shown(), &val)?;
+            let refuses = |r: &mut Self| -> R<bool> { Ok(r.dialogs()?.last().is_some_and(|t| t == PARAMETER_ERROR)) };
+            let mut list = false;
+            for _ in 0..3 {
+                self.click(&at)?;
+                self.until(0.12, |r| Ok(refuses(r)? || !r.els(&["list item"])?.is_empty()))?;
+                if !refuses(self)? {
+                    list = !self.els(&["list item"])?.is_empty();
+                    break;
+                }
+                // the old values are wrong: CubeMX says so once more, and only then it takes new ones
+                let why = match self.guard_value() {
+                    Ok(()) => String::new(),
+                    Err(Stop::Fail(why)) if why.starts_with(REFUSED) => why,
+                    Err(stop) => return Err(stop),
+                };
+                (label, value) = self.param(key)?.unwrap_or((label, value));
+                if same_value(value.shown(), &val) {
+                    return fail(why); // the plan wants the value that is wrong; it may be right after the other lines
+                }
+                let Some(now) = self.value_cell(&mut cell)? else { return fail(hidden) };
+                at = now;
             }
+            let done = if list { self.pick(&at, &val, true) } else { self.type_cell(&mut cell, value.shown(), &val) };
+            if matches!(done, Ok(_) | Err(Stop::Fail(_))) {
+                self.guard_value()?; // CubeMX's own reason is the better one
+            }
+            val = done?;
         }
-        self.guard_value()?;
         let shown = |r: &mut Self| -> R<String> { Ok(r.param(key)?.map_or(String::new(), |(_, c)| c.shown().to_string())) };
         if !self.until(1.5, |r| Ok(same_value(&shown(r)?, &val)))? {
             let now = shown(self)?;
             return fail(format!("{} shows {} after entering {}; CubeMX did not take the value.", q(&label), q(&now), q(&val)));
         }
         Ok(DONE)
+    }
+
+    /// The cell of a value. One that CubeMX marks as wrong is no more than a pink cross: then there is only the name before it.
+    fn value_cell(&mut self, cell: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
+        let mut at = self.reveal("table cell", cell)?;
+        if let Some(name) = at.as_mut().filter(|e| e.col == 0) {
+            (name.rect.x, name.rect.width) = (name.rect.right(), 32); // its own width is not known
+        }
+        Ok(at)
     }
 
     /// The first click may open a help box over the foot of the list, which moves the rows: type only when the
@@ -1320,8 +1370,7 @@ impl<'a, W: World> Runner<'a, W> {
         let mut there = false;
         for _ in 0..4 {
             focus = self.w.focused().unwrap_or_default();
-            let at = self.reveal("table cell", cell)?;
-            if let Some(at) = at {
+            if let Some(at) = self.value_cell(cell)? {
                 if focus.role == "text" && (focus.rect.cy() - at.rect.cy()).abs() < 10 && focus.rect.x >= at.rect.x - 5 {
                     there = true;
                     break;

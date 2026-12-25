@@ -217,6 +217,24 @@ pub fn parse_plan(text: &str) -> Result<Vec<Step>, String> {
         }
         let early = step.kind == "set" && ["RCC", "SYS"].contains(&step.target.to_uppercase().as_str());
         step.rank = order(if early { "early" } else { &step.kind });
+        // CubeMX refuses a CAN bit that is too short, also for a moment: the longer segments go before the smaller prescaler
+        if step.kind == "set" && re!(r"(?i)^(FD)?CAN\d*$").is_match(&step.target) {
+            let line = |target: &str, opts: &Opts| format!("{target}: {}", opts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "));
+            // of a setting that is there twice only the last one counts, or the order would mix the two
+            let once: Opts = step.opts.iter().enumerate().filter(|(i, (k, _))| !step.opts[i + 1..].iter().any(|(later, _)| norm(later) == norm(k))).map(|(_, o)| o.clone()).collect();
+            for s in steps.iter_mut().filter(|s| s.kind == "set" && s.target.eq_ignore_ascii_case(&step.target)) {
+                s.opts.retain(|(k, _)| step.opt(k).is_none());
+                s.line = line(&s.target, &s.opts);
+            }
+            steps.retain(|s| s.kind != "set" || !s.target.eq_ignore_ascii_case(&step.target) || !s.opts.is_empty());
+            let (last, first): (Opts, Opts) = once.into_iter().partition(|(k, _)| norm(k).contains("prescaler"));
+            if !last.is_empty() {
+                if !first.is_empty() {
+                    steps.push(Step { line: line(&step.target, &first), opts: first, ..step.clone() });
+                }
+                step = Step { line: line(&step.target, &last), opts: last, rank: step.rank + 0.2, ..step };
+            }
+        }
         steps.push(step);
     }
     if steps.iter().any(|s| s.kind == "build") {
@@ -604,6 +622,9 @@ mod tests {
         let kinds = |t: &str| parse_plan(t).unwrap().iter().map(|s| s.line.clone()).collect::<Vec<_>>();
         assert_eq!(kinds("save C:/a/a.ioc\nbuild"), ["toolchain CMake", "save C:/a/a.ioc", "generate", "build"]);
         assert_eq!(kinds("generate\nbuild\ntoolchain Makefile"), ["toolchain Makefile", "generate", "build"]);
+        let can = kinds("CAN1: Activated=on; Prescaler=2\nclock hclk=168\nCAN1: Time Quanta in Bit Segment 1=15 Times\nSPI1: Prescaler=4");
+        assert_eq!(can, ["CAN1: Activated=on", "CAN1: Time Quanta in Bit Segment 1=15 Times", "SPI1: Prescaler=4", "CAN1: Prescaler=2", "clock hclk=168"]);
+        assert_eq!(kinds("CAN1: Activated=on; BS1=15; Prescaler=2; Prescaler=3\ncan1: prescaler=6; BS1=11\nCAN2: Prescaler=7; Prescaler=9"), ["CAN1: Activated=on", "can1: BS1=11", "can1: prescaler=6", "CAN2: Prescaler=9"]);
     }
 
     #[test]
