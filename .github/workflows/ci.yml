@@ -30,7 +30,7 @@ jobs:
           (cd a && unzip -q ../src/java/helper.jar)
           (cd b && unzip -q ../again.jar)
           diff -r -I '^Created-By' a b
-      - run: xvfb-run java -javaagent:src/java/helper.jar=port=0,token=x src/java/HangTest.java
+      - run: xvfb-run java -javaagent:src/java/helper.jar=port=47811,token=x src/java/HangTest.java
   draft:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, helper]

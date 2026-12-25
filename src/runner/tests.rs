@@ -92,6 +92,12 @@ struct Fake {
     bare: u32,
     dead_clock: bool,
     red_clock: bool,
+    /// The clock stays red, and CubeMX asks about it whenever its page opens.
+    red_for_good: bool,
+    /// The folder of the last project is gone; CubeMX says so when its page is left.
+    no_drive: bool,
+    /// A value that CubeMX does not take before the clock is set.
+    refuses: Option<&'static str>,
     user_until: f64,
     lost_track: bool,
     lost_for_good: bool,
@@ -192,7 +198,11 @@ impl Fake {
             }
             return out;
         }
-        for (i, name) in ["Pinout & Configuration", "Clock Configuration", "Project Manager"].iter().enumerate() {
+        out.push(el("push button", &format!("{} - Tools", self.title), "", [300, 60, 300, 20]));
+        if ["Home", "Hidden", "Stuck"].contains(&self.tab.as_str()) {
+            return out;
+        }
+        for (i, name) in TOPS.iter().take(if self.tab == "LPBAM" { 2 } else { 3 }).enumerate() {
             let mut tab = el("page tab", name, "", [400 * i as i32, 100, 390, 30]);
             tab.states.extend((self.tab == *name).then(|| "selected".into()));
             out.push(tab);
@@ -305,10 +315,22 @@ impl Fake {
         }
         match e.role.as_str() {
             "push button" if self.dialog().is_some() => self.press(&e.name),
+            "push button" if e.name.ends_with(" - Tools") => match self.tab.as_str() {
+                "Home" | "LPBAM" => self.tab = "Tools".into(),
+                "Stuck" => {}
+                _ => self.tab = "Hidden".into(),
+            },
             "push button" => self.dialogs.extend(self.after_generate.drain(..)),
             "page tab" if e.rect.y > 200 => self.channel = e.name,
+            "page tab" if self.tab == "LPBAM" => {} // these are its own
             "page tab" => {
-                self.red_clock &= self.tab == e.name || !e.name.starts_with("Clock");
+                if self.no_drive && self.tab == "Project Manager" && e.name != self.tab {
+                    self.dialogs.push_back(("Project Manager Settings", "The Project Location path is invalid. The Drive [P:] does not exist in your system", &["OK"]));
+                }
+                if self.red_for_good && self.tab != e.name && e.name.starts_with("Clock") {
+                    self.dialogs.push_back(("Clock configuration", "Do you want to run automatic clock issues solver ?", &["Yes", "No"]));
+                }
+                self.red_clock &= self.red_for_good || self.tab == e.name || !e.name.starts_with("Clock");
                 self.tab = e.name;
             }
             "text" => (self.focus, self.fresh) = (if e.name.is_empty() { "field".into() } else { e.name }, false),
@@ -373,6 +395,9 @@ impl Fake {
                 if self.focus == "HSE" || self.get("RCC", "Low Speed Clock (LSE)").starts_with("BYPASS") {
                     self.set.insert(self.focus.clone(), typed);
                 }
+            }
+            None if self.refuses == Some(self.focus.as_str()) && !self.set.contains_key("mux") => {
+                self.dialogs.push_back(("Parameter Error", "Please set Prescaler more than 6", &["OK"]));
             }
             None if !self.focus.is_empty() && self.focus != "search" => self.put(&self.page.clone(), &self.focus.clone(), &typed),
             None => {}
@@ -467,7 +492,14 @@ impl World for Fake {
         Ok(())
     }
     fn picture(&mut self) -> Option<Picture> {
-        Some(Picture { w: 1920, h: 1080, rgb: vec![255; 1920 * 1080 * 3] })
+        let mut rgb = vec![255; 1920 * 1080 * 3];
+        if let Some(tab) = self.elements().iter().find(|e| self.red_clock && self.tab != "LPBAM" && e.role == "page tab" && e.name == TOPS[1]) {
+            for y in tab.rect.y..tab.rect.bottom() {
+                let at = ((y * 1920 + tab.rect.x + 30) * 3) as usize;
+                rgb[at..at + 60].copy_from_slice(&[230, 0, 126].repeat(20));
+            }
+        }
+        Some(Picture { w: 1920, h: 1080, rgb })
     }
     fn silent(&mut self) -> f64 {
         self.silent
@@ -548,6 +580,83 @@ fn a_lost_click_is_made_again_at_once() {
     assert!(failed_at_first().iter().all(|(_, how)| how == "tried again at once") && learn::rules().len() == learn_shipped());
 }
 
+/// A window that somebody left open in front of the project is named; it is not ours to close.
+#[test]
+fn what_is_in_front_of_the_project_is_named() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { title: "STM32CubeMX a.ioc: STM32F429ZITx".into(), ..Fake::new() }, Session::default());
+    w.dialogs.push_back(("New Project", "", &[]));
+    let v = send(&mut w, &mut s, "SPI1: Mode=Transmit Only Master");
+    assert!(v["not_done"].to_string().contains("not on screen: CubeMX shows 'New Project'") && w.pressed.is_empty(), "{v:#}");
+}
+
+/// The Home page has none of the tabs of the project that is open behind it, and LPBAM has two of its own.
+#[test]
+fn from_the_home_page_it_goes_back_to_the_open_project() {
+    for tab in ["Home", "LPBAM"] {
+        for (name, plan) in [("a.ioc", "clock source=PLL"), ("Untitled", "clock source=PLL"), ("Untitled", "SPI1: Mode=Transmit Only Master")] {
+            let _own = own_folder();
+            let (mut w, mut s) = (Fake { title: format!("STM32CubeMX {name}: STM32F429ZITx"), tab: tab.into(), ..Fake::new() }, Session::default());
+            let v = send(&mut w, &mut s, plan);
+            assert!(v["status"] == "applied" && w.starts == 1 && w.tab != "LPBAM", "{tab} {v:#}");
+        }
+        // the pink cross of a wrong value is on the tabs only, and here it goes when the clock is looked at
+        let own = own_folder();
+        let (mut w, mut s) = (Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), tab: tab.into(), red_clock: true, ..Fake::new() }, Session::default());
+        let v = send(&mut w, &mut s, &format!("save {}", own.0.join("a/a.ioc").display()));
+        assert!(v["status"] == "applied" && !w.red_clock, "{tab} {v:#}");
+    }
+}
+
+#[test]
+fn the_folder_of_the_last_project_does_not_matter() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake { tab: "Project Manager".into(), no_drive: true, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nsave {}", own.0.join("a/a.ioc").display()));
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16", "{v:#}");
+    assert_eq!(w.pressed, ["Project Manager Settings: OK"]);
+}
+
+/// The question about a red clock hides the page: that is no clean page.
+#[test]
+fn a_clock_that_stays_red_is_named() {
+    let own = own_folder();
+    let (mut w, mut s) = (Fake { red_clock: true, red_for_good: true, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &format!("clock source=PLL\nsave {}", own.0.join("a/a.ioc").display()));
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("out of range") && !v.to_string().contains("to save the project"), "{v:#}");
+    assert!(!w.pressed.is_empty() && w.pressed.iter().all(|p| p == "Clock configuration: No"), "{:?}", w.pressed);
+}
+
+/// A page that is empty, or not there, says nothing about its values.
+#[test]
+fn a_page_that_is_not_there_is_not_clean() {
+    let mut w = Fake { tab: "Clock Configuration".into(), red_clock: true, red_for_good: true, lost_track: true, ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(matches!(r.clock_issues(), Err(Stop::Fail(why)) if why.contains("not on screen")));
+    let mut w = Fake { tab: "LPBAM".into(), red_clock: true, ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    r.stuck = 1e9;
+    assert!(matches!(r.check_errors(), Err(Stop::Fail(why)) if why.contains("not on screen")));
+}
+
+/// When the way back does not work, that costs a few seconds, and not in each step again.
+#[test]
+fn a_way_back_that_does_nothing_is_tried_once() {
+    let mut w = Fake { tab: "Stuck".into(), ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    let begun = r.w.now();
+    assert!((0..9).all(|_| r.tab("Clock Configuration").is_ok_and(|found| !found)));
+    assert!(r.w.now() - begun < 6.0);
+}
+
+/// A tab that a page does not have is no reason to press the way back: in the project it hides the project.
+#[test]
+fn a_missing_tab_does_not_hide_the_project() {
+    let mut w = Fake::new();
+    assert!(Runner::new(&mut w, Session::default()).tab("CH0").is_ok_and(|found| !found));
+    assert_eq!(w.tab, "Pinout & Configuration");
+}
+
 /// The name of the project may still have the cursor, on a page that is hidden: a value typed there renames the project.
 #[test]
 fn nothing_is_typed_while_the_cursor_is_in_no_field_of_the_table() {
@@ -586,6 +695,22 @@ fn what_came_too_early_works_at_the_end_and_is_right_the_next_time() {
     assert!(v["learned"].to_string().contains("after the rest of the plan"));
     let v = send(&mut w, &mut s, &plan("b"));
     assert!(v["status"] == "applied" && failed_at_first().is_empty(), "{v:#}");
+}
+
+/// CubeMX says why it does not take a value. There is only OK to press, so that is nothing to ask the user.
+#[test]
+fn a_value_that_cubemx_refuses_is_tried_again_after_the_clock() {
+    let own = own_folder();
+    let save = format!("save {}", own.0.join("a/a.ioc").display());
+    let (mut w, mut s) = (Fake { refuses: Some("Data Size"), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\n{save}"));
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("does not take this value: Please set Prescaler more than 6"), "{v:#}");
+    let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nclock source=PLL\n{save}"));
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && w.pressed.iter().all(|p| p == "Parameter Error: OK" || p.starts_with("Save")), "{v:#} {:?}", w.pressed);
+    // one that the plan did not cause is not pressed away
+    (w.dialogs, w.pressed) = ([("Parameter Error", "Please set Prescaler more than 6", &["OK"][..])].into(), vec![]);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=8");
+    assert!(v["status"] == "needs_user_decision" && w.pressed.is_empty(), "{v:#}");
 }
 
 #[test]

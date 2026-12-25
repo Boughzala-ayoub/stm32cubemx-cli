@@ -143,7 +143,11 @@ fn command(cmd: &str, mut args: Vec<String>) -> Out {
                 return Ok(ask.show()); // the dialog has changed since the question
             }
             done.map_err(said)?;
-            if ask.kind == "audit" && !chosen.starts_with("proceed") {
+            let change = ask.kind == "audit" && !chosen.starts_with("proceed");
+            if change || s.rest.is_none() {
+                w.sign("", false, 1); // nobody waits for an answer any more
+            }
+            if change {
                 return Ok(json!({"status": "ok", "next": "No code was generated. Send the lines that change these settings, then the save line and build."}));
             }
             if s.rest.is_none() {

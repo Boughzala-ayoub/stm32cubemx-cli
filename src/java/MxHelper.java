@@ -225,26 +225,34 @@ public final class MxHelper {
         }
     }
 
-    private static final Set<Window> quiet = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private static final Set<Window> quiet = java.util.Collections.newSetFromMap(java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>()));
+
+    /** While the AI works, and while a CubeMX that it started comes up, windows open without taking the keyboard. */
+    private static void tendFocus(Window w) {
+        synchronized (quiet) { // a window may be made in any thread
+            if (atWork()) {
+                if (w.isAutoRequestFocus()) {
+                    quiet.add(w);
+                    w.setAutoRequestFocus(false);
+                }
+            } else if (quiet.remove(w)) {
+                w.setAutoRequestFocus(true); // the user works here now
+            }
+        }
+    }
 
     /**
-     * While the AI works, and while a CubeMX that it started comes up, new windows open without taking the keyboard.
-     * This event comes in the moment before a window is shown.
+     * A new window gets its first part before it is shown. Never listen for hierarchy events here: Java then goes through
+     * the parts of a window by a counter that can be wrong in CubeMX, fails, and CubeMX stops in the middle of opening
+     * a project or shows an empty page.
      */
     private static void stayBehind(long startNs) {
         startedNs = System.nanoTime() + startNs;
         Toolkit.getDefaultToolkit().addAWTEventListener(e -> {
-            java.awt.event.HierarchyEvent h = (java.awt.event.HierarchyEvent) e;
-            if (!(h.getSource() instanceof Window) || h.getChanged() != h.getSource()
-                    || (h.getChangeFlags() & java.awt.event.HierarchyEvent.DISPLAYABILITY_CHANGED) == 0) return;
-            Window w = (Window) h.getSource();
+            if (e.getID() != java.awt.event.ContainerEvent.COMPONENT_ADDED || !(e.getSource() instanceof Window)) return;
             if (!queueReady) SwingUtilities.invokeLater(MxHelper::readyQueue); // from the first window on
-            if (atWork()) {
-                if (w.isAutoRequestFocus() && quiet.add(w)) w.setAutoRequestFocus(false);
-            } else if (quiet.remove(w)) {
-                w.setAutoRequestFocus(true); // the user works here now
-            }
-        }, AWTEvent.HIERARCHY_EVENT_MASK);
+            tendFocus((Window) e.getSource());
+        }, AWTEvent.CONTAINER_EVENT_MASK);
     }
 
     private static void startFromArgs(String agentArgs) {
@@ -389,7 +397,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.4\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.5\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -484,6 +492,7 @@ public final class MxHelper {
             aliveNs = System.nanoTime();
             queueReady = true;
             leaveTheFront();
+            startTending();
             Thread t = new Thread(MxHelper::watch, "stm32mx-helper-watch");
             t.setDaemon(true);
             t.start();
@@ -804,7 +813,9 @@ public final class MxHelper {
     /** Puts the sign on every open window, also on dialogs that open later, and takes it away when no one is at work. */
     private static void tendSigns() {
         if (System.nanoTime() > signUntilNs) signText = "";
+        boolean last = !atWork(); // asked before the windows: time may run out in between
         for (Window w : Window.getWindows()) {
+            tendFocus(w); // one that is hidden may be shown again
             if (!(w instanceof javax.swing.RootPaneContainer) || isPopupWindow(w) || !w.isShowing()) continue;
             javax.swing.JLayeredPane pane = ((javax.swing.RootPaneContainer) w).getLayeredPane();
             Sign sign = null;
@@ -827,22 +838,27 @@ public final class MxHelper {
             }
             sign.repaint();
         }
-        if (signText.isEmpty()) {
+        if (last) {
             stopPretending(true);
             signTimer.stop();
         }
     }
 
+    /** At once, before the next click opens a window, and then until no one is at work. */
+    private static void startTending() {
+        if (signTimer == null) signTimer = new javax.swing.Timer(150, e -> tendSigns());
+        signTimer.start();
+        tendSigns();
+    }
+
     private static void handleSign(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
         Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
-        signText = q.getOrDefault("text", "");
         signAsks = "1".equals(q.get("asks"));
-        signUntilNs = System.nanoTime() + parseInt(q.get("seconds"), 10) * 1_000_000_000L;
-        SwingUtilities.invokeLater(() -> {
-            if (signTimer == null) signTimer = new javax.swing.Timer(150, e -> tendSigns());
-            if (!signTimer.isRunning()) signTimer.start();
-        });
+        signUntilNs = System.nanoTime() + parseInt(q.get("seconds"), 10) * 1_000_000_000L; // before the text: the timer takes an old one away
+        signText = q.getOrDefault("text", "");
+        if (signText.isEmpty()) startedNs = System.nanoTime(); // the AI is done, also with a CubeMX that has just come up
+        SwingUtilities.invokeLater(MxHelper::startTending);
         sendJson(ex, 200, "{\"ok\":true}");
     }
 

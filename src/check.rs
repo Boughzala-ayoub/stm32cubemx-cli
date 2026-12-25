@@ -732,6 +732,67 @@ fn i2c(ioc: &Ioc, ip: &str) -> Option<(f64, f64)> {
     Some((clock / (divider * parts), asked))
 }
 
+/// The bits of a CAN: clock, prescaler, time quanta in a bit, and how many of them pass before the bit is sampled.
+struct Bits(f64, f64, f64, f64);
+
+impl Bits {
+    fn rate(&self) -> f64 {
+        self.0 / (self.1 * self.2)
+    }
+
+    fn say(&self) -> String {
+        format!("{} (sample point {}%)", say(self.rate(), "bit/s"), (self.3 / self.2 * 1000.0).round() / 10.0)
+    }
+
+    fn sum(&self, line: &str) -> String {
+        format!("The rate is clock / (prescaler * (1 + time segment 1 + time segment 2)), here {} / ({} * {}): set {line}=... or the time segments", say(self.0, "Hz"), self.1, self.2)
+    }
+}
+
+/// The bits of a CAN, and those of its data phase when it has a rate of its own. What the file leaves out is at ST's
+/// default. CubeMX notes a rate as well, but often the one from before the clock changed. Its number of time quanta does
+/// not depend on the clock: older versions had other defaults, and then it does not fit.
+fn can(ioc: &Ioc, ip: &str) -> Result<(Bits, Option<Bits>), &'static str> {
+    let value = |key: &str, default: u32| -> Result<f64, &'static str> {
+        let Some(v) = ioc.get(&format!("{ip}.{key}")) else { return Ok(default.into()) };
+        // CAN_BS1_13TQ is 13, but MY_PRESCALER_1 may be any number
+        let n = v.strip_prefix(&format!("CAN_{key}_")).and_then(|n| n.strip_suffix("TQ")).unwrap_or(v);
+        n.parse::<u32>().ok().filter(|n| *n > 0).map(f64::from).ok_or("its bit timing is not given in plain numbers")
+    };
+    let bits = |clock: f64, [prescaler, one, two]: [&str; 3], default: [u32; 2]| -> Result<Bits, &'static str> {
+        let before = 1.0 + value(one, default[1])?;
+        Ok(Bits(clock, value(prescaler, default[0])?, before + value(two, default[1])?, before))
+    };
+    let fits = |bits: Bits, end: &str| {
+        let key = |what: &str| format!("{ip}.Calculate{what}{end}");
+        let noted = |what: &str| number(ioc, &key(what)).filter(|n| *n > 0.0);
+        let bit = noted("TimeBit").or((end == "Nominal" && ioc.get(&key("TimeBit")).is_none()).then_some(1000.0)); // ST's default is left out
+        let other = bit.zip(noted("TimeQuantum")).is_some_and(|(bit, one)| (bit / one - bits.2).abs() > 0.5);
+        if other { Err("CubeMX noted another bit timing. An older version, with other defaults, may have saved the file") } else { Ok(bits) }
+    };
+    let clock = |keys: [&str; 2]| keys.iter().find_map(|k| number(ioc, &format!("RCC.{k}Freq_Value"))).filter(|c| *c >= 1.0).ok_or("the file does not give its clock");
+    if !ip.starts_with("FD") {
+        return Ok((fits(bits(clock(["APB1", "APB"])?, ["Prescaler", "BS1", "BS2"], [16, 1])?, "")?, None));
+    }
+    // the calibration unit and the divider are there once, for all FDCANs of the chip
+    let (all, family) = (all_of(ioc, crate::re!(r"^FDCAN\d+$")), ioc.text("Mcu.Family"));
+    if all.iter().any(|i| ["ClockCalibration", "ClockCalibrationCCU"].iter().any(|k| ioc.text(&format!("{i}.{k}")) == "ENABLE")) {
+        return Err("the clock calibration unit is on");
+    }
+    let divider = |i: &str| ioc.get(&format!("{i}.ClockDivider")).unwrap_or("DIV1").rsplit("DIV").next().and_then(|d| d.parse::<u32>().ok()).filter(|d| *d > 0);
+    // on these only FDCAN1 sets it
+    let first = ["STM32G0", "STM32G4"].contains(&family) && all.contains(&"FDCAN1");
+    let own = divider(if first { "FDCAN1" } else { ip }).ok_or("its clock divider is not a plain number")?;
+    if !first && all.iter().any(|i| divider(i) != Some(own)) {
+        return Err("the FDCANs have different clock dividers, but the chip has one for all of them");
+    }
+    let clock = clock([ip, "FDCAN"])? / f64::from(own);
+    let segment = if family.starts_with("STM32MP") || family == "STM32N6" { 2 } else { 1 };
+    let nominal = fits(bits(clock, ["NominalPrescaler", "NominalTimeSeg1", "NominalTimeSeg2"], [16, segment])?, "Nominal")?;
+    let switched = ioc.text(&format!("{ip}.FrameFormat")).ends_with("FD_BRS");
+    Ok((nominal, if switched { Some(bits(clock, ["DataPrescaler", "DataTimeSeg1", "DataTimeSeg2"], [1, 1])?) } else { None }))
+}
+
 /// What a timer with PWM channels gives, or why that is not known.
 fn pwm(ioc: &Ioc, ip: &str, default: &dyn Fn(&str) -> Option<String>) -> Option<Result<String, String>> {
     let own = |k: &'_ str| k.strip_prefix(ip).and_then(|k| k.strip_prefix('.')).map(String::from);
@@ -802,6 +863,13 @@ pub fn rates(ioc: &Ioc, names: &Dictionary) -> Vec<String> {
             out.push(format!("{ip}: {}, really {}", say(asked, "Hz"), say(real, "Hz")));
         }
     }
+    for ip in all_of(ioc, crate::re!(r"^(?:FD)?CAN\d*$")) {
+        out.push(match can(ioc, ip) {
+            Ok((bits, None)) => format!("{ip}: {}", bits.say()),
+            Ok((bits, Some(data))) => format!("{ip}: {}, data phase {}", bits.say(), data.say()),
+            Err(why) => format!("{ip}: unknown, because {why}"),
+        });
+    }
     for ip in all_of(ioc, crate::re!(r"^TIM\d+$")) {
         match pwm(ioc, ip, &|key| names.default_of(ioc, ip, key)) {
             Some(Ok(text)) => out.push(format!("{ip}: {text}")),
@@ -826,6 +894,26 @@ pub fn warnings(ioc: &Ioc, names: &Dictionary) -> Vec<String> {
             Some((_, asked, false)) => out.push(format!("{ip} cannot do {asked} baud with its clock: HAL_UART_Init stops with an error. Change its clock, or add {ip}: ClockPrescaler=... if it has that setting")),
             Some((real, asked, _)) if (real / asked - 1.0).abs() > 0.02 => out.push(format!("{ip} gives {real:.0} baud instead of {asked}, more than 2% off. The other side may read wrong characters: change its clock or baud rate")),
             _ => {}
+        }
+    }
+    for ip in all_of(ioc, crate::re!(r"^(?:FD)?CAN\d*$")) {
+        let Ok((bits, data)) = can(ioc, ip) else { continue };
+        let sum = bits.sum(&format!("{ip}: {}Prescaler", if ip.starts_with("FD") { "Nominal " } else { "" }));
+        let (rate, usual) = (bits.rate(), [1000.0, 800.0, 666.667, 500.0, 400.0, 250.0, 200.0, 125.0, 100.0, 95.238, 83.333, 62.5, 50.0, 47.619, 33.333, 20.0, 10.0, 5.0]);
+        if rate > 1.005e6 {
+            out.push(format!("{ip} runs at {}, but a CAN bus does 1 Mbit/s at most{}. {}", say(rate, "bit/s"), if data.is_some() { " outside the data phase" } else { "" }, sum));
+        } else if !usual.iter().any(|u| (rate / (u * 1e3) - 1.0).abs() < 0.005) {
+            out.push(format!("{ip} runs at {}, which is not a usual CAN rate such as 1000, 500, 250 or 125 kbit/s. All devices on a bus need the same rate. {sum}", say(rate, "bit/s")));
+        }
+        if let Some(data) = data {
+            let why = if data.rate() > 8.04e6 {
+                "but 8 Mbit/s is the most".into()
+            } else if data.rate() < rate * 0.995 {
+                format!("slower than the rest with {}", say(rate, "bit/s"))
+            } else {
+                continue;
+            };
+            out.push(format!("The data phase of {ip} runs at {}, {why}. {}", say(data.rate(), "bit/s"), data.sum(&format!("{ip}: Data Prescaler"))));
         }
     }
     let usb = all_of(ioc, crate::re!(r"^USB(?:_OTG_FS|_DRD_FS)?$"));
@@ -1065,6 +1153,51 @@ mod tests {
         assert_eq!(numbers("Mcu.IP0=USART2\nUSART2.VirtualMode=VM_ASYNC"), ["USART2: unknown, the file does not give its clock or baud rate"]);
     }
 
+    /// Settings, clocks and rates as CubeMX 6.18 saved them in projects of ours.
+    #[test]
+    fn the_rate_of_a_can_is_that_of_its_bit_timing() {
+        let of = |text: &str| (numbers(text).concat(), warnings(&Ioc::parse(text), &Dictionary { ips: vec![], read: &|_| None }).concat());
+        let old = "Mcu.Family=STM32F4\nMcu.IP0=CAN1\nRCC.APB1Freq_Value=42000000\nCAN1.BS1=CAN_BS1_11TQ\nCAN1.BS2=CAN_BS2_2TQ\nCAN1.Prescaler=6\n";
+        assert_eq!(of(old), ("CAN1: 500 kbit/s (sample point 85.7%)".into(), String::new()));
+        // CubeMX kept the numbers of the clock from before
+        assert_eq!(of(&format!("{old}CAN1.CalculateBaudRate=571428\nCAN1.CalculateTimeBit=1750\nCAN1.CalculateTimeQuantum=125.0")), of(old));
+        assert_eq!(of(&old.replace("CAN1", "CAN")).0, "CAN: 500 kbit/s (sample point 85.7%)");
+        let new = "Mcu.Family=STM32U5\nMcu.IP0=FDCAN1\nRCC.APB1Freq_Value=160000000\nRCC.FDCANFreq_Value=80000000\n";
+        let timed = format!("{new}FDCAN1.NominalPrescaler=5\nFDCAN1.NominalTimeSeg1=13\nFDCAN1.NominalTimeSeg2=2\n");
+        assert_eq!(of(&timed), ("FDCAN1: 1 Mbit/s (sample point 87.5%)".into(), String::new()));
+        // the mistake in our demo: it compiled without a warning
+        let fast = of(&timed.replace("Prescaler=5", "Prescaler=1"));
+        assert_eq!(fast.0, "FDCAN1: 5 Mbit/s (sample point 87.5%)");
+        assert!(fast.1.starts_with("FDCAN1 runs at 5 Mbit/s, but a CAN bus does 1 Mbit/s at most. ") && fast.1.ends_with("here 80 MHz / (1 * 16): set FDCAN1: Nominal Prescaler=... or the time segments"), "{}", fast.1);
+        assert!(of(new).1.starts_with("FDCAN1 runs at 1.667 Mbit/s")); // nothing set: the default of CubeMX
+        assert!(of("Mcu.IP0=CAN\nRCC.APB1Freq_Value=42000000").1.starts_with("CAN runs at 875 kbit/s, which is not a usual CAN rate"));
+        assert_eq!(of(&format!("{timed}FDCAN1.ClockDivider=FDCAN_CLOCK_DIV2")).0, "FDCAN1: 500 kbit/s (sample point 87.5%)");
+        // the data phase counts only when it has a rate of its own
+        let both = format!("{timed}FDCAN1.FrameFormat=FDCAN_FRAME_FD_BRS\n");
+        assert!(of(&both).1.starts_with("The data phase of FDCAN1 runs at 26.667 Mbit/s, but 8 Mbit/s is the most. "));
+        assert!(of(&format!("{both}FDCAN1.DataPrescaler=100")).1.starts_with("The data phase of FDCAN1 runs at 266.667 kbit/s, slower than the rest with 1 Mbit/s. "));
+        assert_eq!(of(&both.replace("FD_BRS", "FD_NO_BRS")), of(&timed));
+        let data = "FDCAN1.DataPrescaler=2\nFDCAN1.DataTimeSeg1=15\nFDCAN1.DataTimeSeg2=4\n";
+        assert_eq!(of(&format!("{both}{data}")), ("FDCAN1: 1 Mbit/s (sample point 87.5%), data phase 2 Mbit/s (sample point 80%)".into(), String::new()));
+        assert_eq!(of(&format!("{timed}FDCAN1.CalculateTimeBitNominal=0\nFDCAN1.CalculateTimeQuantumNominal=333.25")), of(&timed)); // 0 is no note
+        for (more, why) in [("Mcu.IP1=FDCAN2\nFDCAN2.ClockDivider=FDCAN_CLOCK_DIV2", "different clock dividers"), ("FDCAN1.ClockCalibrationCCU=ENABLE", "calibration"), ("FDCAN1.NominalPrescaler=MY_PRESCALER_1", "plain numbers"), ("FDCAN1.ClockDivider=FDCAN_CLOCK_DIV0", "clock divider"), ("FDCAN1.CalculateTimeBitNominal=1666\nFDCAN1.CalculateTimeQuantumNominal=333.25", "older version")] {
+            let (rate, doubt) = of(&format!("{timed}{more}"));
+            assert!(rate.starts_with("FDCAN1: unknown") && rate.contains(why) && doubt.is_empty(), "{rate} {doubt}");
+        }
+        for file in ["Mcu.IP0=FDCAN1", "Mcu.IP0=FDCAN1\nRCC.FDCANFreq_Value=0"] {
+            assert!(of(file).0.contains("unknown, because the file does not give its clock"));
+        }
+        // some chips have two time quanta in a segment by default; a bit of 1000 ns is left out as well
+        let n6 = timed.replace("STM32U5", "STM32N6").replace("FDCAN1.NominalTimeSeg2=2\n", "FDCAN1.CalculateTimeQuantumNominal=62.5\n");
+        assert_eq!(of(&n6), of(&timed));
+        assert!(of(&n6.replace("STM32N6", "STM32U5")).0.contains("older version"));
+        assert_eq!(of(&n6.replace("=62.5", "=0")), of(&timed));
+        // there is one divider, and on a G4 only FDCAN1 sets it; there is one calibration unit
+        let two = format!("{timed}Mcu.IP1=FDCAN2\nFDCAN2.NominalPrescaler=5\nFDCAN2.NominalTimeSeg1=13\nFDCAN2.NominalTimeSeg2=2\nFDCAN1.ClockDivider=FDCAN_CLOCK_DIV2\n");
+        assert_eq!(numbers(&two.replace("STM32U5", "STM32G4")), ["FDCAN1: 500 kbit/s (sample point 87.5%)", "FDCAN2: 500 kbit/s (sample point 87.5%)"]);
+        assert!(numbers(&two.replace("STM32U5", "STM32H7").replace("ClockDivider=FDCAN_CLOCK_DIV2", "ClockCalibrationCCU=ENABLE"))[1].contains("FDCAN2: unknown, because the clock calibration"));
+    }
+
     #[test]
     fn what_the_compiler_does_not_see_is_named() {
         let of = |text: &str| warnings(&Ioc::parse(text), &Dictionary { ips: vec![], read: &|_| None });
@@ -1145,6 +1278,14 @@ mod tests {
             for ip in all_of(&ioc, crate::re!(r"^SPI\d+$")) {
                 if let Some((_, real, Some(noted))) = spi(&ioc, ip).filter(|(_, real, noted)| noted.is_some_and(|n| (real - n).abs() > n * 0.01)) {
                     bad.push(format!("{}: {ip} {real} {noted}", at.display()));
+                }
+            }
+            for ip in all_of(&ioc, crate::re!(r"^(?:FD)?CAN\d*$")) {
+                let noted = ["", "Nominal"].iter().find_map(|end| number(&ioc, &format!("{ip}.CalculateBaudRate{end}")));
+                if let (Ok((bits, _)), Some(noted)) = (can(&ioc, ip), noted)
+                    && (bits.rate() - noted).abs() > noted * 0.01
+                {
+                    bad.push(format!("{}: {ip} {} {noted}", at.display(), bits.rate()));
                 }
             }
             let mut judge = |s: Step, right: bool| {

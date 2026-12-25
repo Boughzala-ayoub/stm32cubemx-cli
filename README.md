@@ -91,13 +91,14 @@ That is the hardware setup, the part CubeMX makes. The flight code is still your
 - It reads back every setting after the click. A setting that did not arrive is tried up to three times, the last time after leaving and opening the page again.
 - What still fails is tried once more after the rest of the plan, because some settings only exist after others.
 - It compares every line of the plan with the saved .ioc and repeats what is missing: pins, modes, parameters, DMA, interrupts, tasks and the clock. CubeMX sometimes drops an interrupt that was ticked. A few settings leave no clear trace in the file, and the answer names those.
-- It calculates the real SPI, UART and PWM rates from the saved clock. When it cannot be sure of a rate, it says "unknown".
+- It calculates the real SPI, UART, CAN and PWM rates from the saved clock. When it cannot be sure of a rate, it says "unknown".
+- If CubeMX shows its Home page, it goes back to the open project.
 - If CubeMX loses track of its own pages, it opens the saved project again and checks every line.
 - CubeMX 6.18 has a fault that can freeze it for ever after you type a clock frequency: two of its threads wait for each other. The helper sees this and frees them, and your unsaved work stays.
 - If CubeMX crashes, it starts it again and repeats the work. If it hangs for 3 minutes, it does the same, but asks you first when the project is yours.
 - What helped is kept for the next project on your computer, in one folder that `stm32mx doctor` reads.
 - The job is finished when the compiler says 0 errors and 0 warnings.
-- A clean build can still do nothing on the board. So it also reads the generated code for defaults of CubeMX that hardly ever work: an SPI that sends 4 bits, an ADC that waits for a timer that never triggers it, DMA that the peripheral does not use, a pin interrupt that is not switched on. In the .ioc it looks for an SPI left at its fastest rate, a baud rate that the clock cannot give, USB without 48 MHz, interrupts that FreeRTOS cannot hold back, and a data cache together with DMA. The AI gets the way to correct each one.
+- A clean build can still do nothing on the board. So it also reads the generated code for defaults of CubeMX that hardly ever work: an SPI that sends 4 bits, an ADC that waits for a timer that never triggers it, DMA that the peripheral does not use, a pin interrupt that is not switched on. In the .ioc it looks for an SPI left at its fastest rate, a baud rate that the clock cannot give, a CAN rate that no bus uses, USB without 48 MHz, interrupts that FreeRTOS cannot hold back, and a data cache together with DMA. The AI gets the way to correct each one.
 
 ## What it asks you
 

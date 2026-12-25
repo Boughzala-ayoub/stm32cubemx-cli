@@ -65,6 +65,8 @@ const NO_PAGE: &str = "CubeMX does not open its page";
 const CHOOSER: &str = "Load Project";
 /// Steps that bring their own project.
 const STARTS: [&str; 3] = ["new", "open", "reopen"];
+/// The tabs of every project.
+const TOPS: [&str; 3] = ["Pinout & Configuration", "Clock Configuration", "Project Manager"];
 const NO_SOLVER: &[(&str, &str)] = &[("automatic clock issues solver", "No")]; // it would change the sources the plan asks for
 /// CubeMX starts a 44 MB download of its catalogue for each new project. Declining it opens the chip list at once.
 const REFRESH: &[(&str, &str)] = &[("Download selected Files", "cancel"), ("Error during Data Refresh", "ok"), ("Problem during Download and/or Unzip of selected Files", "ok")];
@@ -138,6 +140,8 @@ pub struct Runner<'a, W: World> {
     going: bool,
     /// The window that asks for a project file is ours.
     opening: bool,
+    /// Until when it makes no sense to look for the way back to the project again.
+    stuck: f64,
     doing: String,
     signed: f64,
 }
@@ -169,6 +173,7 @@ impl<'a, W: World> Runner<'a, W> {
             sure: false,
             going: false,
             opening: false,
+            stuck: 0.0,
             doing: String::new(),
             signed: 0.0,
         }
@@ -420,10 +425,16 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Let progress bars finish, answer what the plan already answers; anything else is a question for the user.
     fn guard(&mut self, answers: &[(&str, &str)]) -> R {
-        self.guard_for(answers, 30.0)
+        self.guard_for(answers, 30.0, false)
     }
 
-    fn guard_for(&mut self, answers: &[(&str, &str)], seconds: f64) -> R {
+    /// Right after a value was entered: a window "Parameter Error" is no question then, but the reason why CubeMX does
+    /// not take it. CubeMX may take it when the clock is set.
+    fn guard_value(&mut self) -> R {
+        self.guard_for(&[], 30.0, true)
+    }
+
+    fn guard_for(&mut self, answers: &[(&str, &str)], seconds: f64, entered: bool) -> R {
         let end = self.w.now() + seconds;
         loop {
             self.seen.clear();
@@ -436,6 +447,12 @@ impl<'a, W: World> Runner<'a, W> {
             let names: Vec<String> = buttons.iter().map(|b| b.name.clone()).collect();
             let ready = asks(&els);
             let mut wanted = answers.iter().find(|(p, _)| flat.contains(&p.to_lowercase())).map_or(String::new(), |(_, a)| a.to_string());
+            if entered && title == "Parameter Error" && names == ["OK"] {
+                let ok = buttons[0].clone();
+                self.click(&ok)?;
+                self.settle(0.1)?;
+                return fail(format!("CubeMX does not take this value: {text}"));
+            }
             if !title.is_empty() && (ready || !wanted.is_empty()) {
                 if wanted.is_empty() && generated(&flat, &names) {
                     wanted = "close".into(); // it only says that the code is there
@@ -664,12 +681,42 @@ impl<'a, W: World> Runner<'a, W> {
     // ---- getting around -----------------------------------------------------------------------------------
 
     fn tab(&mut self, name: &str) -> R<bool> {
+        if TOPS.contains(&name) {
+            self.back_to_project()?;
+        }
         let Some(tab) = self.named("page tab", name)?.into_iter().next() else { return Ok(false) };
         if !tab.is("selected") {
             self.click(&tab)?;
             self.settle(0.05)?;
+            // CubeMX says so when Project Manager is left and the folder of the last project is gone, such as one on a USB stick
+            if self.dialogs()?.iter().any(|t| t == "Project Manager Settings") {
+                self.guard(&[("project location path is invalid", "OK")])?;
+            }
         }
         Ok(true)
+    }
+
+    /// The Home page has none of the project's tabs, and the LPBAM page has two of its own with the same names. The bar
+    /// above them has a button that goes back, such as `board.ioc - Pinout & Configuration`. One click only: in the
+    /// project it hides the project.
+    fn back_to_project(&mut self) -> R {
+        let shown = |r: &mut Self| Ok(!r.named("page tab", TOPS[2])?.is_empty());
+        let way = crate::re!(r" - (Pinout & Configuration|Clock Configuration|Project Manager|Tools|RIF)$");
+        if shown(self)? {
+            self.stuck = 0.0;
+            return Ok(());
+        }
+        if self.w.now() < self.stuck || self.until(0.3, shown)? {
+            return Ok(());
+        }
+        // both from one look: the project may come up between two
+        let bar = self.all("", |e| e.role == "page tab" && e.name == TOPS[2] || e.role == "push button" && e.is("enabled") && way.is_match(&e.name))?;
+        let [back] = &bar[..] else { return Ok(()) };
+        if back.role == "push button" {
+            self.click(back)?;
+            self.stuck = if self.until(5.0, shown)? { 0.0 } else { self.w.now() + 10.0 };
+        }
+        Ok(())
     }
 
     fn page(&mut self) -> R<String> {
@@ -703,7 +750,10 @@ impl<'a, W: World> Runner<'a, W> {
         if norm(&self.page()?) == want {
             return Ok(true);
         }
-        let Some(search) = self.wait(3.0, |r| r.search_box())? else { return fail("The peripheral list is not on screen.") };
+        let Some(search) = self.wait(3.0, |r| r.search_box())? else {
+            let front = self.dialogs()?.pop().or(self.els(&["page tab"])?.into_iter().find(|t| t.is("selected")).map(|t| t.name));
+            return fail(format!("The peripheral list is not on screen{}.", front.map_or(String::new(), |f| format!(": CubeMX shows {}", q(&f)))));
+        };
         // just after a new project the list is still that of the last chip
         if !self.until(2.0, |r| r.pages().map(|p| p.is_empty() || p.iter().any(|x| norm(x) == want)))? {
             let pages: Vec<String> = self.pages()?.into_iter().filter(|p| !p.contains('.')).collect();
@@ -1161,7 +1211,7 @@ impl<'a, W: World> Runner<'a, W> {
                 return Ok(SAME);
             }
             self.pick(&e, &choice, false)?;
-            self.guard(&[])?;
+            self.guard_value()?;
             if !self.until(1.5, |r| Ok(r.mode_controls(key)?.iter().any(|x| same_value(&x.value, &choice))))? {
                 let shown: Vec<String> = self.mode_controls(key)?.into_iter().map(|x| x.value).collect();
                 return fail(format!("CubeMX refused {} (it shows {}); a pin or another mode is in the way.", q(&choice), list(&shown)));
@@ -1177,7 +1227,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         self.click_at(e.rect.x + 10, e.rect.cy(), 1)?;
         self.settle(0.05)?;
-        self.guard(&[])?;
+        self.guard_value()?;
         if !self.until(1.5, |r| Ok(r.mode_controls(key)?.iter().any(|x| x.checked_state == want)))? {
             return fail(format!("{} did not change; it is probably greyed out.", q(key)));
         }
@@ -1254,7 +1304,7 @@ impl<'a, W: World> Runner<'a, W> {
                 val = self.type_cell(&mut cell, value.shown(), &val)?;
             }
         }
-        self.guard(&[])?;
+        self.guard_value()?;
         let shown = |r: &mut Self| -> R<String> { Ok(r.param(key)?.map_or(String::new(), |(_, c)| c.shown().to_string())) };
         if !self.until(1.5, |r| Ok(same_value(&shown(r)?, &val)))? {
             let now = shown(self)?;
@@ -1621,7 +1671,7 @@ impl<'a, W: World> Runner<'a, W> {
             };
             val = self.pick_of(&form, &val)?;
         }
-        self.guard(&[])?;
+        self.guard_value()?;
         if !self.until(1.0, |r| Ok(same_value(&r.gpio_shows(pin, &col)?, &val)))? {
             let shown = self.gpio_shows(pin, &col)?;
             return fail(format!("{pin} {col} shows {} after entering {}.", q(&shown), q(&val)));
@@ -2099,7 +2149,7 @@ impl<'a, W: World> Runner<'a, W> {
             return fail(format!("The {osc} input frequency is greyed out; switch its crystal on in RCC first."));
         }
         self.type_into(&field, &val)?;
-        self.guard(&[])?;
+        self.guard_value()?;
         if !self.until(1.5, |r| Ok(r.osc_field(osc)?.is_some_and(|f| same_value(&f.value, &val))))? {
             return fail(format!("The {osc} input frequency did not become {val}."));
         }
@@ -2375,8 +2425,12 @@ impl<'a, W: World> Runner<'a, W> {
     /// CubeMX saves a tree with red boxes without a word; say so.
     fn clock_issues(&mut self) -> R<Status> {
         self.tab("Clock Configuration")?;
-        // the button goes grey a moment after the last value
-        let clean = |r: &mut Self| -> R<bool> { Ok(!r.named("push button", "Resolve Clock Issues")?.iter().any(|b| b.is("enabled"))) };
+        // the button goes grey a moment after the last value, and it is not to be seen behind the question about it
+        let clean = |r: &mut Self| -> R<bool> {
+            r.guard(NO_SOLVER)?;
+            let solve = r.named("push button", "Resolve Clock Issues")?;
+            Ok(!solve.iter().any(|b| b.is("enabled")) && (!solve.is_empty() || r.label("System Clock Mux")?.is_some()))
+        };
         if self.until(1.5, clean)? {
             return Ok(SAME);
         }
@@ -2388,6 +2442,9 @@ impl<'a, W: World> Runner<'a, W> {
         self.tab("Clock Configuration")?;
         if self.until(3.0, clean)? {
             return Ok(SAME);
+        }
+        if self.named("push button", "Resolve Clock Issues")?.is_empty() {
+            return fail("The clock tree is not on screen, so its values could not be checked.");
         }
         fail("The clock tree still has a value out of range (red box; 'Resolve Clock Issues' is active).")
     }
@@ -2446,23 +2503,27 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// A value out of range is saved without a word; only a pink cross on the tab tells.
     fn check_errors(&mut self) -> R<Status> {
+        self.back_to_project()?;
         self.settle(0.1)?;
+        self.guard(NO_SOLVER)?;
         self.refresh()?;
         let (img, at) = (self.picture()?, self.main.rect);
-        let tops = ["Pinout & Configuration", "Clock Configuration", "Project Manager"];
-        let tabs = self.all("", |e| e.role == "page tab" && tops.contains(&e.name.as_str()))?;
+        let tabs = self.all("", |e| e.role == "page tab" && TOPS.contains(&e.name.as_str()))?;
+        if !tabs.iter().any(|t| t.name == TOPS[2]) {
+            return fail("The tabs of the project are not on screen, so its values could not be checked.");
+        }
         let wrong: Vec<String> = tabs.iter().filter(|t| pink(&img, at, [t.rect.x + 20, t.rect.y + 2, t.rect.cx(), t.rect.bottom() - 2])).map(|t| t.name.clone()).collect();
         if wrong.is_empty() {
             return Ok("ok");
         }
-        if wrong.iter().any(|w| w == tops[1]) {
-            self.tab(tops[1])?;
+        if wrong.iter().any(|w| w == TOPS[1]) {
+            self.tab(TOPS[1])?;
             self.guard(NO_SOLVER)?;
             if self.mend_units()? {
                 return self.check_errors();
             }
         }
-        if wrong[0] != tops[0] {
+        if wrong[0] != TOPS[0] {
             return fail(format!("CubeMX marks a value as wrong (pink cross) on the tab {}.", wrong.join(" and ")));
         }
         let mut bad: Vec<String> = vec![];
@@ -2759,7 +2820,7 @@ impl<'a, W: World> Runner<'a, W> {
             let there = snap.main().is_some_and(|m| m.title.contains(&name));
             match snap.dialogs().last() {
                 None if there && snap.elements.iter().any(|e| e.name == "FindPeripheralComboBox") => break,
-                Some(d) if !d.title.is_empty() && d.title != CHOOSER => self.guard_for(&[], 90.0)?,
+                Some(d) if !d.title.is_empty() && d.title != CHOOSER => self.guard_for(&[], 90.0, false)?,
                 _ => {}
             }
             if self.w.now() > end {
@@ -2933,7 +2994,8 @@ impl<'a, W: World> Runner<'a, W> {
             self.until(0.4, |r| Ok(!r.dialogs()?.is_empty()))?;
         } else {
             if !self.until(5.0, |r| Ok(r.dialogs()?.iter().any(|t| t.contains("Save Project As"))))? {
-                return fail("The window to save the project did not open.");
+                let front = self.dialogs()?.pop().map_or(String::new(), |t| format!(" CubeMX shows {}.", q(&t)));
+                return fail(format!("The window to save the project did not open.{front}"));
             }
             let Some(field) = self.all("Save Project As", |e| e.role == "text")?.into_iter().next() else { return fail("The field for the folder is not on screen.") };
             self.type_into(&field, &folder.to_string_lossy())?;
