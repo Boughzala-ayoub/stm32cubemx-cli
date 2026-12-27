@@ -589,6 +589,21 @@ fn of_clock(ioc: &Ioc, key: &str, val: &str) -> Verdict {
             fn canon(s: &str) -> &str {
                 if s == "ck48" { "clk48" } else { s }
             }
+            // PLL<n><letter>, PLL<n> and PLL (no number means 1) agree with each other, e.g. PLLQ with RCC_FDCANCLKSOURCE_PLL.
+            fn pll_spec(s: &str) -> Option<(u8, Option<char>)> {
+                let rest = s.strip_prefix("pll")?;
+                let rest = rest.strip_suffix("clk").unwrap_or(rest);
+                let (num, tail) = match rest.as_bytes().first() {
+                    Some(b @ b'1'..=b'9') => (*b - b'0', &rest[1..]),
+                    _ => (1, rest),
+                };
+                match tail.as_bytes() {
+                    [] => Some((num, None)),
+                    [ch @ b'a'..=b'z'] => Some((num, Some(*ch as char))),
+                    _ => None,
+                }
+            }
+            const PLAIN: &[&str] = &["hse", "hsi", "hsi48", "msi", "msik", "lse", "lsi", "csi", "sysclk"];
             let matches = |k: &str| {
                 let Some(rest) = k.strip_prefix("RCC.") else { return false };
                 let low = rest.to_lowercase();
@@ -601,13 +616,31 @@ fn of_clock(ioc: &Ioc, key: &str, val: &str) -> Verdict {
                 a == b || a.strip_suffix('1') == Some(b) || b.strip_suffix('1') == Some(a)
             };
             fn source_of(now: &str) -> &str {
-                now.split_once("CLKSOURCE_").map(|(_, s)| s).or_else(|| now.rsplit('_').next()).unwrap_or(now)
+                now.split_once("CLKSOURCE_")
+                    .or_else(|| now.split_once("CLKSELECTION_"))
+                    .map(|(_, s)| s)
+                    .or_else(|| now.rsplit('_').next())
+                    .unwrap_or(now)
             }
-            return match ioc.0.iter().find(|(k, _)| matches(k)) {
-                Some((_, now)) if !want.is_empty() && (norm(now) == want || norm(source_of(now)) == want) => Verdict::Saved,
-                Some((_, now)) if !want.is_empty() => Verdict::Differs(format!("{key} is {} in the saved file", source_of(now))),
-                _ => Verdict::Open,
-            };
+            let Some((_, now)) = ioc.0.iter().find(|(k, _)| matches(k)) else { return Verdict::Open };
+            if want.is_empty() {
+                return Verdict::Open;
+            }
+            let src = source_of(now);
+            let got = norm(src);
+            if norm(now) == want || got == want {
+                return Verdict::Saved;
+            }
+            if let (Some((na, la)), Some((nb, lb))) = (pll_spec(want), pll_spec(&got))
+                && na == nb
+                && (la.is_none() || lb.is_none() || la == lb)
+            {
+                return Verdict::Saved;
+            }
+            if PLAIN.contains(&want) && PLAIN.contains(&got.as_str()) {
+                return Verdict::Differs(format!("{key} is {src} in the saved file"));
+            }
+            return Verdict::Open;
         }
     };
     match ioc.get(line) {
@@ -1675,5 +1708,82 @@ mod tests {
             println!("{name}: {:#?} {:#?}", rates(&ioc, &names), warnings(&ioc, &names));
         }
         println!("{count:?}");
+    }
+
+    #[test]
+    fn peripheral_clock_mux_verdicts_handle_pll_shorthand_and_aliases() {
+        let ioc = Ioc::parse(
+            "RCC.FDCANCLockSelection=RCC_FDCANCLKSOURCE_PLL\n\
+             RCC.USART1CLockSelection=RCC_USART1CLKSOURCE_HSI\n\
+             RCC.LPTIM1CLockSelection=RCC_LPTIM1CLKSOURCE_LSE\n\
+             RCC.SPI1CLockSelection=RCC_SPI1CLKSOURCE_CLKP\n\
+             RCC.CK48CLockSelection=RCC_USBCLKSOURCE_HSI48\n\
+             RCC.ADCCLockSelection=RCC_ADCCLKSOURCE_PLL2\n",
+        );
+        // PLL<n><letter>, PLL<n>, and PLL (no number = 1) agree with each other
+        assert_eq!(of_clock(&ioc, "fdcan", "PLLQ"), Verdict::Saved);
+        assert_eq!(of_clock(&ioc, "fdcan", "PLL1Q"), Verdict::Saved);
+        assert_eq!(of_clock(&ioc, "fdcan", "PLL1"), Verdict::Saved);
+        assert_eq!(of_clock(&ioc, "fdcan", "PLL"), Verdict::Saved);
+        assert_eq!(of_clock(&ioc, "fdcan", "PLL2Q"), Verdict::Open);
+        assert_eq!(of_clock(&ioc, "adc", "PLL2P"), Verdict::Saved);
+        assert_eq!(of_clock(&ioc, "adc", "PLL1P"), Verdict::Open);
+        // Plain sources disagreeing with plain sources -> Differs
+        assert!(matches!(of_clock(&ioc, "usart1", "HSE"), Verdict::Differs(_)));
+        assert!(matches!(of_clock(&ioc, "lptim1", "LSI"), Verdict::Differs(_)));
+        assert!(matches!(of_clock(&ioc, "clk48", "HSE"), Verdict::Differs(_)));
+        assert_eq!(of_clock(&ioc, "clk48", "HSI48"), Verdict::Saved);
+        // Non-plain aliases that do not match -> Open (never false Differs)
+        assert_eq!(of_clock(&ioc, "spi1", "PER_CK"), Verdict::Open);
+        assert_eq!(of_clock(&ioc, "usart1", "PCLK2"), Verdict::Open);
+        assert_eq!(of_clock(&ioc, "fdcan", "HSE"), Verdict::Open);
+    }
+
+    #[test]
+    fn st_clock_xml_choices_never_falsely_differ() {
+        let Ok(mx) = Mx::find() else { return };
+        let dir = mx.dir.join("db").join("plugins").join("clock");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let attr = |tag: &str, name: &str| -> Option<String> {
+            let pat = format!(" {name}=\"");
+            let rest = tag.split_once(&pat)?.1;
+            Some(rest.split('"').next()?.to_string())
+        };
+        let (mut checked, mut bad) = (0usize, vec![]);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|e| e == "xml") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+            let mut cur_rp: Option<String> = None;
+            for tag in raw.split('<') {
+                if tag.starts_with("Element ") && attr(tag, "type").as_deref() == Some("multiplexor") {
+                    cur_rp = attr(tag, "refParameter").filter(|rp| {
+                        let low = rp.to_lowercase();
+                        (low.ends_with("clockselection") || low.ends_with("clockselectionvirtual"))
+                            && !low.starts_with("sysclk")
+                            && !low.starts_with("pll")
+                            && !low.starts_with("rtc")
+                    });
+                } else if tag.starts_with("/Element") {
+                    cur_rp = None;
+                } else if tag.starts_with("Input ")
+                    && let Some(rp) = &cur_rp
+                    && let (Some(sig), Some(rv)) = (attr(tag, "signalId"), attr(tag, "refValue"))
+                    && !sig.is_empty()
+                    && !rv.is_empty()
+                {
+                    let low = rp.to_lowercase();
+                    let key = low.strip_suffix("clockselectionvirtual").or_else(|| low.strip_suffix("clockselection")).unwrap_or(&low);
+                    let ioc = Ioc(vec![(format!("RCC.{rp}"), rv.clone())]);
+                    checked += 1;
+                    if let Verdict::Differs(why) = of_clock(&ioc, key, &sig) {
+                        bad.push(format!("{}: {rp} {sig} vs {rv} -> {why}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000 && bad.is_empty(), "checked={checked} bad={bad:#?}");
     }
 }
