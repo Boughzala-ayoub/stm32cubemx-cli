@@ -120,8 +120,9 @@ public final class MxHelper {
     /** isModalBlocked is not public. CubeMX opens java.awt itself on Windows; this does it on every system. */
     private static void openAwt(Instrumentation inst) {
         try {
-            inst.redefineModule(Window.class.getModule(), Set.of(), Map.of("sun.awt", Set.of(MxHelper.class.getModule()), "java.awt.peer", Set.of(MxHelper.class.getModule())),
-                    Map.of("java.awt", Set.of(MxHelper.class.getModule())), Set.of(), Map.of());
+            Set<Module> me = Set.of(MxHelper.class.getModule());
+            inst.redefineModule(Window.class.getModule(), Set.of(), Map.of("sun.awt", me, "java.awt.peer", me),
+                    Map.of("java.awt", me, "javax.swing", me, "sun.swing", me), Set.of(), Map.of());
         } catch (Throwable ignored) {
         }
     }
@@ -402,7 +403,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.9\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.10\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -1038,6 +1039,49 @@ public final class MxHelper {
         return done.await(seconds, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    /** CubeMX works on in SwingWorker threads after a click, such as for the clock tree. The next action must wait. */
+    private static boolean working() {
+        try {
+            Class<?> c = Class.forName("sun.awt.AppContext");
+            Object ctx = c.getMethod("getAppContext").invoke(null);
+            if (ctx == null) return false;
+            java.lang.reflect.Method get = c.getMethod("get", Object.class);
+            Object pool = get.invoke(ctx, javax.swing.SwingWorker.class);
+            if (pool instanceof java.util.concurrent.ThreadPoolExecutor) {
+                java.util.concurrent.ThreadPoolExecutor exec = (java.util.concurrent.ThreadPoolExecutor) pool;
+                if (exec.getActiveCount() > 0 || !exec.getQueue().isEmpty()) return true;
+            }
+            // SwingWorker.done() is batched onto a 33 ms Timer in AccumulativeRunnable; wait until it has flushed too.
+            java.lang.reflect.Field keyField = javax.swing.SwingWorker.class.getDeclaredField("DO_SUBMIT_KEY");
+            keyField.setAccessible(true);
+            Object submit = get.invoke(ctx, keyField.get(null));
+            if (submit != null) {
+                java.lang.reflect.Field argsField = submit.getClass().getSuperclass().getDeclaredField("arguments");
+                argsField.setAccessible(true);
+                synchronized (submit) {
+                    if (argsField.get(submit) != null) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static Set<Window> showingDialogs() {
+        Set<Window> out = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Window w : Window.getWindows()) {
+            if (w instanceof Dialog && w.isShowing()) out.add(w);
+        }
+        return out;
+    }
+
+    private static boolean hasNewDialog(Set<Window> before) {
+        for (Window w : Window.getWindows()) {
+            if (w instanceof Dialog && w.isShowing() && !before.contains(w)) return true;
+        }
+        return false;
+    }
+
     private interface Action {
         String run(Map<String, String> q) throws Exception;
     }
@@ -1053,6 +1097,7 @@ public final class MxHelper {
         AtomicReference<String> err = new AtomicReference<>();
         AtomicBoolean taken = new AtomicBoolean(); // by the window, or by us when it does not come to it
         java.util.concurrent.CountDownLatch begun = new java.util.concurrent.CountDownLatch(1);
+        Set<Window> dialogsBefore = showingDialogs();
         try {
             SwingUtilities.invokeLater(() -> {
                 if (!taken.compareAndSet(false, true)) return; // too late: the caller was told that nothing happened
@@ -1079,6 +1124,16 @@ public final class MxHelper {
             }
             // a click can start long work or open a dialog: then the caller looks for itself
             if (drained(3)) drained(3);
+            if (working() && !hasNewDialog(dialogsBefore)) {
+                long limit = System.nanoTime() + 2_500_000_000L; // cap for work that runs for many seconds (e.g. loading a chip)
+                while (System.nanoTime() < limit && !hasNewDialog(dialogsBefore)) {
+                    while (working() && System.nanoTime() < limit && !hasNewDialog(dialogsBefore)) {
+                        Thread.sleep(10);
+                    }
+                    if (hasNewDialog(dialogsBefore) || !drained(3)) break;
+                    if (!working()) break;
+                }
+            }
             String why = err.get() == null ? "" : err.get();
             sendJson(ex, 200, "{\"ok\":" + why.isEmpty() + ",\"error\":" + js(why) + "}");
         } catch (Throwable t) {

@@ -132,6 +132,14 @@ struct Fake {
     fleeting: Option<(f64, Dialog)>,
     signs: Vec<(String, bool)>,
     no_refresh: bool,
+    /// When set, Pinout view shows Best fit and paints a chip box here; Best fit resets it to [1231, 333, 1799, 901].
+    chip_rect: Option<[i32; 4]>,
+    /// Number of snapshots a HCLK search keeps a modal "Searching..." dialog open before updating hz.
+    search_ticks: u32,
+    pending_hz: Option<String>,
+    /// When set, setting (page, key) opens a notice dialog whose OK button reverts the value to old.
+    revert_on_ok: Option<(&'static str, &'static str, &'static str)>,
+    pending_revert: Option<(&'static str, &'static str, &'static str)>,
 }
 
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
@@ -312,6 +320,10 @@ impl Fake {
         out.push(el("label", &format!("{} Mode and Configuration", self.page), "", [400, 180, 640, 20]));
         out.push(el("label", "Mode", "", [400, 200, 640, 20]));
         out.push(el("label", "Configuration", "", [400, self.divider, 640, 20]));
+        if self.chip_rect.is_some() {
+            out.push(el("toggle button", "Pinout view", "", [1387, 183, 129, 28]));
+            out.push(el("push button", "Best fit", "", [1209, 1013, 64, 40]));
+        }
         for e in self.mode_rows().into_iter().filter(|e| e.rect.y > 224 && e.rect.y + 20 < self.divider) {
             if self.list == e.col_header && !self.list.is_empty() {
                 out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
@@ -367,6 +379,8 @@ impl Fake {
             let trustzone: Option<Dialog> = (self.bare > 0).then_some(("TrustZone feature available", "Do you want to create a new project :", &["No", "Yes"]));
             *self = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), set: BTreeMap::new(), file: String::new(), tab: "Pinout & Configuration".into(), page: "SYS".into(), lost_track: false, ..std::mem::take(self) };
             self.dialogs.extend(trustzone);
+        } else if let Some((page, key, old)) = self.pending_revert.take() {
+            self.set.insert(format!("{page}.{key}"), old.into());
         }
     }
 
@@ -392,6 +406,7 @@ impl Fake {
                 "Stuck" => {}
                 _ => self.tab = "Hidden".into(),
             },
+            "push button" if e.name == "Best fit" => self.chip_rect = Some([1231, 333, 1799, 901]),
             "push button" => self.dialogs.extend(self.after_generate.drain(..)),
             "page tab" if e.rect.y > 200 => self.channel = e.name,
             "page tab" if self.tab == "LPBAM" => {} // these are its own
@@ -423,9 +438,21 @@ impl Fake {
             }
             "check box" => {
                 let on = self.get(&self.page, &e.col_header) != "true";
-                self.put(&self.page.clone(), &e.col_header, &on.to_string());
+                let page = self.page.clone();
+                self.put(&page, &e.col_header, &on.to_string());
+                if let Some((p, k, old)) = self.revert_on_ok.filter(|(p, k, _)| *p == page && *k == e.col_header) {
+                    self.pending_revert = Some((p, k, old));
+                    self.dialogs.push_back(("Notice", "Reverted by CubeMX", &["OK"]));
+                }
             }
-            "list item" if !list.is_empty() => self.put(&self.page.clone(), &list, &e.name),
+            "list item" if !list.is_empty() => {
+                let page = self.page.clone();
+                self.put(&page, &list, &e.name);
+                if let Some((p, k, old)) = self.revert_on_ok.filter(|(p, k, _)| *p == page && *k == list) {
+                    self.pending_revert = Some((p, k, old));
+                    self.dialogs.push_back(("Notice", "Reverted by CubeMX", &["OK"]));
+                }
+            }
             "list item" if was == "search" => {
                 if !self.lost_track && self.closed_page != e.name {
                     (self.page, self.groups_open, self.scrolled) = (e.name, false, 0);
@@ -464,7 +491,12 @@ impl Fake {
             Some(_) => {}
             None if self.focus == "HCLK (MHz)" => {
                 if self.set.get("mux").is_some_and(|m| m == "PLLCLK") || typed == "16" {
-                    self.set.insert("hz".into(), typed);
+                    if self.search_ticks > 0 {
+                        self.pending_hz = Some(typed);
+                        self.dialogs.push_back(("Searching", "Searching solution...", &["Cancel"]));
+                    } else {
+                        self.set.insert("hz".into(), typed);
+                    }
                 } else {
                     self.dialogs.push_back(("Clock Wizard", "No solution found using the current selected sources", &["Ok", "Cancel"]));
                 }
@@ -478,7 +510,14 @@ impl Fake {
             None if self.refuses == Some(self.focus.as_str()) && !self.set.contains_key("mux") => {
                 self.dialogs.push_back(("Parameter Error", "It cannot be so. Please set Prescaler more than 6", &["OK"]));
             }
-            None if !self.focus.is_empty() && self.focus != "search" => self.put(&self.page.clone(), &self.focus.clone(), &typed),
+            None if !self.focus.is_empty() && self.focus != "search" => {
+                let (page, focus) = (self.page.clone(), self.focus.clone());
+                self.put(&page, &focus, &typed);
+                if let Some((p, k, old)) = self.revert_on_ok.filter(|(p, k, _)| *p == page && *k == focus) {
+                    self.pending_revert = Some((p, k, old));
+                    self.dialogs.push_back(("Notice", "Reverted by CubeMX", &["OK"]));
+                }
+            }
             None => {}
         }
     }
@@ -504,6 +543,15 @@ impl World for Fake {
                 self.fleeting = None;
             }
             _ => {}
+        }
+        if self.search_ticks > 0 && self.dialog().is_some_and(|d| d.0 == "Searching") {
+            self.search_ticks -= 1;
+            if self.search_ticks == 0 {
+                self.dialogs.pop_front();
+                if let Some(hz) = self.pending_hz.take() {
+                    self.set.insert("hz".into(), hz);
+                }
+            }
         }
         self.bare = self.bare.saturating_sub(self.dialog().is_some_and(|d| d.0.starts_with("TrustZone")) as u32);
         if self.health.is_some() || self.unreadable {
@@ -596,6 +644,16 @@ impl World for Fake {
             for y in tab.rect.y..tab.rect.bottom() {
                 let at = ((y * 1920 + tab.rect.x + 30) * 3) as usize;
                 rgb[at..at + 60].copy_from_slice(&[230, 0, 126].repeat(20));
+            }
+        }
+        if let Some([l, t, r, b]) = self.chip_rect {
+            for y in t.max(0)..b.min(1080) {
+                for x in l.max(0)..r.min(1920) {
+                    if y == t || y == b - 1 || x == l || x == r - 1 {
+                        let at = ((y * 1920 + x) * 3) as usize;
+                        rgb[at..at + 3].copy_from_slice(&PIN_COLOURS[0]);
+                    }
+                }
             }
         }
         Some(Picture { ox: 0, oy: 0, w: 1920, h: 1080, rgb })
@@ -2056,4 +2114,63 @@ fn mux_radio_ignores_previous_row_radio_at_dy_one() {
     r.seen.push((String::new(), false, r.w.now(), Rc::new(snap)));
     let picked = r.mux_radio(&head, "PLLCLK").ok().flatten();
     assert_eq!(picked, Some(pll_rad));
+}
+
+/// A clipped chip box (like rn4-e902 when the middle pane hides the left side of the chip) clicks Best fit and waits
+/// until the unclipped box settles, so PA5 and PB7 hit their real pins instead of PE8 / the middle pane.
+#[test]
+fn clipped_chip_triggers_best_fit_before_clicking_pin() {
+    let chip = Chip {
+        part: "STM32U575ZITxQ".into(),
+        package: "LQFP144".into(),
+        pins: vec![("PA5".into(), "40".into(), vec!["GPIO_Output".into()]), ("PB7".into(), "136".into(), vec!["GPIO_Output".into()])],
+        ..Default::default()
+    };
+    let area = [1135, 217, 1888, 1009];
+    assert!(chip_clipped(&chip, area, [1135, 333, 1455, 901], false));
+    assert!(!chip_clipped(&chip, area, [1231, 333, 1799, 901], false));
+    let mut w = Fake { title: "STM32CubeMX Untitled: STM32U575ZITxQ".into(), chip: Some(chip), chip_rect: Some([1135, 333, 1455, 901]), ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    let (pa5, _) = r.pin_spot("PA5", false).ok().unwrap();
+    let (pb7, _) = r.pin_spot("PB7", false).ok().unwrap();
+    // After Best fit -> [1231, 333, 1799, 901] (568x568): PA5 is at ~1306, PB7 at ~1378 (both inside the canvas)
+    assert!((pa5.cx() - 1306).abs() <= 2 && (pa5.cy() - 888).abs() <= 2, "PA5={pa5:?}");
+    assert!((pb7.cx() - 1378).abs() <= 2 && (pb7.cy() - 346).abs() <= 2, "PB7={pb7:?}");
+}
+
+/// While CubeMX's HCLK solver shows a modal progress dialog, SYSCLK is hidden; set_hclk must keep waiting for it
+/// instead of breaking out early while HCLK is still at its old value.
+#[test]
+fn set_hclk_waits_through_search_progress_dialog() {
+    let _own = own_folder();
+    let mut w = Fake { tab: "Clock Configuration".into(), search_ticks: 4, ..Fake::new() };
+    w.set.insert("mux".into(), "PLLCLK".into());
+    w.set.insert("hz".into(), "50".into());
+    let mut r = Runner::new(&mut w, Session::default());
+    let res = r.set_hclk("168", false);
+    assert_eq!(res.ok(), Some(DONE));
+    assert_eq!(w.set.get("hz").map(String::as_str), Some("168"));
+}
+
+/// If a notice dialog closes and reverts a value in set_mode or set_param, the wait loop must re-read after
+/// answering the dialog rather than returning the pre-dialog ok.
+#[test]
+fn set_mode_and_set_param_reread_value_after_dialog() {
+    let _own = own_folder();
+    // Mode combo box
+    let mut w = Fake { page: "SPI1".into(), revert_on_ok: Some(("SPI1", "Mode", "Disable")), ..Fake::new() };
+    let mut s = Session::default();
+    let v = send(&mut w, &mut s, "SPI1: Mode=Transmit Only Master");
+    assert_eq!(v["status"], "not_applied", "{v:#}");
+    // Mode checkbox
+    let mut w = Fake { page: "ADC1".into(), revert_on_ok: Some(("ADC1", "IN0", "false")), ..Fake::new() };
+    let mut s = Session::default();
+    let v = send(&mut w, &mut s, "ADC1: IN0=on");
+    assert_eq!(v["status"], "not_applied", "{v:#}");
+    // Parameter cell
+    let mut w = Fake { page: "SPI1".into(), revert_on_ok: Some(("SPI1", "Data Size", "8")), ..Fake::new() };
+    let mut s = Session::default();
+    let v = send(&mut w, &mut s, "SPI1: Data Size=16");
+    assert_eq!(v["status"], "not_applied", "{v:#}");
 }
