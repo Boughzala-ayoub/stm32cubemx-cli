@@ -403,7 +403,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.10\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.11\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -1175,15 +1175,16 @@ public final class MxHelper {
         }
     }
 
-    private static boolean hasShowingNamed(Component c, String name, int depth) {
-        if (c == null || !c.isShowing() || depth > 40 || c.getWidth() <= 0 || c.getHeight() <= 0) return false;
-        if (name.equals(c.getName())) return true;
+    private static Component findShowingNamed(Component c, String name, int depth) {
+        if (c == null || !c.isShowing() || depth > 40 || c.getWidth() <= 0 || c.getHeight() <= 0) return null;
+        if (name.equals(c.getName())) return c;
         if (c instanceof Container) {
             for (Component ch : ((Container) c).getComponents()) {
-                if (hasShowingNamed(ch, name, depth + 1)) return true;
+                Component found = findShowingNamed(ch, name, depth + 1);
+                if (found != null) return found;
             }
         }
-        return false;
+        return null;
     }
 
     private static String buildSnapshotJson(
@@ -1277,8 +1278,23 @@ public final class MxHelper {
         boolean[] truncated = new boolean[]{false};
 
         if (windowsOnly) {
-            if (probe != null && !probe.isEmpty() && primaryWin != null && hasShowingNamed(primaryWin, probe, 0)) {
+            Window probeWin = primaryWin;
+            if ((targetTitle == null || targetTitle.isEmpty()) && !(probeWin instanceof Frame)) {
+                long bestArea = -1;
+                for (Window w : showingWindows) {
+                    if (w instanceof Frame) {
+                        long a = (long) w.getWidth() * w.getHeight();
+                        if (a > bestArea) {
+                            bestArea = a;
+                            probeWin = w;
+                        }
+                    }
+                }
+            }
+            Component found = (probe != null && !probe.isEmpty() && probeWin != null) ? findShowingNamed(probeWin, probe, 0) : null;
+            if (found != null) {
                 elementsBuf.append("{\"role\":\"probe\",\"name\":").append(js(probe))
+                           .append(",\"value\":").append(js(Integer.toHexString(System.identityHashCode(found))))
                            .append(",\"rect\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1}}");
                 counts[0] = 1;
             }

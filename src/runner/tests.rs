@@ -140,6 +140,12 @@ struct Fake {
     /// When set, setting (page, key) opens a notice dialog whose OK button reverts the value to old.
     revert_on_ok: Option<(&'static str, &'static str, &'static str)>,
     pending_revert: Option<(&'static str, &'static str, &'static str)>,
+    /// Incremented whenever a genuinely new project is created; exposed as probe identity in windows().
+    project_gen: u32,
+    /// When true, Start Project keeps the old project open (like broken CubeMX in new-e903a) after Warning: New Project.
+    keep_old_on_new: bool,
+    /// When true, Pinout view shows TrustZone context radio button.
+    tz_on: bool,
 }
 
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
@@ -324,6 +330,9 @@ impl Fake {
             out.push(el("toggle button", "Pinout view", "", [1387, 183, 129, 28]));
             out.push(el("push button", "Best fit", "", [1209, 1013, 64, 40]));
         }
+        if self.tz_on {
+            out.push(el("radio button", "PA5 [Cortex-M33 non secure]", "", [20, 220, 140, 20]));
+        }
         for e in self.mode_rows().into_iter().filter(|e| e.rect.y > 224 && e.rect.y + 20 < self.divider) {
             if self.list == e.col_header && !self.list.is_empty() {
                 out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
@@ -376,8 +385,13 @@ impl Fake {
         let (title, ..) = self.dialogs.pop_front().unwrap();
         self.pressed.push(format!("{title}: {button}"));
         if title == "New Project" {
+            if self.keep_old_on_new {
+                self.dialogs.push_back(("Warning: New Project", "Project Untitled has been modified would you like to save the project ?", &["Yes", "No", "Cancel"]));
+                return;
+            }
             let trustzone: Option<Dialog> = (self.bare > 0).then_some(("TrustZone feature available", "Do you want to create a new project :", &["No", "Yes"]));
-            *self = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), set: BTreeMap::new(), file: String::new(), tab: "Pinout & Configuration".into(), page: "SYS".into(), lost_track: false, ..std::mem::take(self) };
+            let next_gen = self.project_gen + 1;
+            *self = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), set: BTreeMap::new(), file: String::new(), tab: "Pinout & Configuration".into(), page: "SYS".into(), lost_track: false, project_gen: next_gen, ..std::mem::take(self) };
             self.dialogs.extend(trustzone);
         } else if let Some((page, key, old)) = self.pending_revert.take() {
             self.set.insert(format!("{page}.{key}"), old.into());
@@ -574,6 +588,14 @@ impl World for Fake {
                 let cell = |head: &str, text: &str| Cell { col_header: head.into(), name: text.into(), screen_y: self.divider + 70, ..Default::default() };
                 s.tables.push(Table { headers: vec!["Pin Name".into()], rows: vec![vec![cell("Pin Name", "PB1"), cell("Signal on Pin", "SPI1_SCK")]], ..s.tables[0].clone() });
             }
+        }
+        Some(s)
+    }
+    fn windows(&mut self, probe: &str) -> Option<Snap> {
+        let mut s = self.snap("", false)?;
+        if probe == "FindPeripheralComboBox" && self.tab.starts_with("Pinout") && !self.lost_track {
+            s.elements.retain(|e| e.name != probe);
+            s.elements.push(el("probe", probe, &format!("gen{}", self.project_gen), [0, 0, 1, 1]));
         }
         Some(s)
     }
@@ -2173,4 +2195,47 @@ fn set_mode_and_set_param_reread_value_after_dialog() {
     let mut s = Session::default();
     let v = send(&mut w, &mut s, "SPI1: Data Size=16");
     assert_eq!(v["status"], "not_applied", "{v:#}");
+}
+
+/// Reproduces new-e903a: when CubeMX leaves the old dirty TrustZone project open after Warning: New Project -> No,
+/// `new` must NOT pass or run the new plan inside the old project; it must fail with a clear reason.
+#[test]
+fn new_fails_clearly_when_old_project_stays_open() {
+    let _own = own_folder();
+    // Case 1: Start Project pops Warning: New Project -> user answers No -> CubeMX keeps the old Untitled* TZ project open.
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled*: STM32F429ZITx".into(),
+        keep_old_on_new: true,
+        tz_on: true,
+        project_gen: 1,
+        ..Fake::new()
+    };
+    let mut s = Session { untitled: "-".into(), ..Session::default() };
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6; trustzone=off\nSPI1: Mode=Transmit Only Master");
+    assert_eq!(v["status"], "needs_user_decision", "{v:#}");
+    let ask = s.pending.clone().unwrap();
+    let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+    assert!(r.answered(&ask, "No", "user", "no").is_ok());
+    s = r.s;
+    let v = send(&mut w, &mut s, "continue");
+    assert_eq!(v["status"], "not_applied", "{v:#}");
+    assert!(v["not_done"].to_string().contains("kept the previous project open") || v["not_done"].to_string().contains("not a new"), "{v:#}");
+    // Nothing of the new plan ran inside the old project.
+    assert_eq!(w.get("SPI1", "Mode"), "Disable");
+
+    // Case 2: Even if a question interrupted new before begin(), a dirty Untitled* or unchanged title must not be accepted.
+    let mut w = Fake { title: "STM32CubeMX Untitled*: STM32F429ZITx".into(), keep_old_on_new: true, tz_on: true, project_gen: 2, ..Fake::new() };
+    let mut s = Session { untitled: "STM32CubeMX Untitled*: STM32F429ZITx".into(), begun: None, ..Session::default() };
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6; trustzone=off\nSPI1: Mode=Transmit Only Master");
+    assert_ne!(v["status"], "applied", "{v:#}");
+    assert_eq!(w.get("SPI1", "Mode"), "Disable");
+
+    // Case 3: Even if a clean Untitled with the same chip stays open with TrustZone ON when plan asked trustzone=off, new must fail.
+    let mut w = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), tz_on: true, project_gen: 3, ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    r.starting = "STM32F429ZIT6".into();
+    r.starting_old = Some(("STM32CubeMX old.ioc: STM32F429ZITx".into(), Some("gen2".into())));
+    let step = parse_plan("new STM32F429ZIT6; trustzone=off").unwrap().remove(0);
+    let res = r.new_loads("STM32F429ZIT6", &step);
+    assert!(matches!(res, Err(Stop::Fail(ref why)) if why.contains("TrustZone on, not off")), "{:?}", res.err().map(|_| "err"));
 }
