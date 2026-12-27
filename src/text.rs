@@ -98,16 +98,27 @@ pub fn is_off(text: &str) -> bool {
     ["off", "false", "0", "no", "uncheck", "unchecked", "disable", "disabled"].contains(&norm(text).as_str())
 }
 
-/// The number at the start; None when more digits hang on it, as in `0x10`, `12ab3` or `90-1`.
+fn hex_int(text: &str) -> Option<u64> {
+    let h = text.trim().strip_prefix("0x").or_else(|| text.trim().strip_prefix("0X"))?;
+    u64::from_str_radix(h, 16).ok()
+}
+
+/// The number at the start; None when more digits hang on it, as in `0x10`, `12ab3` or `90-1`, or hex as in `0xFF`.
 fn leading_number(text: &str) -> Option<f64> {
+    if re!(r"(?i)^\s*0x").is_match(text) {
+        return None;
+    }
     let m = re!(r"^\s*(-?\d+(?:\.\d+)?)([\w.]*(?:\s*[-+*/]\s*\d)?)").captures(text)?;
     if m[2].contains(|c: char| c.is_ascii_digit()) { None } else { m[1].parse().ok() }
 }
 
-/// `57600 Bits/s` is `57600`, `47.5 Cycles` is `47.5`, `n/a` is nothing.
+/// `57600 Bits/s` is `57600`, `47.5 Cycles` is `47.5`, `0xFF` is `255` and `0x00FF`, `n/a` is nothing.
 pub fn same_value(shown: &str, wanted: &str) -> bool {
     if norm(shown) == norm(wanted) {
         return true;
+    }
+    if let (Some(a), Some(b)) = (hex_int(shown).or_else(|| shown.trim().parse().ok()), hex_int(wanted).or_else(|| wanted.trim().parse().ok())) {
+        return a == b;
     }
     let Some(want) = re!(r"^\s*(-?\d+(?:\.\d+)?)\s*(\S*)\s*$").captures(wanted) else { return false };
     let Some(got) = leading_number(shown) else { return false };
@@ -478,22 +489,75 @@ pub fn feeds(request: &str) -> Option<bool> {
     Some(if up.starts_with("JPEG") { m.get(1).is_some() } else { m.iter().skip(2).any(|g| g.is_some()) })
 }
 
+/// Whether a DMA request name refers to a software-triggered (memory-to-memory) GPDMA channel.
+pub fn is_sw_dma(request: &str) -> bool {
+    ["software", "sw"].contains(&norm(request).as_str())
+}
+
+/// The GPDMA/LPDMA/HPDMA controller and channel number for a request in the saved `.ioc`, e.g. `("GPDMA1", "4")`.
+/// CubeMX omits `REQUEST_*CHn=DMA_REQUEST_SW` when at its default, leaving only `VP_<IP>_VS_<KIND>CHn.Mode=*REQUEST*`.
+pub fn gpdma_channel(ioc: &Ioc, request: &str) -> Option<(String, String)> {
+    let sw = is_sw_dma(request);
+    for (k, v) in &ioc.0 {
+        let Some(m) = re!(r"^([GLH]PDMA\d+)\.REQUEST_[GLH]PDMACH(\d+)$").captures(k) else { continue };
+        let fits = if sw { norm(v).ends_with("requestsw") } else { norm(v).ends_with(&norm(&format!("_REQUEST_{request}"))) };
+        if fits {
+            return Some((m[1].into(), m[2].into()));
+        }
+    }
+    if sw {
+        for (k, v) in &ioc.0 {
+            let Some(m) = re!(r"^VP_([GLH]PDMA\d+)_VS_([GLH]PDMA)CH(\d+)\.Mode$").captures(k) else { continue };
+            if v.contains("REQUEST") && ioc.get(&format!("{}.REQUEST_{}CH{}", &m[1], &m[2], &m[3])).is_none() {
+                return Some((m[1].into(), m[3].into()));
+            }
+        }
+    }
+    None
+}
+
 /// The settings of a GPDMA channel that a dma line stands for.
 pub fn gpdma_settings(step: &Step) -> Vec<(String, String)> {
     let up = step.target.to_uppercase();
-    let out = step.opt("direction").map_or(feeds(&up) == Some(true), |d| norm(d).starts_with("memorytop"));
+    let sw = is_sw_dma(&up);
+    let dir = match step.opt("direction") {
+        Some(d) if norm(d).starts_with("memorytom") => "Memory To Memory",
+        Some(d) if norm(d).starts_with("memorytop") => "Memory To Peripheral",
+        Some(d) if norm(d).starts_with("peripheraltom") => "Peripheral To Memory",
+        Some(d) => d,
+        None if sw => "Memory To Memory",
+        None if feeds(&up) == Some(true) => "Memory To Peripheral",
+        None => "Peripheral To Memory",
+    };
+    let has = |side: &str, what: &str| {
+        step.opts.iter().any(|(k, _)| {
+            let n = norm(k);
+            n.contains(side) && n.contains(what)
+        })
+    };
     let mut set: Vec<(String, String)> = vec![];
     let mut add = |key: &str, val: &str| set.push((key.into(), val.into()));
     if let Some(mode) = step.opt("mode") {
         add("Circular Mode", if norm(mode) == "circular" { "Enable" } else { "Disable" }); // first: it changes the page
+    } else if let Some(circ) = step.opt("circular mode") {
+        add("Circular Mode", circ);
     }
-    add("Direction", if out { "Memory To Peripheral" } else { "Peripheral To Memory" });
-    add(if out { "Source Address Increment After Transfer" } else { "Destination Address Increment After Transfer" }, "Enabled");
+    add("Direction", dir);
+    if (dir == "Memory To Peripheral" || dir == "Memory To Memory") && !has("source", "addressincrement") {
+        add("Source Address Increment After Transfer", "Enabled");
+    }
+    if (dir == "Peripheral To Memory" || dir == "Memory To Memory") && !has("destination", "addressincrement") {
+        add("Destination Address Increment After Transfer", "Enabled");
+    }
     if let Some(size) = step.opt("data width").or(re!(r"^(ADC|DAC|TIM)").is_match(&up).then_some("Half Word")) {
-        add("Source Data Setting > Data Width", size);
-        add("Destination Data Setting > Data Width", size);
+        if !has("source", "datawidth") {
+            add("Source Data Setting > Data Width", size);
+        }
+        if !has("destination", "datawidth") {
+            add("Destination Data Setting > Data Width", size);
+        }
     }
-    for (key, val) in step.opts.iter().filter(|(k, _)| !["mode", "direction", "datawidth", "context"].contains(&norm(k).as_str())) {
+    for (key, val) in step.opts.iter().filter(|(k, _)| !["mode", "circularmode", "direction", "datawidth", "context"].contains(&norm(k).as_str())) {
         add(key, val);
     }
     set
@@ -542,7 +606,7 @@ pub fn not_in_file(ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> String 
                 return format!("the interrupt {} does not have priority {p} in the saved file", q(name));
             }
         }
-        "dma" if !ioc.0.iter().any(|(k, v)| k.starts_with("Dma.") && norm(&format!("{k}{v}")).contains(&norm(name)) || k.contains("DMA1.REQUEST_") && norm(v).ends_with(&norm(&format!("_REQUEST_{name}")))) => return format!("there is no DMA request {name} in the saved file"),
+        "dma" if !ioc.0.iter().any(|(k, v)| k.starts_with("Dma.") && norm(&format!("{k}{v}")).contains(&norm(name))) && gpdma_channel(ioc, name).is_none() => return format!("there is no DMA request {name} in the saved file"),
         "new" => {
             // the file names the very part; an old one only the kind, such as STM32F429ZITx
             let (up, cpn, kind) = (name.to_uppercase(), ioc.text("Mcu.CPN").to_uppercase(), ioc.text("Mcu.UserName"));
@@ -589,7 +653,7 @@ pub fn ioc_lines(ioc: &Ioc, steps: &[Step]) -> Vec<String> {
             "pin" => starts.extend([".", "-", "("].map(|c| format!("{}{c}", s.name().to_uppercase()))),
             "set" if up != "RCC" => starts.extend([format!("{up}."), format!("VP_{up}_")]),
             "task" | "queue" => starts.push("FREERTOS.".into()),
-            "dma" => starts.extend(["Dma.", "GPDMA1."].map(String::from)),
+            "dma" => starts.extend(["Dma.", "GPDMA", "LPDMA", "HPDMA"].map(String::from)),
             _ => {}
         }
     }
@@ -605,8 +669,14 @@ pub fn ioc_lines(ioc: &Ioc, steps: &[Step]) -> Vec<String> {
         let on: Vec<&str> = v.split(',').filter(|x| mine.contains(x.split(':').next().unwrap_or(""))).collect();
         format!("{k}={}", on.join(","))
     });
+    let has_clock = steps.iter().any(|s| s.kind == "clock");
     let lines = ioc.0.iter().filter(|(k, v)| {
-        !noise.is_match(k) && (heads.contains(k) || starts.iter().any(|s| k.starts_with(s.as_str())) || k.ends_with(".Signal") && on_pin(v) || re!(r"^NVIC\d?\..*_IRQn").is_match(k) && v.starts_with("true"))
+        !noise.is_match(k)
+            && (heads.contains(k)
+                || has_clock && k.starts_with("RCC.") && re!(r"(?i)clockselection(?:virtual)?$").is_match(k)
+                || starts.iter().any(|s| k.starts_with(s.as_str()))
+                || k.ends_with(".Signal") && on_pin(v)
+                || re!(r"^NVIC\d?\..*_IRQn").is_match(k) && v.starts_with("true"))
     });
     sides.chain(lines.map(|(k, v)| format!("{k}={v}"))).collect()
 }
@@ -772,5 +842,33 @@ mod tests {
     fn java_properties_are_read_as_java_does() {
         let ioc = Ioc::parse("a\\ b=1\\\n   2\n ! no\nk\\:x : v\\u0041\\\\\nempty=\n");
         assert_eq!(ioc.0, [("a b", "12"), ("k:x", "vA\\"), ("empty", "")].map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+
+    #[test]
+    fn hex_values_are_not_mistaken_for_zero() {
+        assert!(!same_value("0xFFFF", "0") && !same_value("0xFF", "0") && !same_value("0xAB", "0") && !same_value("0XFF", "0"));
+        assert!(same_value("0x0", "0") && same_value("0x0000", "0") && same_value("0xFFFF", "65535") && same_value("65535", "0xFFFF") && same_value("0x00FF", "0xFF"));
+        assert!(!same_value("0xFFFFFFFFFFFFFFFF", "0xFFFFFFFFFFFFFFFE") && !same_value("0xFF + 1", "0"));
+    }
+
+    #[test]
+    fn gpdma_settings_keep_memory_to_memory_and_overrides_and_software_channels() {
+        let m2m = gpdma_settings(&one("dma SoftWare; Priority=Low Priority, High Weight"));
+        assert!(m2m.contains(&("Direction".into(), "Memory To Memory".into())), "{m2m:?}");
+        assert!(m2m.contains(&("Source Address Increment After Transfer".into(), "Enabled".into())) && m2m.contains(&("Destination Address Increment After Transfer".into(), "Enabled".into())), "{m2m:?}");
+        let explicit = gpdma_settings(&one("dma USART2_RX; Direction=Memory To Memory; Destination Address Increment After Transfer=Disabled"));
+        assert!(explicit.contains(&("Direction".into(), "Memory To Memory".into())), "{explicit:?}");
+        assert_eq!(explicit.iter().filter(|(k, _)| k.contains("Destination Address Increment")).count(), 1, "{explicit:?}");
+        assert!(explicit.contains(&("Destination Address Increment After Transfer".into(), "Disabled".into())), "{explicit:?}");
+        let adc = gpdma_settings(&one("dma ADC1; Source Data Setting > Data Width=Word; Destination Data Setting > Data Width=Half Word"));
+        assert_eq!(adc.iter().filter(|(k, _)| k.contains("Source Data Setting")).count(), 1, "{adc:?}");
+        assert!(adc.contains(&("Source Data Setting > Data Width".into(), "Word".into())), "{adc:?}");
+        // SW GPDMA channel omits REQUEST_GPDMACH0 in CubeMX .ioc files, and GPDMA2/LPDMA1/HPDMA1 use their own names
+        let sw_ioc = Ioc::parse("Mcu.IP0=GPDMA1\nVP_GPDMA1_VS_GPDMACH0.Mode=SIMPLEREQUEST_GPDMACH0\nGPDMA1.REQUEST_GPDMACH1=GPDMA1_REQUEST_USART1_TX\nGPDMA2.REQUEST_GPDMACH0=GPDMA2_REQUEST_SPI1_TX\nLPDMA1.REQUEST_LPDMACH0=LPDMA1_REQUEST_I2C3_RX\nHPDMA1.REQUEST_HPDMACH2=HPDMA1_REQUEST_USART2_RX\n");
+        for good in ["dma SoftWare", "dma SW", "dma USART1_TX", "dma SPI1_TX", "dma I2C3_RX", "dma USART2_RX"] {
+            assert_eq!(not_in_file(&sw_ioc, &one(good), &[]), "", "{good}");
+        }
+        let no_sw_ioc = Ioc::parse("Mcu.IP0=GPDMA1\nVP_GPDMA1_VS_GPDMACH0.Mode=SIMPLEREQUEST_GPDMACH0\nGPDMA1.REQUEST_GPDMACH0=GPDMA1_REQUEST_USART1_TX\n");
+        assert_ne!(not_in_file(&no_sw_ioc, &one("dma SoftWare"), &[]), "");
     }
 }

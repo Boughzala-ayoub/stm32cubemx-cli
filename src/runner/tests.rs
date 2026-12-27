@@ -28,6 +28,7 @@ const SETTINGS: &[Setting] = &[
     ("ADC1", "Event Selection TRGO", Param, "Reset", None),
     ("ADC1", "Event Selection TRGO2", Param, "Reset", None),
     ("ADC1", "A > Ratio", Param, "1", None),
+    ("ADC1", "A > Ratio Delay", Param, "1", None),
     ("ADC1", "B > Ratio", Param, "1", None),
     ("ADC1", "Rank 1", Param, "1", None),
     ("ADC1", "Rank 1 > Sampling Time", Param, "3", None),
@@ -57,6 +58,7 @@ const SETTINGS: &[Setting] = &[
     ("GPDMA1", "CH0 > Request", Param, "SoftWare", None),
     ("GPDMA1", "CH0 > Circular Mode", Param, "Disable", None),
     ("GPDMA1", "CH0 > Direction", Param, "Peripheral To Memory", None),
+    ("GPDMA1", "CH0 > Source Address Increment After Transfer", Param, "Disabled", None),
     ("GPDMA1", "CH0 > Destination Address Increment After Transfer", Param, "Disabled", None),
     ("GPDMA1", "CH1 > Request", Param, "SoftWare", None),
     ("GPDMA1", "CH1 > Direction", Param, "Peripheral To Memory", None),
@@ -222,7 +224,9 @@ impl Fake {
             } else if s.1.starts_with("Rank ") {
                 out.push((s.1.split_once(" > ").map_or("Rank", |r| r.1), Some(s.1)));
             } else if let Some((section, name)) = s.1.split_once(" > ") {
-                out.push((section, None));
+                if !out.contains(&(section, None)) {
+                    out.push((section, None));
+                }
                 out.extend((!self.folded.contains(&section)).then_some((name, Some(s.1))));
             } else {
                 out.push((s.1, Some(s.1)));
@@ -276,6 +280,12 @@ impl Fake {
                 let y = 320 + 45 * i as i32;
                 let on = clock("mux", "HSI") == *src;
                 out.extend([el("label", src, "", [600, y, 40, 16]), El { checked_state: on.to_string(), ..el("radio button", "", "", [650, y + 5, 16, 16]) }]);
+            }
+            out.push(el("label", "LPTIM1 Clock Mux", "", [1370, 565, 110, 16]));
+            for (i, src) in ["MSIK", "LSE"].iter().enumerate() {
+                let y = 585 + 25 * i as i32;
+                let on = clock("lptim1_mux", "MSIK") == *src;
+                out.extend([el("label", src, "", [1380, y, 40, 16]), El { checked_state: on.to_string(), ..el("radio button", "", "", [1425, y + 4, 16, 16]) }]);
             }
             for (i, (name, role, value)) in [("SYSCLK (MHz)", "text", clock("hz", "16")), ("AHB Prescaler", "combo box", "/ 1".into()), ("HCLK (MHz)", "text", clock("hz", "16"))].into_iter().enumerate() {
                 let x = 800 + 100 * i as i32;
@@ -400,10 +410,15 @@ impl Fake {
             "spin box" => (self.focus, self.typed) = (e.col_header, e.value),
             "radio button" if self.dialog().is_some() => self.typed = e.name,
             "radio button" => {
-                let src = if e.rect.y < 350 { "HSI" } else { "PLLCLK" };
-                self.old_clock = self.old_clock.saturating_sub(self.set.contains_key("mux") as u32);
-                self.dead_clock &= self.set.get("mux").is_some_and(|m| m == src);
-                self.set.insert("mux".into(), src.into());
+                if e.rect.x > 1000 {
+                    let src = if e.rect.y < 600 { "MSIK" } else { "LSE" };
+                    self.set.insert("lptim1_mux".into(), src.into());
+                } else {
+                    let src = if e.rect.y < 350 { "HSI" } else { "PLLCLK" };
+                    self.old_clock = self.old_clock.saturating_sub(self.set.contains_key("mux") as u32);
+                    self.dead_clock &= self.set.get("mux").is_some_and(|m| m == src);
+                    self.set.insert("mux".into(), src.into());
+                }
             }
             "check box" => {
                 let on = self.get(&self.page, &e.col_header) != "true";
@@ -1921,4 +1936,42 @@ fn an_old_clock_in_the_file_is_counted_again() {
     w.old_clock = 1000;
     let v = send(&mut w, &mut s, &plan("b"));
     assert!(v["status"] == "applied" && s.reopened && v["doubts"].to_string().contains("APB1 is 80 MHz in the saved file"), "{v:#}");
+}
+
+#[test]
+fn ambiguous_rows_in_a_section_and_unknown_clock_options_fail_instead_of_guessing() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { ranks: 2, ..Fake::new() }, Session::default());
+    // Unknown clock option (typo) must fail instead of returning applied
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\nclock hcl=84");
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("Unknown clock option"), "{v:#}");
+    // Peripheral clock mux works and sets its radio button
+    let v = send(&mut w, &mut s, "clock lptim1=LSE");
+    assert!(v["status"] == "applied" && w.set.get("lptim1_mux").map(String::as_str) == Some("LSE"), "{v:#}");
+    // Ambiguous partial name inside a section must fail instead of silently picking the first row
+    let v = send(&mut w, &mut s, "ADC1: A > Rat=5");
+    assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("fits several rows in 'A'"), "{v:#}");
+    assert_eq!(w.get("ADC1", "A > Ratio"), "1");
+    // Exact name inside the same section still succeeds
+    let v = send(&mut w, &mut s, "ADC1: A > Ratio=5");
+    assert!(v["status"] == "applied" && w.get("ADC1", "A > Ratio") == "5", "{v:#}");
+    // Software GPDMA must set Direction=Memory To Memory and both increments
+    let (mut w, mut s) = (Fake { chip: Some(small_chip()), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\ndma SW");
+    assert_eq!(w.get("GPDMA1", "CH0 > Direction"), "Memory To Memory", "{v:#}");
+    assert_eq!(w.get("GPDMA1", "CH0 > Request"), "SoftWare", "{v:#}");
+    assert_eq!(w.get("GPDMA1", "CH0 > Source Address Increment After Transfer"), "Enabled", "{v:#}");
+    assert_eq!(w.get("GPDMA1", "CH0 > Destination Address Increment After Transfer"), "Enabled", "{v:#}");
+    assert!(!v["steps"].to_string().contains("Peripheral To Memory assumed"), "{v:#}");
+    // Clock mux name matching across shared and single muxes
+    let muxes = ["System Clock Mux", "PLL1 Source Mux", "LPTIM1 Clock Mux", "LPTIM3,4 Clock Mux", "ADC,DAC Clock Mux", "DAC Clock Mux", "SDMMC1,2 Clock Mux", "CLK48 Clock Mux", "USART1 Clock Mux", "ADF1 Clock Mux", "OCTOSPI Clock Mux"];
+    assert_eq!(match_clock_mux(&muxes, "lptim1").as_deref(), Ok("LPTIM1 Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "lptim4").as_deref(), Ok("LPTIM3,4 Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "adc").as_deref(), Ok("ADC,DAC Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "dac").as_deref(), Ok("DAC Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "sdmmc2").as_deref(), Ok("SDMMC1,2 Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "ck48").as_deref(), Ok("CLK48 Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "adf").as_deref(), Ok("ADF1 Clock Mux"));
+    assert_eq!(match_clock_mux(&muxes, "octospi1").as_deref(), Ok("OCTOSPI Clock Mux"));
+    assert!(match_clock_mux(&muxes, "hcl").unwrap_err().contains("Unknown clock option"));
 }
