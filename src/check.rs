@@ -48,6 +48,12 @@ pub struct Names {
     sections: Vec<Section>,
     /// The modes with a signal: the file always has a line for each one that is on.
     wired: BTreeSet<String>,
+    /// Leaf modes that raise each semaphore, e.g. `"Semaphore_SMC_Reset$IpInstance"` -> `["Reset Mode"]`.
+    semaphores: BTreeMap<String, Vec<String>>,
+    /// Semaphores that can also be raised by a RefParameter PossibleValue (not just a Mode).
+    param_semaphores: BTreeSet<String>,
+    /// Signal suffix -> IOMode from `<RefSignal Name="..." IOMode="..."/>`.
+    signals: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,8 +74,8 @@ impl Names {
     pub fn parse(xml: &str) -> Names {
         let xml = crate::re!(r"(?s)<!--.*?-->").replace_all(xml, "");
         let mut n = Names::default();
-        // the Mode elements that are open: where its field is, its names, and whether it has choices of its own
-        let mut open: Vec<(usize, String, String, bool)> = vec![];
+        // the Mode elements that are open: where its field is, its names, whether it has choices of its own, and its semaphores
+        let mut open: Vec<(usize, String, String, bool, Vec<String>)> = vec![];
         let mut in_param = false;
         let mut in_mode: Vec<usize> = vec![]; // a RefMode only names its parameters: its section, and a heading in it
         for tag in xml.split('<') {
@@ -78,6 +84,13 @@ impl Names {
             let ends = tag.trim_end().ends_with("/>");
             let get = |of: &BTreeMap<&str, String>, key: &str| of.get(key).cloned().unwrap_or_default();
             match word {
+                "RefSignal" => {
+                    let a = attributes(tag);
+                    let (name, io) = (get(&a, "Name"), get(&a, "IOMode"));
+                    if !name.is_empty() && !io.is_empty() {
+                        n.signals.insert(name, io);
+                    }
+                }
                 "RefParameter" => {
                     let a = attributes(tag);
                     let hidden = a.get("Visible").is_some_and(|v| v == "false") || a.get("DefaultValue").is_some_and(|d| d == "null");
@@ -99,6 +112,9 @@ impl Names {
                 }
                 "PossibleValue" if in_param => {
                     let a = attributes(tag);
+                    if let Some(sem) = a.get("Semaphore").filter(|s| !s.is_empty()) {
+                        n.param_semaphores.insert(sem.clone());
+                    }
                     if let Some(p) = n.params.last_mut() {
                         p.choices.push((get(&a, if a.contains_key("Comment") { "Comment" } else { "Value" }), get(&a, "Value")));
                     }
@@ -128,12 +144,18 @@ impl Names {
                         above.3 = true;
                     }
                     n.fields.push(Field { label: label.clone(), choices: vec![], under: open.iter().map(|(_, above, ..)| above.clone()).collect() });
-                    open.push((n.fields.len() - 1, label, name, false));
+                    open.push((n.fields.len() - 1, label, name, false, vec![]));
                     if ends {
                         n.close(&mut open);
                     }
                 }
-                "Signal" => n.wired.extend(open.iter().map(|(_, _, name, _)| name.clone())),
+                "Semaphore" if !open.is_empty() && !in_param => {
+                    let sem = tag.split_once('>').map_or("", |(_, text)| text.trim());
+                    if !sem.is_empty() {
+                        open.last_mut().unwrap().4.push(sem.into());
+                    }
+                }
+                "Signal" => n.wired.extend(open.iter().map(|(_, _, name, ..)| name.clone())),
                 _ if tag.starts_with("/Mode>") => n.close(&mut open),
                 _ if tag.starts_with("/RefMode>") => in_mode.clear(),
                 _ if tag.starts_with("/RefParameter>") => in_param = false,
@@ -144,9 +166,15 @@ impl Names {
         n
     }
 
-    fn close(&mut self, open: &mut Vec<(usize, String, String, bool)>) {
-        let Some((at, label, name, has_choices)) = open.pop() else { return };
+    fn close(&mut self, open: &mut Vec<(usize, String, String, bool, Vec<String>)>) {
+        let Some((at, label, name, has_choices, sems)) = open.pop() else { return };
         if !has_choices {
+            for sem in open.iter().flat_map(|(_, _, _, _, s)| s.iter()).chain(sems.iter()) {
+                let list = self.semaphores.entry(sem.clone()).or_default();
+                if !list.contains(&name) {
+                    list.push(name.clone());
+                }
+            }
             self.fields[open.last().map_or(at, |above| above.0)].choices.push((label, name));
         }
     }
@@ -183,9 +211,14 @@ impl Names {
     /// The defaults that can be in force. More than one when the file does not show which condition holds.
     /// `deep` ends the search when conditions point at each other.
     fn defaults(&self, ioc: &Ioc, ip: &str, key: &str, deep: u8) -> Vec<&str> {
+        let on = modes_on(ioc, ip);
+        self.defaults_on(ioc, ip, key, deep, &on)
+    }
+
+    fn defaults_on(&self, ioc: &Ioc, ip: &str, key: &str, deep: u8, on: &BTreeSet<&str>) -> Vec<&str> {
         let mut out = vec![];
         for p in self.params.iter().filter(|p| p.key == key && !p.label.is_empty()) {
-            let sure = holds(&p.when, &|a| self.fact(ioc, ip, key, a, deep));
+            let sure = holds(&p.when, &|a| self.fact_on(ioc, ip, key, a, deep, on));
             if sure != Some(false) && !out.contains(&p.default.as_str()) {
                 out.push(&p.default);
             }
@@ -197,14 +230,14 @@ impl Names {
     }
 
     /// One statement in a condition of ST about the parameter `key`.
-    fn fact(&self, ioc: &Ioc, ip: &str, key: &str, said: &str, deep: u8) -> Option<bool> {
+    fn fact_on(&self, ioc: &Ioc, ip: &str, key: &str, said: &str, deep: u8, on: &BTreeSet<&str>) -> Option<bool> {
         let number = ip.trim_start_matches(|c: char| !c.is_ascii_digit());
         if let Some(m) = crate::re!(r"^([$\w]+)\s*(=|>|<)\s*([$\w]+)$").captures(said) {
             let now = match &m[1] {
                 "$IpNumber" | "$Index" => number,
                 "$IpInstance" => ip,
                 other if other == key => return None,
-                other => ioc.get(&format!("{ip}.{other}")).or_else(|| match self.defaults(ioc, ip, other, deep.checked_sub(1)?)[..] {
+                other => ioc.get(&format!("{ip}.{other}")).or_else(|| match self.defaults_on(ioc, ip, other, deep.checked_sub(1)?, on)[..] {
                     [one] if !one.starts_with('=') => Some(one),
                     _ => None,
                 })?,
@@ -221,6 +254,15 @@ impl Names {
         if let Some(channel) = said.strip_prefix("SEM_REQ_SW_").and_then(|s| s.rsplit_once("CH")) {
             let kind = ip.trim_end_matches(|c: char| c.is_ascii_digit());
             return Some(ioc.get(&format!("{ip}.REQUEST_{kind}CH{}", channel.1)).is_none_or(|r| r.ends_with("_SW")));
+        }
+        // a semaphore raised by modes of this peripheral
+        if let Some(modes) = self.semaphores.get(said).filter(|m| !m.is_empty()) {
+            if modes.iter().any(|m| on.contains(m.as_str())) {
+                return Some(true);
+            }
+            if !self.param_semaphores.contains(said) && modes.iter().all(|m| self.wired.contains(m)) {
+                return Some(false);
+            }
         }
         (said.starts_with("TRACEREMB") && !has(ioc, "GUI_INTERFACE")).then_some(false) // only that one says so
     }
@@ -404,7 +446,8 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
     let parts: Vec<&Section> = names.sections.iter().filter(|s| above.contains(&norm(&s.label))).collect();
     let below = |p: &Param| above.iter().all(|a| p.under.iter().any(|u| norm(u) == *a) || parts.iter().any(|s| norm(&s.label) == *a && s.keys.iter().any(|(k, _)| *k == p.key)));
     let in_file = |key: &str, end: &dyn Fn(&str) -> bool| -> Vec<&str> { ioc.0.iter().filter(|(k, _)| k.strip_prefix(ip).and_then(|k| k.strip_prefix('.')?.strip_prefix(key)).is_some_and(end)).map(|(_, v)| v.as_str()).collect() };
-    let possible = |p: &Param| holds(&p.when, &|a| names.fact(ioc, ip, &p.key, a, 2)) != Some(false) || !in_file(&p.key, &|end| end.is_empty() || end.starts_with('-')).is_empty();
+    let on = modes_on(ioc, ip);
+    let possible = |p: &Param| holds(&p.when, &|a| names.fact_on(ioc, ip, &p.key, a, 2, &on)) != Some(false) || !in_file(&p.key, &|end| end.is_empty() || end.starts_with('-')).is_empty();
     let n = norm(name);
     let bare = |t: &str| norm(t.split('(').next().unwrap_or("")); // as in Runner::param
     let tests: [&dyn Fn(&str) -> bool; 4] = [&|t| norm(t) == n, &|t| bare(t) == n, &|t| norm(t).starts_with(&n), &|t| norm(t).contains(&n)];
@@ -417,7 +460,6 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
         })
     };
     // a default counts only for a channel or a rank that is there
-    let on = modes_on(ioc, ip);
     let is_there = match &rank {
         Some(ends) => !ends.is_empty(),
         // the tab of a GPDMA channel (may only have VP_*_VS_*CHn.Mode when all parameters are at ST's default)
@@ -429,7 +471,7 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
     };
     // a mode can allow other values only than the default, such as 'Indirect' for an input that takes the pin of the next one
     let defaults = |k: &str| -> Vec<&str> {
-        let plain = names.defaults(ioc, ip, k, 2);
+        let plain = names.defaults_on(ioc, ip, k, 2, &on);
         let modes = names.sections.iter().filter(|s| on.contains(s.mode.as_str()) && (parts.is_empty() || parts.iter().any(|p| p.mode == s.mode)));
         let own: Vec<&Vec<String>> = modes.flat_map(|s| &s.keys).filter(|(key, _)| key == k).map(|(_, only)| only).collect();
         let fits = |only: &Vec<String>| only.is_empty() || plain.iter().any(|d| only.iter().any(|o| o == d));
@@ -450,7 +492,7 @@ fn amount(text: &str) -> Option<f64> {
 }
 
 /// An option of a pin, by the column of the GPIO table.
-fn of_pin(ioc: &Ioc, names: Option<&Names>, pin: &str, key: &str, val: &str) -> Verdict {
+fn of_pin(ioc: &Ioc, dict: &Dictionary, pin: &str, key: &str, val: &str) -> Verdict {
     let (col, val) = gpio_words(key, val);
     if col == "User Label" {
         return Verdict::Saved; // not_in_file has looked at it
@@ -466,9 +508,34 @@ fn of_pin(ioc: &Ioc, names: Option<&Names>, pin: &str, key: &str, val: &str) -> 
     let kind = if signal.contains("GPXTI") || signal.starts_with("GPIO_EXTI") { "GPIO_ModeDefaultEXTI" } else { "GPIO_ModeDefaultOutputPP" };
     // ST has more versions, for the pins of peripherals
     let own = |p: &&Param| !(signal.starts_with("GP") && (p.key.contains("GPIO_Mode") && p.key != kind || ["GPIO_PuPdOD", "GPIO_Pu", "GPIO_Speed_High_Default"].contains(&p.key.as_str())));
-    let Some(names) = names else { return Verdict::Open };
-    let hits: Vec<&Param> = names.params.iter().filter(|p| !p.label.is_empty() && norm(&p.label) == norm(&col)).filter(own).collect();
-    weigh(&hits, &val, &what, true, &|k| Some(pin_line(ioc, pin, k)).filter(|v| !v.is_empty()).into_iter().collect(), &|k| names.defaults(ioc, "GPIO", k, 2))
+    let Some((names, _)) = dict.of("GPIO") else { return Verdict::Open };
+    let mut hits: Vec<&Param> = names.params.iter().filter(|p| !p.label.is_empty() && norm(&p.label) == norm(&col)).filter(own).collect();
+    // Only narrow by RefSignal IOMode when the .ioc omits the parameter (to identify ST's default without hiding explicit lines).
+    let absent = hits.iter().all(|p| pin_line(ioc, pin, &p.key).is_empty());
+    let io_sections: Vec<&Section> = if !absent || signal.starts_with("GP") {
+        vec![]
+    } else {
+        let clean = signal.strip_prefix("S_").unwrap_or(signal);
+        let io = clean.split_once('_').and_then(|(ip, sig)| dict.of(ip).and_then(|(n, _)| n.signals.get(sig).cloned()));
+        io.map(|m| m.split(',').map(str::trim).flat_map(|mode| names.sections.iter().filter(move |s| s.mode == mode)).collect()).unwrap_or_default()
+    };
+    if !io_sections.is_empty() {
+        let matched: Vec<&Param> = hits.iter().copied().filter(|p| io_sections.iter().any(|s| s.keys.iter().any(|(k, _)| k == &p.key))).collect();
+        if !matched.is_empty() {
+            hits = matched;
+        }
+    }
+    let defaults = |k: &str| -> Vec<&str> {
+        let plain = names.defaults(ioc, "GPIO", k, 2);
+        if io_sections.is_empty() {
+            return plain;
+        }
+        let own: Vec<&Vec<String>> = io_sections.iter().flat_map(|s| &s.keys).filter(|(key, _)| key == k).map(|(_, only)| only).collect();
+        let fits = |only: &Vec<String>| only.is_empty() || plain.iter().any(|d| only.iter().any(|o| o == d));
+        let other: Vec<&str> = own.iter().filter(|o| !fits(o)).flat_map(|o| o.iter().map(String::as_str)).collect();
+        if own.is_empty() || own.iter().any(|o| fits(o)) { [plain, other].concat() } else { other }
+    };
+    weigh(&hits, &val, &what, true, &|k| Some(pin_line(ioc, pin, k)).filter(|v| !v.is_empty()).into_iter().collect(), &defaults)
 }
 
 /// An option of a DMA request on a chip with DMA streams or channels: the file always has them all.
@@ -602,7 +669,7 @@ impl<'a> Dictionary<'a> {
                     let was = step.learned.iter().find(|l| now != Verdict::Saved && (&l.key, &l.val) == (key, val));
                     was.map(|l| self.setting(ioc, &step.target, &l.was_key, &l.was_val)).filter(|v| *v == Verdict::Saved).unwrap_or(now)
                 }
-                "pin" => of_pin(ioc, self.of("GPIO").map(|(n, _)| n).as_deref(), &step.name().to_uppercase(), key, val),
+                "pin" => of_pin(ioc, self, &step.name().to_uppercase(), key, val),
                 "task" | "queue" => of_rtos(ioc, step, key, val),
                 "clock" => of_clock(ioc, key, val),
                 "new" if norm(key) == "trustzone" => match ioc.text("Mcu.ContextProject") {
@@ -1425,6 +1492,45 @@ mod tests {
         // Peripheral clock muxes
         assert_eq!(say("clock lptim1=LSE; usart1=HSI; adf1=MSIK"), Verdict::Saved);
         assert!(matches!(say("clock lptim1=HSI"), Verdict::Differs(w) if w.contains("LSE")));
+    }
+
+    #[test]
+    fn mode_semaphores_and_peripheral_pin_iomodes_are_verified() {
+        let tim_xml = r#"<IP>
+            <RefSignal Name="CH1" IOMode="AlternateFunctionPushPull"/>
+            <RefSignal Name="BKIN2" IOMode="AlternateFunctionOpenDrain"/>
+            <RefParameter Name="Break2State" Comment="BRK2 State" DefaultValue="TIM_BREAK2_DISABLE" Type="list">
+                <Condition Expression="Semaphore_output_Channel$IpInstance &amp; !Semaphore_Activate_Break_Input2$IpInstance"/>
+                <PossibleValue Comment="Disable" Value="TIM_BREAK2_DISABLE"/><PossibleValue Comment="Enable" Value="TIM_BREAK2_ENABLE"/>
+            </RefParameter>
+            <RefParameter Name="Break2State" Comment="BRK2 State" DefaultValue="TIM_BREAK2_ENABLE" Type="list">
+                <Condition Expression="Semaphore_output_Channel$IpInstance &amp; Semaphore_Activate_Break_Input2$IpInstance"/>
+                <PossibleValue Comment="Disable" Value="TIM_BREAK2_DISABLE"/><PossibleValue Comment="Enable" Value="TIM_BREAK2_ENABLE"/>
+            </RefParameter>
+            <Mode Name="Channel1"><Mode Name="PWM Generation1 CH1"><Semaphore>Semaphore_output_Channel$IpInstance</Semaphore><Signal Name="CH1"/></Mode></Mode>
+            <Mode Name="Activate Break Input 2"><Mode Name="Activate-Break-Input-2"><Semaphore>Semaphore_Activate_Break_Input2$IpInstance</Semaphore><Signal Name="BKIN2"/></Mode></Mode>
+        </IP>"#;
+        let gpio_xml = r#"<IP>
+            <RefParameter Name="GPIO_PuPd" Comment="GPIO Pull-up/Pull-down" DefaultValue="GPIO_NOPULL" Type="list">
+                <PossibleValue Comment="No pull-up and no pull-down" Value="GPIO_NOPULL"/><PossibleValue Comment="Pull-up" Value="GPIO_PULLUP"/>
+            </RefParameter>
+            <RefParameter Name="GPIO_PuPdOD" Comment="GPIO Pull-up/Pull-down" DefaultValue="GPIO_PULLUP" Type="list">
+                <PossibleValue Comment="No pull-up and no pull-down" Value="GPIO_NOPULL"/><PossibleValue Comment="Pull-up" Value="GPIO_PULLUP"/>
+            </RefParameter>
+            <RefMode Name="AlternateFunctionPushPull"><Parameter Name="GPIO_PuPd"/></RefMode>
+            <RefMode Name="AlternateFunctionOpenDrain"><Parameter Name="GPIO_PuPdOD"/></RefMode>
+        </IP>"#;
+        let read = |f: &str| Some(Rc::new(Names::parse(if f == "tim" { tim_xml } else { gpio_xml })));
+        let names = Dictionary { ips: vec![("TIM1".into(), "tim".into()), ("GPIO".into(), "gpio".into())], read: &read };
+        let ioc = Ioc::parse("Mcu.IP0=TIM1\nPE9.Signal=S_TIM1_CH1\nPE9.Mode=PWM Generation1 CH1\nPA0.Signal=TIM1_BKIN2\n");
+        let say = |line: &str| compare(&ioc, &parse_plan(line).unwrap(), &[], &names).remove(0).1;
+        assert_eq!(say("TIM1: BRK2 State=Disable"), Verdict::Saved);
+        assert!(matches!(say("TIM1: BRK2 State=Enable"), Verdict::Differs(_)));
+        assert_eq!(say("pin PE9; GPIO Pull-up/Pull-down=No pull-up and no pull-down"), Verdict::Saved);
+        assert!(matches!(say("pin PE9; GPIO Pull-up/Pull-down=Pull-up"), Verdict::Differs(_)));
+        // Open-drain signal BKIN2 defaults to Pull-up, not No pull-up
+        assert_eq!(say("pin PA0; GPIO Pull-up/Pull-down=Pull-up"), Verdict::Saved);
+        assert!(matches!(say("pin PA0; GPIO Pull-up/Pull-down=No pull-up and no pull-down"), Verdict::Differs(_)));
     }
 
     /// ST's own board projects, turned back into plan lines: none of them may be called wrong, and no other choice right.
