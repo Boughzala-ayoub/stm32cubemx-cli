@@ -2031,3 +2031,29 @@ fn cropped_picture_maps_window_coordinates_accurately() {
     assert_eq!(crop.at(120, 53), [0, 0, 0]);
     assert_eq!(chip_box(&crop, [100, 50, 120, 60], false), Some([105, 53, 106, 54]));
 }
+
+/// On STM32U5G9/U5A5, the radio button of the previous System Clock Mux input (HSE) sits at dy=+1 below the PLLCLK
+/// label, while PLLCLK's own radio button sits at dy=+26. mux_radio must pick PLLCLK's own radio, not HSE's.
+#[test]
+fn mux_radio_ignores_previous_row_radio_at_dy_one() {
+    let mut w = Fake { tab: "Clock Configuration".into(), ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    let head = el("label", "System Clock Mux", "", [625, 421, 218, 20]);
+    let mut hse_rad = El { checked_state: "false".into(), ..el("radio button", "", "", [677, 517, 16, 22]) };
+    hse_rad.states.clear(); // disabled HSE radio at cy=528 (dy=+1 from PLLCLK label cy=527)
+    let pll_rad = El { checked_state: "false".into(), ..el("radio button", "", "", [677, 542, 16, 22]) }; // cy=553 (dy=+26)
+    let snap = Snap {
+        ok: true,
+        elements: vec![
+            head.clone(),
+            el("label", "HSE", "", [648, 494, 40, 20]),
+            el("label", "PLLCLK", "", [638, 517, 50, 20]),
+            hse_rad,
+            pll_rad.clone(),
+        ],
+        ..Default::default()
+    };
+    r.seen.push((String::new(), false, r.w.now(), Rc::new(snap)));
+    let picked = r.mux_radio(&head, "PLLCLK").ok().flatten();
+    assert_eq!(picked, Some(pll_rad));
+}
