@@ -305,6 +305,7 @@ public final class MxHelper {
                 srv.createContext("/unfold", MxHelper::handleUnfold);
                 srv.createContext("/refresh", MxHelper::handleRefresh);
                 srv.createContext("/type", MxHelper::handleType);
+                srv.createContext("/paste", MxHelper::handlePaste);
                 srv.createContext("/keys", MxHelper::handleKeys);
                 srv.createContext("/shot", MxHelper::handleShot);
                 srv.createContext("/sign", MxHelper::handleSign);
@@ -401,7 +402,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.8\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.9\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -775,6 +776,18 @@ public final class MxHelper {
         });
     }
 
+    /** Replace the whole text of the focused text field in one edit, without touching the system clipboard. */
+    private static void handlePaste(HttpExchange ex) throws IOException {
+        act(ex, true, q -> {
+            Component c = keyTarget();
+            if (!(c instanceof JTextComponent)) return "no text field has focus";
+            JTextComponent tc = (JTextComponent) c;
+            tc.selectAll();
+            tc.replaceSelection(q.getOrDefault("text", ""));
+            return "";
+        });
+    }
+
     /** One key with its helpers held, such as ctrl+l. */
     private static void handleKeys(HttpExchange ex) throws IOException {
         act(ex, true, q -> {
@@ -939,15 +952,24 @@ public final class MxHelper {
             SwingUtilities.invokeAndWait(() -> {
                 Window w = keyWindow();
                 Rectangle b = w == null ? null : screenBounds(w);
-                if (b == null) return;
-                BufferedImage img = new BufferedImage(b.width, b.height, BufferedImage.TYPE_INT_RGB);
+                if (b == null || b.width <= 0 || b.height <= 0) return;
+                int cx = Math.max(0, parseInt(q.get("x"), 0));
+                int cy = Math.max(0, parseInt(q.get("y"), 0));
+                if (cx >= b.width || cy >= b.height) return;
+                int cw = parseInt(q.get("w"), b.width - cx);
+                int ch = parseInt(q.get("h"), b.height - cy);
+                cw = Math.max(1, Math.min(cw, b.width - cx));
+                ch = Math.max(1, Math.min(ch, b.height - cy));
+                BufferedImage img = new BufferedImage(cw, ch, BufferedImage.TYPE_INT_RGB);
                 signHidden = true;
                 try {
                     for (Window v : Window.getWindows()) {
                         Rectangle vb = v != null && v.isShowing() && (v == w || isPopupWindow(v)) ? screenBounds(v) : null;
                         if (vb == null) continue;
+                        if (vb.x + vb.width <= b.x + cx || vb.x >= b.x + cx + cw || vb.y + vb.height <= b.y + cy || vb.y >= b.y + cy + ch) continue;
                         Graphics2D g = img.createGraphics();
-                        g.translate(vb.x - b.x, vb.y - b.y);
+                        g.translate(vb.x - b.x - cx, vb.y - b.y - cy);
+                        g.clipRect(b.x + cx - vb.x, b.y + cy - vb.y, cw, ch);
                         v.paint(g);
                         g.dispose();
                     }
@@ -963,10 +985,18 @@ public final class MxHelper {
             }
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             if ("1".equals(q.get("raw"))) { // width, height, then red, green and blue of every point
-                int[] px = img.getRGB(0, 0, img.getWidth(), img.getHeight(), null, 0, img.getWidth());
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(8 + px.length * 3).putInt(img.getWidth()).putInt(img.getHeight());
-                for (int p : px) buf.put((byte) (p >> 16)).put((byte) (p >> 8)).put((byte) p);
-                out.write(buf.array());
+                int iw = img.getWidth(), ih = img.getHeight();
+                int[] px = ((java.awt.image.DataBufferInt) img.getRaster().getDataBuffer()).getData();
+                byte[] raw = new byte[8 + px.length * 3];
+                raw[0] = (byte) (iw >> 24); raw[1] = (byte) (iw >> 16); raw[2] = (byte) (iw >> 8); raw[3] = (byte) iw;
+                raw[4] = (byte) (ih >> 24); raw[5] = (byte) (ih >> 16); raw[6] = (byte) (ih >> 8); raw[7] = (byte) ih;
+                int k = 8;
+                for (int p : px) {
+                    raw[k++] = (byte) (p >> 16);
+                    raw[k++] = (byte) (p >> 8);
+                    raw[k++] = (byte) p;
+                }
+                out.write(raw);
             } else {
                 ImageIO.write(img, "png", out);
             }

@@ -145,6 +145,7 @@ pub struct Runner<'a, W: World> {
     widened: bool,
     seen: Vec<(String, bool, f64, Rc<Snap>)>,
     chip: Option<Chip>,
+    chip_box: Option<(String, [i32; 4], bool, [i32; 4])>,
     mark: f64,
     /// Until when this command may take.
     end: f64,
@@ -185,6 +186,7 @@ impl<'a, W: World> Runner<'a, W> {
             widened: false,
             seen: vec![],
             chip: None,
+            chip_box: None,
             mark: 0.0,
             end: 0.0,
             saved: false,
@@ -330,6 +332,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         // they may have opened another project: then the next command goes back to ours
         self.sure = false;
+        self.chip_box = None;
         let was = std::mem::take(&mut self.s.title);
         self.refresh()?;
         if !was.is_empty() && was != self.s.title && self.starting.is_empty() {
@@ -848,6 +851,7 @@ impl<'a, W: World> Runner<'a, W> {
         let want = 640.min(self.main.rect.right() - conf.x - 250); // 250: the chip picture still needs room
         if conf.width < want - 40 && !self.widened {
             self.widened = true;
+            self.chip_box = None;
             let y = if mode != conf { conf.y - 40 } else { conf.y + 100 };
             self.act(Act::Drag { x: conf.right() + 4, y, x2: conf.x + want, y2: y })?;
             self.settle(0.3)?;
@@ -1635,7 +1639,11 @@ impl<'a, W: World> Runner<'a, W> {
     // ---- pins -----------------------------------------------------------------------------------------------
 
     fn picture(&mut self) -> R<Picture> {
-        self.w.picture().map_or_else(|| fail("CubeMX gave no picture of its window."), Ok)
+        self.picture_in(None)
+    }
+
+    fn picture_in(&mut self, rect: Option<Rect>) -> R<Picture> {
+        self.w.picture_in(rect).map_or_else(|| fail("CubeMX gave no picture of its window."), Ok)
     }
 
     /// The part of the window (from its corner) where the chip is drawn: left, top, right, bottom.
@@ -1659,11 +1667,22 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     /// Place of a pin on the screen, from ST's pin number and the drawn chip, and the picture it was found in.
-    fn pin_spot(&mut self, pin: &str) -> R<(Rect, Picture)> {
+    fn pin_spot(&mut self, pin: &str, fresh: bool) -> R<(Rect, Picture)> {
         let chip = self.chip()?;
         let Some(place) = chip.pins.iter().find(|(n, ..)| pin_of(n) == pin).map(|(_, p, _)| p.clone()) else { return fail(no_pin(&chip, pin)) };
-        let (area, img) = (self.canvas()?, self.picture()?);
-        let Some(drawn) = chip_box(&img, area, ball(&place).is_some()) else { return fail("The chip drawing was not recognised, or it is not on screen.") };
+        let area = self.canvas()?;
+        let crop = Rect { x: area[0].max(0), y: area[1].max(0), width: self.main.rect.width - area[0].max(0), height: area[3] - area[1].max(0) };
+        let img = self.picture_in(Some(crop))?;
+        let balls = ball(&place).is_some();
+        let cached = (!fresh).then(|| self.chip_box.as_ref().filter(|(p, a, b, _)| p == &chip.part && *a == area && *b == balls).map(|(.., d)| *d)).flatten();
+        let drawn = match cached {
+            Some(d) => d,
+            None => {
+                let Some(d) = chip_box(&img, area, balls) else { return fail("The chip drawing was not recognised, or it is not on screen.") };
+                self.chip_box = Some((chip.part.clone(), area, balls, d));
+                d
+            }
+        };
         let drawn = drawn.map(f64::from);
         if pin_pitch(&chip, drawn).is_some_and(|(_, pitch)| pitch < 4.5)
             && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
@@ -1672,9 +1691,10 @@ impl<'a, W: World> Runner<'a, W> {
             let y = if mode != conf { conf.y - 40 } else { conf.y + 100 };
             self.act(Act::Drag { x: conf.right() + 4, y, x2: conf.x + 360, y2: y })?;
             self.widened = false;
+            self.chip_box = None;
             self.settle(0.3)?;
             if self.heads()?.is_some_and(|(_, now)| now.width < conf.width) {
-                return self.pin_spot(pin);
+                return self.pin_spot(pin, true);
             }
         }
         let at = pin_place(&chip, &place, drawn)?;
@@ -1701,9 +1721,9 @@ impl<'a, W: World> Runner<'a, W> {
     /// The place of the pin, its list, and the picture without the list.
     fn open_pin_list(&mut self, pin: &str) -> R<(Rect, Vec<El>, Picture)> {
         let mut open = None;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             self.close_pin_list()?;
-            let (at, before) = self.pin_spot(pin)?;
+            let (at, before) = self.pin_spot(pin, attempt > 0)?;
             self.click_at(at.cx(), at.cy(), 1)?;
             open = self.wait(0.8, |r| r.pin_lists())?;
             if let Some(title) = open.iter().flatten().find(|e| pin_of(&e.name) == pin) {
@@ -1734,7 +1754,9 @@ impl<'a, W: World> Runner<'a, W> {
         // it may lie over the edge of the drawing.
         let all = self.els(&["list item"])?;
         let first = all.iter().map(|e| (e.rect.x, e.rect.width)).min().unwrap_or_default(); // of several lists
-        let (img, right) = (self.picture()?, self.main.rect.width);
+        let right = self.main.rect.width;
+        let crop = Rect { x: x0.max(0), y: y0.max(0), width: right - x0.max(0), height: y1 - y0.max(0) };
+        let img = self.picture_in(Some(crop))?;
         let Some((x, y)) = new_row(&before, &img, [x0, y0, right, y1], first.1 - 4) else {
             self.close_pin_list()?;
             return fail(format!("The list of {pin} was not recognised in the picture."));
@@ -1747,7 +1769,7 @@ impl<'a, W: World> Runner<'a, W> {
         let img = if ticks > 0 {
             self.scroll(x + 40 + self.main.rect.x, y + self.main.rect.y, ticks)?;
             self.settle(0.1)?;
-            self.picture()?
+            self.picture_in(Some(Rect { x: (x + 2).max(0), y: (y - 2).max(0), width: 12, height: 6 }))?
         } else {
             img
         };
@@ -1758,7 +1780,9 @@ impl<'a, W: World> Runner<'a, W> {
         self.click_at(x + 40 + self.main.rect.x, y + self.main.rect.y, 1)?;
         self.guard(&[])?;
         let taken = |r: &mut Self| -> R<bool> {
-            let (img, w) = (r.picture()?, r.main.rect);
+            let w = r.main.rect;
+            let spot = Rect { x: (at.x - w.x).max(0), y: (at.y - w.y).max(0), width: at.width + 1, height: at.height + 1 };
+            let img = r.picture_in(Some(spot))?;
             Ok((at.x..=at.right()).any(|x| (at.y..=at.bottom()).any(|y| in_use(img.at(x - w.x, y - w.y)))))
         };
         if norm(choice) != "resetstate" && !self.until(1.5, taken)? {
@@ -1860,30 +1884,38 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(DONE)
     }
 
-    /// The label field rebuilds the table on every key and drops keys sent meanwhile: letter by letter.
+    /// The label field rebuilds the table on every key; replace the whole text in one edit, falling back to letter by letter.
     fn type_label(&mut self, val: &str) -> R {
         let label = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "label" && norm(&e.name) == "userlabel"))?;
         let Some(label) = label else { return fail("The User Label field is not on screen.") };
         let field = |r: &mut Self| -> R<Option<El>> { Ok(r.els(&["text"])?.into_iter().find(|e| (e.rect.cy() - label.rect.cy()).abs() < 14 && e.rect.x > label.rect.right())) };
-        for _ in 0..3 {
-            let Some(at) = self.wait(1.0, field)? else { return fail("The User Label field went away while typing.") };
-            self.click(&at)?;
-            self.keys("ctrl+a")?;
-            let mut good = true;
-            for (i, c) in val.char_indices() {
-                self.write(&c.to_string())?;
-                let so_far = &val[..i + c.len_utf8()];
-                good = self.until(0.4, |r| Ok(field(r)?.is_some_and(|e| e.value == so_far)))?;
-                if !good {
+        let Some(at) = self.wait(1.0, field)? else { return fail("The User Label field went away while typing.") };
+        self.click(&at)?;
+        let pasted = match self.act(Act::Paste(val.into())) {
+            Ok(()) => self.until(0.6, |r| Ok(field(r)?.is_some_and(|e| e.value == val)))?,
+            Err(Stop::Fail(_)) => false,
+            Err(stop) => return Err(stop),
+        };
+        if !pasted {
+            for _ in 0..3 {
+                let Some(at) = self.wait(1.0, field)? else { return fail("The User Label field went away while typing.") };
+                self.click(&at)?;
+                self.keys("ctrl+a")?;
+                let mut good = true;
+                for (i, c) in val.char_indices() {
+                    self.write(&c.to_string())?;
+                    let so_far = &val[..i + c.len_utf8()];
+                    good = self.until(0.4, |r| Ok(field(r)?.is_some_and(|e| e.value == so_far)))?;
+                    if !good {
+                        break;
+                    }
+                }
+                if good {
                     break;
                 }
             }
-            if good {
-                break;
-            }
         }
-        self.keys("enter")?;
-        self.settle(0.05)
+        self.keys("enter")
     }
 
     // ---- DMA and interrupts -----------------------------------------------------------------------------------
@@ -2740,11 +2772,16 @@ impl<'a, W: World> Runner<'a, W> {
         self.back_to_project()?;
         self.guard(NO_SOLVER)?;
         self.refresh()?;
-        let (img, at) = (self.picture()?, self.main.rect);
+        let at = self.main.rect;
         let tabs = self.all("", |e| e.role == "page tab" && TOPS.contains(&e.name.as_str()))?;
         if !tabs.iter().any(|t| t.name == TOPS[2]) {
             return fail("The tabs of the project are not on screen, so its values could not be checked.");
         }
+        let l = tabs.iter().map(|e| e.rect.x).min().unwrap_or(at.x).saturating_sub(at.x).max(0);
+        let t = tabs.iter().map(|e| e.rect.y).min().unwrap_or(at.y).saturating_sub(at.y).max(0);
+        let r = tabs.iter().map(|e| e.rect.right()).max().unwrap_or(at.right()).saturating_sub(at.x);
+        let b = tabs.iter().map(|e| e.rect.bottom()).max().unwrap_or(at.bottom()).saturating_sub(at.y);
+        let img = self.picture_in(Some(Rect { x: l, y: t, width: r - l, height: b - t }))?;
         let wrong: Vec<String> = tabs.iter().filter(|t| pink(&img, at, [t.rect.x + 20, t.rect.y + 2, t.rect.cx(), t.rect.bottom() - 2])).map(|t| t.name.clone()).collect();
         if wrong.is_empty() {
             return Ok("ok");
@@ -2974,7 +3011,7 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Nothing of the last project holds for this one.
     fn fresh_project(&mut self) {
-        (self.widened, self.chip) = (false, None);
+        (self.widened, self.chip, self.chip_box) = (false, None, None);
         self.s.pages.clear();
         self.s.seen.clear();
         self.s.failed.clear();
