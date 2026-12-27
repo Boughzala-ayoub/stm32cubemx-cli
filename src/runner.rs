@@ -1311,6 +1311,8 @@ impl<'a, W: World> Runner<'a, W> {
                 let ok = r.mode_control(key, &choice, true)?.is_some_and(|x| same_value(&x.value, &choice));
                 if !r.dialogs()?.is_empty() {
                     r.guard_value()?;
+                    r.seen.clear();
+                    return Ok(r.mode_control(key, &choice, true)?.is_some_and(|x| same_value(&x.value, &choice)));
                 }
                 Ok(ok)
             })? {
@@ -1334,6 +1336,8 @@ impl<'a, W: World> Runner<'a, W> {
             let ok = r.mode_control(key, val, true)?.is_some_and(|x| x.checked_state == want);
             if !r.dialogs()?.is_empty() {
                 r.guard_value()?;
+                r.seen.clear();
+                return Ok(r.mode_control(key, val, true)?.is_some_and(|x| x.checked_state == want));
             }
             Ok(ok)
         })? {
@@ -1458,6 +1462,8 @@ impl<'a, W: World> Runner<'a, W> {
             let ok = same_value(&shown(r)?, &val);
             if !r.dialogs()?.is_empty() {
                 r.guard_value()?;
+                r.seen.clear();
+                return Ok(same_value(&shown(r)?, &val));
             }
             Ok(ok)
         })? {
@@ -1668,21 +1674,49 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Place of a pin on the screen, from ST's pin number and the drawn chip, and the picture it was found in.
     fn pin_spot(&mut self, pin: &str, fresh: bool) -> R<(Rect, Picture)> {
+        self.pin_spot_inner(pin, fresh, true)
+    }
+
+    fn pin_spot_inner(&mut self, pin: &str, fresh: bool, allow_fit: bool) -> R<(Rect, Picture)> {
         let chip = self.chip()?;
         let Some(place) = chip.pins.iter().find(|(n, ..)| pin_of(n) == pin).map(|(_, p, _)| p.clone()) else { return fail(no_pin(&chip, pin)) };
-        let area = self.canvas()?;
+        let mut area = self.canvas()?;
         let crop = Rect { x: area[0].max(0), y: area[1].max(0), width: self.main.rect.width - area[0].max(0), height: area[3] - area[1].max(0) };
-        let img = self.picture_in(Some(crop))?;
+        let mut img = self.picture_in(Some(crop))?;
         let balls = ball(&place).is_some();
         let cached = (!fresh).then(|| self.chip_box.as_ref().filter(|(p, a, b, _)| p == &chip.part && *a == area && *b == balls).map(|(.., d)| *d)).flatten();
-        let drawn = match cached {
-            Some(d) => d,
-            None => {
-                let Some(d) = chip_box(&img, area, balls) else { return fail("The chip drawing was not recognised, or it is not on screen.") };
-                self.chip_box = Some((chip.part.clone(), area, balls, d));
-                d
-            }
+        let mut drawn = match cached {
+            Some(d) => Some(d),
+            None => chip_box(&img, area, balls),
         };
+        let needs_fit = allow_fit && (fresh || drawn.is_none_or(|d| chip_clipped(&chip, area, d, balls)));
+        if needs_fit
+            && let Some(fit) = self.named("push button", "Best fit")?.into_iter().find(|b| b.is("enabled"))
+        {
+            self.click(&fit)?;
+            self.chip_box = None;
+            let (mut prev, mut settled, mut last) = (None, None, None);
+            self.until(1.5, |r| {
+                let a = r.canvas()?;
+                let c = Rect { x: a[0].max(0), y: a[1].max(0), width: r.main.rect.width - a[0].max(0), height: a[3] - a[1].max(0) };
+                let pic = r.picture_in(Some(c))?;
+                let now = chip_box(&pic, a, balls);
+                if let Some(d) = now {
+                    if !chip_clipped(&chip, a, d, balls) && prev == Some(d) {
+                        settled = Some((a, d, pic));
+                        return Ok(true);
+                    }
+                    last = Some((a, d, pic));
+                }
+                prev = now.filter(|d| !chip_clipped(&chip, a, *d, balls));
+                Ok(false)
+            })?;
+            if let Some((a, d, pic)) = settled.or(last) {
+                (area, drawn, img) = (a, Some(d), pic);
+            }
+        }
+        let Some(drawn) = drawn else { return fail("The chip drawing was not recognised, or it is not on screen.") };
+        self.chip_box = Some((chip.part.clone(), area, balls, drawn));
         let drawn = drawn.map(f64::from);
         if pin_pitch(&chip, drawn).is_some_and(|(_, pitch)| pitch < 4.5)
             && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
@@ -1694,7 +1728,7 @@ impl<'a, W: World> Runner<'a, W> {
             self.chip_box = None;
             self.settle(0.3)?;
             if self.heads()?.is_some_and(|(_, now)| now.width < conf.width) {
-                return self.pin_spot(pin, true);
+                return self.pin_spot_inner(pin, true, allow_fit);
             }
         }
         let at = pin_place(&chip, &place, drawn)?;
@@ -2493,6 +2527,7 @@ impl<'a, W: World> Runner<'a, W> {
         let Some(at) = self.hclk_field()? else { return fail("The HCLK field is not on screen.") };
         let goal: f64 = val.parse().map_err(|_| format!("{} is not a frequency.", q(val)))?;
         self.wake_clock()?;
+        let had_real = self.real_hclk()?.is_some();
         if same_value(&at.value, val) && self.real_hclk()?.is_none_or(|r| (r - goal).abs() < 0.01) {
             return Ok(SAME);
         }
@@ -2513,10 +2548,16 @@ impl<'a, W: World> Runner<'a, W> {
         self.until(12.0, |r| {
             refused |= r.look("", false)?.elements.iter().any(|e| re!(r"(?i)no solution found|searched for is out of range").is_match(&e.name) || re!(r"(?i)no solution found|searched for is out of range").is_match(&e.value));
             r.guard(&[("no solution found using the current selected sources", "Cancel"), ("frequency searched for is out of range", "OK")])?;
-            Ok(refused || r.real_hclk()?.is_none_or(|now| (now - goal).abs() < 0.01))
+            if refused {
+                return Ok(true);
+            }
+            if !r.dialogs()?.is_empty() {
+                return Ok(false); // a progress dialog hides SYSCLK while the solver runs
+            }
+            Ok(r.real_hclk()?.map_or(!had_real, |now| (now - goal).abs() < 0.01))
         })?;
         // a page that does not show the real clock: the saved file tells it
-        if self.real_hclk()?.map_or(!refused, |now| (now - goal).abs() < 0.01) {
+        if self.real_hclk()?.map_or(!had_real && !refused, |now| (now - goal).abs() < 0.01) {
             return Ok(DONE);
         }
         if self.mend_units()? {
@@ -4128,6 +4169,13 @@ fn wrong_pin(chip: &Chip, step: &Step) -> Option<String> {
 fn pin_pitch(chip: &Chip, [l, t, r, b]: [f64; 4]) -> Option<(i32, f64)> {
     let side = re!(r"QF[PN]\w*?(\d+)").captures(&chip.package)?[1].parse::<i32>().ok()? / 4;
     Some((side, ((r - l) + (b - t)) / 2.0 / (side as f64 + 3.5)))
+}
+
+/// True when the measured chip touches the edge of the visible canvas or a square QFP/QFN drawing is clipped.
+fn chip_clipped(chip: &Chip, area: [i32; 4], drawn: [i32; 4], balls: bool) -> bool {
+    let edge = drawn[0] <= area[0] + 2 || drawn[1] <= area[1] + 2 || drawn[2] >= area[2] - 2 || drawn[3] >= area[3] - 2;
+    let non_square = !balls && pin_pitch(chip, drawn.map(f64::from)).is_some() && ((drawn[2] - drawn[0]) - (drawn[3] - drawn[1])).abs() > 16;
+    edge || non_square
 }
 
 /// The box around all pins; around the whole chip when its pins are balls. Their colours are mixed with the grey of the chip.
