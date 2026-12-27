@@ -19,7 +19,7 @@ use std::{
 
 const HELPER: &[u8] = include_bytes!("java/helper.jar");
 /// Changes whenever the program and the helper could misunderstand each other. The same text is in MxHelper.java.
-const VERSION: &str = "3.5";
+const VERSION: &str = "3.6";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -124,6 +124,8 @@ pub struct Snap {
     pub ok: bool,
     pub elements: Vec<El>,
     pub tables: Vec<Table>,
+    /// With the tables: each row of the trees, such as that of the Mode pane, also when it is scrolled out of view.
+    pub rows: Vec<El>,
     pub windows: Vec<Win>,
 }
 
@@ -159,6 +161,12 @@ pub enum Act {
     Drag { x: i32, y: i32, x2: i32, y2: i32 },
     /// More than zero is down.
     Scroll { x: i32, y: i32, ticks: i32 },
+    /// Scroll a tree or table until this part of it is in view.
+    Show { rect: Rect, tree: bool },
+    /// Open all groups of the tree at this point.
+    Unfold { x: i32, y: i32 },
+    /// May CubeMX download its catalogue when the list of chips opens?
+    Refresh(bool),
     Type(String),
     /// Such as `ctrl+l`.
     Keys(String),
@@ -470,6 +478,9 @@ impl World for Real {
             Act::Click { x, y, clicks, right } => format!("/click?x={x}&y={y}&clicks={clicks}&right={}", *right as u8),
             Act::Drag { x, y, x2, y2 } => format!("/drag?x={x}&y={y}&x2={x2}&y2={y2}"),
             Act::Scroll { x, y, ticks } => format!("/scroll?x={x}&y={y}&ticks={ticks}"),
+            Act::Show { rect: r, tree } => format!("/show?x={}&y={}&width={}&height={}&tree={}", r.x, r.y, r.width, r.height, *tree as u8),
+            Act::Unfold { x, y } => format!("/unfold?x={x}&y={y}"),
+            Act::Refresh(on) => format!("/refresh?on={}", *on as u8),
             Act::Type(text) => format!("/type?text={}", url(text)),
             Act::Keys(combo) => format!("/keys?combo={}", url(combo)),
         };

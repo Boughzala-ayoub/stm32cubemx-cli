@@ -300,6 +300,9 @@ public final class MxHelper {
                 srv.createContext("/click", MxHelper::handleClick);
                 srv.createContext("/drag", MxHelper::handleDrag);
                 srv.createContext("/scroll", MxHelper::handleScroll);
+                srv.createContext("/show", MxHelper::handleShow);
+                srv.createContext("/unfold", MxHelper::handleUnfold);
+                srv.createContext("/refresh", MxHelper::handleRefresh);
                 srv.createContext("/type", MxHelper::handleType);
                 srv.createContext("/keys", MxHelper::handleKeys);
                 srv.createContext("/shot", MxHelper::handleShot);
@@ -397,7 +400,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.5\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.6\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -693,6 +696,70 @@ public final class MxHelper {
             }
             return "";
         });
+    }
+
+    /** Scroll a table or tree to one of its rows. A row out of view has a place on the screen too, outside its pane. */
+    private static void handleShow(HttpExchange ex) throws IOException {
+        act(ex, q -> {
+            Rectangle r = new Rectangle(parseInt(q.get("x"), -1), parseInt(q.get("y"), -1), parseInt(q.get("width"), 1), parseInt(q.get("height"), 1));
+            javax.swing.JComponent at = rowsAt(keyWindow(), "1".equals(q.get("tree")) ? JTree.class : JTable.class, r.x, r.y + r.height / 2);
+            if (at == null) return "nothing to scroll at this point";
+            Point o = at.getLocationOnScreen();
+            at.scrollRectToVisible(new Rectangle(r.x - o.x, r.y - o.y, r.width, r.height));
+            return "";
+        });
+    }
+
+    /** Open every group of the tree at this point, if there is one. */
+    private static void handleUnfold(HttpExchange ex) throws IOException {
+        act(ex, q -> {
+            JTree tree = (JTree) rowsAt(keyWindow(), JTree.class, parseInt(q.get("x"), -1), parseInt(q.get("y"), -1));
+            for (int i = 0; tree != null && i < tree.getRowCount() && i < MAX_TREE_ROWS; i++) {
+                if (tree.isCollapsed(i)) tree.expandRow(i);
+            }
+            return "";
+        });
+    }
+
+    /**
+     * Before it shows the list of chips CubeMX downloads its catalogue, and it reads all chips and boards again even when
+     * that is declined: 8 seconds for each new project. With on=0 it holds the catalogue for fresh, until on=1.
+     * A CubeMX without these classes goes on as it is.
+     */
+    private static void handleRefresh(HttpExchange ex) throws IOException {
+        act(ex, q -> {
+            boolean on = "1".equals(q.get("on"));
+            for (String name : new String[] {"DbMcus", "DbBoards", "DbExamples"}) {
+                try {
+                    Class<?> c = Class.forName("com.st.microxplorer.mcufinder.db." + name, true, ClassLoader.getSystemClassLoader());
+                    Object db = c.getMethod("getDbManager").invoke(null);
+                    int now = (Integer) c.getMethod("getAutoRefreshStatus").invoke(db);
+                    if (now == (on ? HELD : 0)) c.getMethod("setAutoRefreshStatus", int.class).invoke(db, on ? 0 : HELD);
+                } catch (ReflectiveOperationException | LinkageError e) {
+                    return "";
+                }
+            }
+            return "";
+        });
+    }
+
+    /** Our own mark; CubeMX itself writes 1 or 3 after a download, and asks only for 0. */
+    private static final int HELD = 9;
+
+    /** The table or tree that this point belongs to, whether that part of it is in view or not. */
+    private static javax.swing.JComponent rowsAt(Component c, Class<?> kind, int px, int py) {
+        if (c == null || !c.isShowing()) return null;
+        if (kind.isInstance(c)) {
+            Rectangle all = screenBounds(c), seen = ((javax.swing.JComponent) c).getVisibleRect();
+            return all != null && all.contains(px, py) && !seen.isEmpty() ? (javax.swing.JComponent) c : null;
+        }
+        if (c instanceof Container) {
+            for (Component in : ((Container) c).getComponents()) {
+                javax.swing.JComponent at = rowsAt(in, kind, px, py);
+                if (at != null) return at;
+            }
+        }
+        return null;
     }
 
     private static void handleType(HttpExchange ex) throws IOException {
@@ -1165,8 +1232,23 @@ public final class MxHelper {
 
         sb.append("],\"element_count\":").append(counts[0])
           .append(",\"elements\":[").append(elementsBuf).append(']')
-          .append(",\"tables\":[").append(tablesBuf).append("]}");
-        return sb.toString();
+          .append(",\"tables\":[").append(tablesBuf).append(']');
+        if (includeTables) {
+            StringBuilder rows = new StringBuilder(16384);
+            treeRows(primaryWin, rows, new int[]{0, 0});
+            sb.append(",\"rows\":[").append(rows).append(']');
+        }
+        return sb.append('}').toString();
+    }
+
+    /** Every row of the trees in a window, also those out of view. */
+    private static void treeRows(Component c, StringBuilder out, int[] counts) {
+        if (c == null || !c.isShowing()) return;
+        if (c instanceof JTree) {
+            emitTreeElements((JTree) c, null, true, false, 2000, out, counts, new boolean[1]);
+        } else if (c instanceof Container) {
+            for (Component in : ((Container) c).getComponents()) treeRows(in, out, counts);
+        }
     }
 
     private static void walkComponent(
@@ -1255,7 +1337,7 @@ public final class MxHelper {
         // 3. JTree: extract every visible row with exact getRowBounds + rendered sub-controls!
         if (comp instanceof JTree) {
             JTree tree = (JTree) comp;
-            emitTreeElements(tree, scopeRect, interactiveOnly, maxElements, elementsBuf, counts, truncated);
+            emitTreeElements(tree, scopeRect, false, interactiveOnly, maxElements, elementsBuf, counts, truncated);
             return;
         }
 
@@ -1472,6 +1554,7 @@ public final class MxHelper {
     private static void emitTreeElements(
             JTree tree,
             Rectangle scopeRect,
+            boolean outOfViewToo,
             boolean interactiveOnly,
             int maxElements,
             StringBuilder elementsBuf,
@@ -1491,7 +1574,7 @@ public final class MxHelper {
             try {
                 Rectangle rr = tree.getRowBounds(row);
                 if (rr == null || rr.width <= 0 || rr.height <= 0) continue;
-                if (visRect != null && !visRect.isEmpty() && !rr.intersects(visRect)) continue;
+                if (!outOfViewToo && !rr.intersects(visRect)) continue;
                 Rectangle physRow = new Rectangle(
                         origin.x + rr.x,
                         origin.y + rr.y,
@@ -1583,9 +1666,10 @@ public final class MxHelper {
         List<AbstractButton> buttons = new ArrayList<>();
         List<JComboBox<?>> combos = new ArrayList<>();
         List<JTable> nestedTables = new ArrayList<>();
-        collectSubControls(cont, labels, buttons, combos, nestedTables, 0);
+        List<JSpinner> spinners = new ArrayList<>();
+        collectSubControls(cont, labels, buttons, combos, nestedTables, spinners, 0);
 
-        if (buttons.isEmpty() && combos.isEmpty() && nestedTables.isEmpty()) {
+        if (buttons.isEmpty() && combos.isEmpty() && nestedTables.isEmpty() && spinners.isEmpty()) {
             return 0;
         }
 
@@ -1667,6 +1751,22 @@ public final class MxHelper {
             emitted++;
         }
 
+        // [JLabel("Address"), JSpinner("Disable"), JLabel("Max: 24 bits")] of FMC
+        for (JSpinner sp : spinners) {
+            if (counts[0] >= maxElements) break;
+            String name = labels.isEmpty() ? "" : cleanText(labels.get(0).getText());
+            List<String> items = new ArrayList<>();
+            if (sp.getModel() instanceof javax.swing.SpinnerListModel) {
+                for (Object it : ((javax.swing.SpinnerListModel) sp.getModel()).getList()) items.add(cleanText(String.valueOf(it)));
+            }
+            List<String> states = new ArrayList<>();
+            if (sp.isEnabled()) states.add("enabled");
+            if (selected) states.add("selected");
+            emitElement(elementsBuf, counts, "spin box", name, cleanText(String.valueOf(sp.getValue())), cleanText(sp.getToolTipText()),
+                    childPhysicalRect(cont, sp, physRow), states, "unknown", row, 1, "", name, items, -1, false);
+            emitted++;
+        }
+
         for (AbstractButton b : buttons) {
             if (counts[0] >= maxElements) break;
             Rectangle subPhys = childPhysicalRect(cont, b, physRow);
@@ -1729,6 +1829,7 @@ public final class MxHelper {
             List<AbstractButton> buttons,
             List<JComboBox<?>> combos,
             List<JTable> tables,
+            List<JSpinner> spinners,
             int depth
     ) {
         if (depth > 6) return;
@@ -1738,12 +1839,14 @@ public final class MxHelper {
                 tables.add((JTable) ch);
             } else if (ch instanceof JComboBox) {
                 combos.add((JComboBox<?>) ch);
+            } else if (ch instanceof JSpinner) {
+                spinners.add((JSpinner) ch);
             } else if (ch instanceof AbstractButton) {
                 buttons.add((AbstractButton) ch);
             } else if (ch instanceof JLabel) {
                 labels.add((JLabel) ch);
             } else if (ch instanceof Container) {
-                collectSubControls((Container) ch, labels, buttons, combos, tables, depth + 1);
+                collectSubControls((Container) ch, labels, buttons, combos, tables, spinners, depth + 1);
             }
         }
     }

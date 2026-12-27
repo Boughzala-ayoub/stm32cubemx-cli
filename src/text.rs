@@ -145,8 +145,8 @@ fn not_clear<S: AsRef<str>>(options: &[S], wanted: &str) -> String {
 pub fn best<S: AsRef<str>>(options: &[S], wanted: &str) -> Result<usize, String> {
     let (w, all) = (norm(wanted), words(wanted));
     let numbers = |o: &str| whole_numbers(o, wanted);
-    let tests: [&dyn Fn(&str) -> bool; 5] =
-        [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| norm(o).starts_with(&w) && numbers(o), &|o| norm(o).contains(&w) && numbers(o), &|o| all.is_subset(&words(o)) && numbers(o)];
+    let tests: [&dyn Fn(&str) -> bool; 6] =
+        [&|o| norm(o) == w, &|o| same_value(o, wanted), &|o| is_on(o) && is_on(wanted) || is_off(o) && is_off(wanted), &|o| norm(o).starts_with(&w) && numbers(o), &|o| norm(o).contains(&w) && numbers(o), &|o| all.is_subset(&words(o)) && numbers(o)];
     for test in tests {
         let hits: Vec<usize> = options.iter().enumerate().filter(|(_, o)| !o.as_ref().is_empty() && test(o.as_ref())).map(|(i, _)| i).collect();
         match hits.len() {
@@ -249,12 +249,15 @@ pub fn parse_plan(text: &str) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-/// PLL1 dividers (letter, value) for `sysclk` MHz inside the limits of the family: wide VCO, no fraction.
-pub fn pll_dividers(src: f64, sysclk: f64, family: &str, out: char) -> Option<Vec<(char, u32)>> {
+/// PLL1 dividers (letter, value) for `sysclk` MHz inside the limits of the family: wide VCO, no fraction. Of all that fit
+/// those that change the fewest of the present ones: each change makes CubeMX work out the whole tree again.
+pub fn pll_dividers(src: f64, sysclk: f64, family: &str, out: char, now: &[(char, u32)]) -> Option<Vec<(char, u32)>> {
     let u5 = family.starts_with("STM32U5");
     let (lo, hi, ref_min) = if u5 { (128.0, 544.0, 4.0) } else { (192.0, 960.0, 2.0) };
     // U5 PLL1R and H72x/H73x PLL1P take 1 or even, the other H7 PLL1P only even
     let one = out == 'R' || family.starts_with("STM32H72") || family.starts_with("STM32H73");
+    let is_now = |x: char| now.iter().find(|(l, _)| *l == x).map(|(_, d)| *d);
+    let mut best: Option<(usize, Vec<(char, u32)>)> = None;
     for div in one.then_some(1).into_iter().chain((2..=128).step_by(2)) {
         let vco = sysclk * div as f64;
         if vco < lo || vco > hi {
@@ -265,12 +268,21 @@ pub fn pll_dividers(src: f64, sysclk: f64, family: &str, out: char) -> Option<Ve
             let n = vco / input;
             if (ref_min..=16.0).contains(&input) && (n - n.round()).abs() < 1e-9 && (4.0..=512.0).contains(&n) {
                 let side = (1..=128u32).find(|d| vco / *d as f64 <= 100.0)?; // keep the other outputs modest
-                let of = |x: char| if x == out { div } else if x == 'P' { side + side % 2 } else { side };
-                return Some(vec![('M', m), ('N', n.round() as u32), ('P', of('P')), ('Q', of('Q')), ('R', of('R'))]);
+                let of = |x: char| match is_now(x) {
+                    _ if x == out => div,
+                    Some(d) if u5 && vco / d as f64 <= 160.0 => d, // the peripherals of a U5 take that
+                    _ if x == 'P' => side + side % 2,
+                    _ => side,
+                };
+                let all = vec![('M', m), ('N', n.round() as u32), ('P', of('P')), ('Q', of('Q')), ('R', of('R'))];
+                let changes = all.iter().filter(|(x, d)| is_now(*x) != Some(*d)).count();
+                if best.as_ref().is_none_or(|(least, _)| changes < *least) {
+                    best = Some((changes, all));
+                }
             }
         }
     }
-    None
+    best.map(|(_, all)| all)
 }
 
 /// `secure`, `non-secure`, `M7` or `M4` as CubeMX words it.
@@ -458,10 +470,18 @@ pub fn dma_settings(step: &Step) -> Vec<(String, String)> {
     step.opts.iter().flat_map(both).collect()
 }
 
+/// Does the memory feed this DMA request? None when its name does not tell, such as `TIM3_UP` or `SAI1_A`.
+/// The JPEG block names it from the other side: its TX is the picture that comes out.
+pub fn feeds(request: &str) -> Option<bool> {
+    let up = request.to_uppercase();
+    let m = re!(r"^JPEG_(RX)|(TX|_IN|_WRITE|_EVC|_TC)$|^(DAC)|^JPEG_TX|RX|^ADC|^[AM]DF|_OUT$|_READ$|_RS$|_IC\d$|^DCMI$").captures(&up)?;
+    Some(if up.starts_with("JPEG") { m.get(1).is_some() } else { m.iter().skip(2).any(|g| g.is_some()) })
+}
+
 /// The settings of a GPDMA channel that a dma line stands for.
 pub fn gpdma_settings(step: &Step) -> Vec<(String, String)> {
     let up = step.target.to_uppercase();
-    let out = step.opt("direction").map_or(re!(r"_(TX|IN|WRITE)$|^DAC").is_match(&up), |d| norm(d).starts_with("memorytop"));
+    let out = step.opt("direction").map_or(feeds(&up) == Some(true), |d| norm(d).starts_with("memorytop"));
     let mut set: Vec<(String, String)> = vec![];
     let mut add = |key: &str, val: &str| set.push((key.into(), val.into()));
     if let Some(mode) = step.opt("mode") {
@@ -665,6 +685,7 @@ mod tests {
         assert!(best(&["DMA1 stream2 global interrupt"], "DMA2 stream1").is_err() && best(&["XSPI1 global interrupt"], "SPI1").is_err() && best(&["TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts"], "TIM2").is_err());
         assert_eq!((best(&["EXTI line[15:10] interrupts"], "EXTI15_10"), best(&["Channel 1 Single-ended"], "Channel1"), best(&["DMA1 stream2 global interrupt"], "DMA1 stream 2")), (Ok(0), Ok(0), Ok(0)));
         assert!(tick("x", "enbale").is_err() && tick("x", "on") == Ok("true") && tick("x", "0") == Ok("false"));
+        assert_eq!((best(&["Enable", "Disable"], "on"), best(&["Enable", "Disable"], "off"), best(&["/ 1", "/ 2"], "1")), (Ok(0), Ok(1), Ok(0)));
         assert!(best(&["Input Capture direct mode", "Input Capture indirect mode"], "Input Capture").unwrap_err().contains("On offer"));
         let names = ["Cortex-M33 secure", "Cortex-M33 non secure"];
         assert_eq!((context_of(&names, "secure"), context_of(&names, "M33NS"), context_of(&names, "non_secure")), (Ok(0), Ok(1), Ok(1)));
@@ -674,13 +695,16 @@ mod tests {
     #[test]
     fn pll_dividers_hit_the_frequency_inside_the_limits() {
         for (src, sys, family, out) in [(25.0, 400.0, "STM32H743ZITx", 'P'), (8.0, 480.0, "STM32H743ZITx", 'P'), (4.0, 160.0, "STM32U575ZITxQ", 'R'), (4.0, 48.0, "STM32U575ZITxQ", 'R')] {
-            let d = pll_dividers(src, sys, family, out).unwrap();
+            let d = pll_dividers(src, sys, family, out, &[]).unwrap();
             let of = |x: char| d.iter().find(|(l, _)| *l == x).unwrap().1;
             assert!((src / of('M') as f64 * of('N') as f64 / of(out) as f64 - sys).abs() < 1e-6);
             assert!(of(out) == 1 || of(out) % 2 == 0); // CubeMX offers no odd divider here
         }
-        assert!(pll_dividers(8.0, 479.123, "STM32H743ZITx", 'P').is_none() && pll_dividers(25.0, 550.0, "STM32H743ZITx", 'P').is_none());
-        assert!(pll_dividers(25.0, 550.0, "STM32H723ZGTx", 'P').unwrap().contains(&('P', 1)));
+        assert!(pll_dividers(8.0, 479.123, "STM32H743ZITx", 'P', &[]).is_none() && pll_dividers(25.0, 550.0, "STM32H743ZITx", 'P', &[]).is_none());
+        assert!(pll_dividers(25.0, 550.0, "STM32H723ZGTx", 'P', &[]).unwrap().contains(&('P', 1)));
+        // a new U5 project: one change is enough
+        let new = [('M', 1), ('N', 129), ('P', 2), ('Q', 2), ('R', 2)];
+        assert_eq!(pll_dividers(4.0, 160.0, "STM32U575ZITxQ", 'R', &new).unwrap(), [('M', 1), ('N', 80), ('P', 2), ('Q', 2), ('R', 2)]);
     }
 
     #[test]
@@ -728,6 +752,20 @@ mod tests {
         let ioc = Ioc::parse("PA5.Signal=GPIO_Output\nPA5.Locked=true\nPA50.Signal=x\nPA2.Signal=S_USART2_TX\nUSART2.BaudRate=57600\nUSART2.IPParameters=BaudRate\nUSART3.BaudRate=9600\nNVIC.USART2_IRQn=true\\:5\\:0\nNVIC.HardFault_IRQn=true\nRCC.HCLKFreq_Value=180000000\nDma.USART2_RX.0.Mode=DMA_CIRCULAR\n");
         let got = ioc_lines(&ioc, &parse_plan("pin PA5=GPIO_Output\nUSART2: Baud Rate=57600\ndma USART2_RX").unwrap());
         assert_eq!(got, ["PA5.Signal=GPIO_Output", "PA2.Signal=S_USART2_TX", "USART2.BaudRate=57600", "NVIC.USART2_IRQn=true:5:0", "RCC.HCLKFreq_Value=180000000", "Dma.USART2_RX.0.Mode=DMA_CIRCULAR"]);
+    }
+
+    /// TX of the JPEG block is what comes out of it: the name alone sent that data the wrong way.
+    #[test]
+    fn the_name_of_a_dma_request_tells_who_feeds_it() {
+        for (names, want) in [
+            ("USART2_TX DAC1_CH1 AES_IN FMAC_WRITE I2C1_EVC I3C1_TC DCMI_PSSI_PSSITX JPEG_RX JPEG_RX_REQ", Some(true)),
+            ("USART2_RX ADC1 AES_OUT FMAC_READ I3C1_RS DCMI_PSSIRX SPDIFRX_DT MDF1_FLT0 LPTIM1_IC1 JPEG_TX JPEG_TX_REQ", Some(false)),
+            ("TIM3_UP TIM1_CH1 SAI1_A OCTOSPI1 DCMI_PSSI", None),
+        ] {
+            names.split(' ').for_each(|r| assert_eq!(feeds(r), want, "{r}"));
+        }
+        let way = |line: &str| gpdma_settings(&parse_plan(line).unwrap().remove(0))[0].1.clone();
+        assert_eq!([way("dma JPEG_TX"), way("dma JPEG_TX; Direction=Memory To Peripheral")], ["Peripheral To Memory", "Memory To Peripheral"]);
     }
 
     #[test]

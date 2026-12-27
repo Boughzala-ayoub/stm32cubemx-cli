@@ -27,6 +27,8 @@ struct Param {
 struct Field {
     label: String,
     choices: Vec<(String, String)>,
+    /// The groups that it stands in, from the outside in, such as 'Group 4'.
+    under: Vec<String>,
 }
 
 /// A heading of the parameter table, such as 'PWM Generation Channel 2'.
@@ -34,7 +36,8 @@ struct Field {
 struct Section {
     label: String,
     mode: String,
-    keys: Vec<String>,
+    /// Its parameters, and the only values that some of them can have here.
+    keys: Vec<(String, Vec<String>)>,
 }
 
 /// The names of one kind of peripheral.
@@ -43,6 +46,8 @@ pub struct Names {
     params: Vec<Param>,
     fields: Vec<Field>,
     sections: Vec<Section>,
+    /// The modes with a signal: the file always has a line for each one that is on.
+    wired: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +89,14 @@ impl Names {
                         p.when = if p.when.is_empty() { more.clone() } else { format!("({})&({more})", p.when) }.replace("&&", "&").replace("||", "|");
                     }
                 }
+                "PossibleValue" if !in_mode.is_empty() => {
+                    let only = tag.split_once('>').map_or("", |(_, text)| text.trim()).to_string();
+                    for i in &in_mode {
+                        if let Some((_, values)) = n.sections[*i].keys.last_mut().filter(|_| !only.is_empty()) {
+                            values.push(only.clone());
+                        }
+                    }
+                }
                 "PossibleValue" if in_param => {
                     let a = attributes(tag);
                     if let Some(p) = n.params.last_mut() {
@@ -104,7 +117,7 @@ impl Names {
                         in_mode = vec![in_mode[0], n.sections.len() - 1];
                     }
                     for i in &in_mode {
-                        n.sections[*i].keys.push(name.clone());
+                        n.sections[*i].keys.push((name.clone(), vec![]));
                     }
                 }
                 "Mode" => {
@@ -114,12 +127,13 @@ impl Names {
                     if let Some(above) = open.last_mut() {
                         above.3 = true;
                     }
-                    n.fields.push(Field { label: label.clone(), choices: vec![] });
+                    n.fields.push(Field { label: label.clone(), choices: vec![], under: open.iter().map(|(_, above, ..)| above.clone()).collect() });
                     open.push((n.fields.len() - 1, label, name, false));
                     if ends {
                         n.close(&mut open);
                     }
                 }
+                "Signal" => n.wired.extend(open.iter().map(|(_, _, name, _)| name.clone())),
                 _ if tag.starts_with("/Mode>") => n.close(&mut open),
                 _ if tag.starts_with("/RefMode>") => in_mode.clear(),
                 _ if tag.starts_with("/RefParameter>") => in_param = false,
@@ -135,6 +149,35 @@ impl Names {
         if !has_choices {
             self.fields[open.last().map_or(at, |above| above.0)].choices.push((label, name));
         }
+    }
+
+    /// The lists and boxes of the Mode pane with this name; `Group 4 > Sampling` is the one in that group.
+    fn fields(&self, key: &str) -> Vec<&Field> {
+        let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
+        let inside = |f: &&Field| above.split('>').map(norm).filter(|a| !a.is_empty()).all(|a| f.under.iter().any(|u| norm(u) == a));
+        self.fields.iter().filter(inside).filter(|f| norm(&f.label) == norm(name)).collect()
+    }
+
+    /// Has the Mode pane something with just this name?
+    pub fn has_field(&self, key: &str) -> bool {
+        !self.fields(key).is_empty()
+    }
+
+    /// Has a table of the page something with just this name?
+    pub fn has_param(&self, name: &str) -> bool {
+        self.params.iter().any(|p| norm(&p.label) == norm(name))
+    }
+
+    /// The word that a tick box stands for, such as 'Activated'.
+    pub fn is_choice(&self, key: &str, val: &str) -> bool {
+        self.fields(key).iter().any(|f| f.choices.iter().any(|(l, _)| norm(l) == norm(val)))
+    }
+
+    /// Two settings with one name, such as 'Sampling' of each group: no list has both values.
+    fn apart(&self, key: &str, a: &str, b: &str) -> bool {
+        let has = |f: &Field, v: &str| f.choices.iter().any(|(l, _)| norm(l) == norm(v));
+        let all = self.fields(key);
+        all.iter().any(|f| has(f, a)) && all.iter().any(|f| has(f, b)) && !all.iter().any(|f| has(f, a) && has(f, b))
     }
 
     /// The defaults that can be in force. More than one when the file does not show which condition holds.
@@ -207,9 +250,28 @@ fn holds(when: &str, fact: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
     }
 }
 
-/// Is this signal one of the peripheral? `S_TIM1_CH1` and `TIM1_CH1` are of TIM1.
-fn is_of(signal: &str, ip: &str) -> bool {
+/// Is this signal one of the peripheral? `S_TIM1_CH1` and `TIM1_CH1` are of TIM1. The pins of the OCTOSPIs are those of
+/// their manager, `OCTOSPIM_P2_IO0`.
+pub fn is_of(signal: &str, ip: &str) -> bool {
+    let ip = ["OCTOSPI", "XSPI"].into_iter().find(|m| ip.strip_prefix(m).is_some_and(|n| n.len() == 1) && signal.starts_with(&format!("{m}M_"))).map_or(ip.to_string(), |m| format!("{m}M"));
+    let ip = ip.as_str();
     signal.strip_prefix("S_").unwrap_or(signal).strip_prefix(ip).is_some_and(|r| r.is_empty() || r.starts_with('_'))
+}
+
+/// Pins of the plan whose signal no mode uses: the peripheral does not get them, and the code compiles all the same.
+/// Only those of the plan, because the files of ST's boards have such pins on purpose.
+pub fn loose_pins(ioc: &Ioc, steps: &[Step]) -> Vec<String> {
+    let mut of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for s in steps.iter().filter(|s| s.kind == "pin" && !s.func().is_empty()) {
+        let pin = s.name().to_uppercase();
+        let signal = pin_line(ioc, &pin, "Signal");
+        let own = signal.strip_prefix("S_").unwrap_or(signal).split('_').next().unwrap_or("");
+        let shared = ioc.0.iter().any(|(k, _)| k.strip_prefix("SH.").and_then(|k| k.strip_prefix(signal)).is_some_and(|k| k.starts_with('.')));
+        if !shared && pin_line(ioc, &pin, "Mode").is_empty() && !["", "GPIO", "GPXTI", "EVENTOUT", "DEBUG", "SYS", "RCC", "PWR"].contains(&own) && !own.starts_with("GPXTI") {
+            of.entry(own).or_default().push(pin);
+        }
+    }
+    of.into_iter().map(|(ip, pins)| format!("{} {} a signal of {ip} that no mode of the peripheral uses, so it is not connected. Set the mode that belongs to it, such as the port or the line in the Mode pane", pins.join(", "), if pins.len() == 1 { "has" } else { "have" })).collect()
 }
 
 /// The modes that are on for a peripheral, by their names in the file.
@@ -251,12 +313,19 @@ fn of_mode(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Option<V
         // a tick box can show the name of its only choice
         if all.is_empty() && (is_on(val) || is_off(val)) { names.fields.iter().map(|f| f.choices.iter().filter(|(l, _)| test(l)).collect()).filter(|c: &Vec<_>| !c.is_empty()).collect() } else { all }
     };
-    let mut fields = find(&|t| norm(t) == k);
-    if fields.is_empty() {
-        fields = find(&|t| norm(t).starts_with(&k) && whole_numbers(t, key));
+    let mut fields: Vec<Vec<&(String, String)>> = names.fields(key).iter().map(|f| f.choices.iter().collect()).collect();
+    if fields.is_empty() && !key.contains('>') {
+        fields = find(&|t| norm(t) == k);
+        if fields.is_empty() {
+            fields = find(&|t| norm(t).starts_with(&k) && whole_numbers(t, key));
+        }
     }
     if fields.is_empty() {
         return None;
+    }
+    // of several with this name the one that has the value: each group of a TSC has its own 'Sampling'
+    if !is_off(val) && !is_on(val) && fields.iter().any(|f| meant(f, val).is_some()) {
+        fields.retain(|f| meant(f, val).is_some());
     }
     let on = modes_on(ioc, ip);
     let is = |c: &&&(String, String)| on.contains(c.1.as_str());
@@ -280,6 +349,8 @@ fn of_mode(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Option<V
         differs()
     } else if !has(ioc, ip) {
         Verdict::Differs(format!("{ip} is not in the saved file"))
+    } else if wanted.iter().all(|name| names.wired.contains(*name)) {
+        Verdict::Differs(format!("{ip}: {key} is off in the saved file"))
     } else {
         Verdict::Open
     })
@@ -330,7 +401,7 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
     let above: Vec<String> = above.split('>').map(norm).filter(|a| !a.is_empty() && !(rank.is_some() && (a.contains("rank") || a.ends_with("conversionmode")))).collect();
     // a heading that stands for one of several channels: the ending of its lines in the file, and their names
     let parts: Vec<&Section> = names.sections.iter().filter(|s| above.contains(&norm(&s.label))).collect();
-    let below = |p: &Param| above.iter().all(|a| p.under.iter().any(|u| norm(u) == *a) || parts.iter().any(|s| norm(&s.label) == *a && s.keys.contains(&p.key)));
+    let below = |p: &Param| above.iter().all(|a| p.under.iter().any(|u| norm(u) == *a) || parts.iter().any(|s| norm(&s.label) == *a && s.keys.iter().any(|(k, _)| *k == p.key)));
     let in_file = |key: &str, end: &dyn Fn(&str) -> bool| -> Vec<&str> { ioc.0.iter().filter(|(k, _)| k.strip_prefix(ip).and_then(|k| k.strip_prefix('.')?.strip_prefix(key)).is_some_and(end)).map(|(_, v)| v.as_str()).collect() };
     let possible = |p: &Param| holds(&p.when, &|a| names.fact(ioc, ip, &p.key, a, 2)) != Some(false) || !in_file(&p.key, &|end| end.is_empty() || end.starts_with('-')).is_empty();
     let n = norm(name);
@@ -354,7 +425,16 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
         }
         None => parts.is_empty() || parts.iter().any(|s| on.contains(s.mode.as_str())),
     };
-    weigh(&hits, val, &format!("{ip}: {key}"), rank.is_some() || !parts.is_empty(), &lines, &|k| if is_there { names.defaults(ioc, ip, k, 2) } else { vec![] })
+    // a mode can allow other values only than the default, such as 'Indirect' for an input that takes the pin of the next one
+    let defaults = |k: &str| -> Vec<&str> {
+        let plain = names.defaults(ioc, ip, k, 2);
+        let modes = names.sections.iter().filter(|s| on.contains(s.mode.as_str()) && (parts.is_empty() || parts.iter().any(|p| p.mode == s.mode)));
+        let own: Vec<&Vec<String>> = modes.flat_map(|s| &s.keys).filter(|(key, _)| key == k).map(|(_, only)| only).collect();
+        let fits = |only: &Vec<String>| only.is_empty() || plain.iter().any(|d| only.iter().any(|o| o == d));
+        let other: Vec<&str> = own.iter().filter(|o| !fits(o)).flat_map(|o| o.iter().map(String::as_str)).collect();
+        if own.is_empty() || own.iter().any(|o| fits(o)) { [plain, other].concat() } else { other }
+    };
+    weigh(&hits, val, &format!("{ip}: {key}"), rank.is_some() || !parts.is_empty(), &lines, &|k| if is_there { defaults(k) } else { vec![] })
 }
 
 /// `16`, `0x10` or `17-1`: CubeMX keeps a number as it was typed.
@@ -474,6 +554,12 @@ impl<'a> Dictionary<'a> {
         (self.read)(file).map(|names| (names, name.as_str()))
     }
 
+    /// Do these two lines set two things that have one name?
+    fn apart(&self, a: &Step, b: &Step) -> bool {
+        let (Some((key, x)), Some((_, y))) = (a.opts.first(), b.opts.first()) else { return false };
+        norm(x) != norm(y) && self.of(&a.target).is_some_and(|(names, _)| names.apart(key, x, y))
+    }
+
     /// One line of a plan, as `single` gives it, compared with the saved file.
     fn verdict(&self, ioc: &Ioc, step: &Step, irqs: &[(String, String)]) -> Verdict {
         let why = not_in_file(ioc, step, irqs);
@@ -532,7 +618,7 @@ impl<'a> Dictionary<'a> {
         }
         let only_mode = key.to_lowercase().starts_with("mode >");
         let key = if only_mode { key[6..].trim() } else { key };
-        let mode = if key.contains('>') { None } else { of_mode(ioc, &names, ip, key, val) };
+        let mode = of_mode(ioc, &names, ip, key, val);
         mode.unwrap_or_else(|| if only_mode { Verdict::Open } else { of_table(ioc, &names, ip, key, val) })
     }
 
@@ -557,7 +643,7 @@ pub fn by_chip<W: World, T>(w: Option<&W>, ioc: &Ioc, job: impl FnOnce(&[(String
 
 /// Each line of a plan compared with the saved file, one for each setting. `irqs` as in `not_in_file`.
 pub fn compare(ioc: &Ioc, steps: &[Step], irqs: &[(String, String)], names: &Dictionary) -> Vec<(Step, Verdict)> {
-    let all = single(steps);
+    let all = single(steps, names);
     let by_hand = all.iter().any(|s| s.kind == "irq" && is_off(s.func()) && s.name().to_uppercase().contains("DMA"));
     let judge = |s: &Step| match names.verdict(ioc, s, irqs) {
         Verdict::Saved | Verdict::Open if s.kind == "dma" && !by_hand && no_interrupt(ioc, s.name()) => Verdict::Differs(format!("the interrupt of the DMA channel of {} is not on in the saved file", s.name())),
@@ -588,9 +674,9 @@ pub fn about(s: &Step) -> String {
 }
 
 /// Each setting of a plan as a line of its own; of two for the same thing the last one counts.
-pub fn single(steps: &[Step]) -> Vec<Step> {
+pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
     let mut out: Vec<Step> = vec![];
-    let same = |a: &Step, b: &Step| a.kind == b.kind && norm(&about(a)) == norm(&about(b));
+    let same = |a: &Step, b: &Step| a.kind == b.kind && norm(&about(a)) == norm(&about(b)) && !(a.kind == "set" && names.apart(a, b));
     for s in steps.iter().filter(|s| ["new", "pin", "set", "irq", "dma", "task", "queue", "clock", "toolchain"].contains(&s.kind.as_str())) {
         let gpio = s.func().is_empty() || ["gpio", "input", "output", "analog", "exti"].iter().any(|f| norm(s.func()).starts_with(f));
         let own = |(k, v): &(String, String)| Step {
@@ -671,6 +757,28 @@ fn timer_clock(ioc: &Ioc, bus: &str, noted: f64) -> Option<f64> {
     } else {
         divider.filter(|d| d.contains("HCLK") && ioc.text("Mcu.Family") != "STM32H7").map(|_| real)
     }
+}
+
+/// A bus whose clock does not fit the one before it and the divider in between. CubeMX works in the background, and now
+/// and then it saves the number of a moment ago, and with it wrong baud rates and I2C timings.
+pub fn old_clock(ioc: &Ioc) -> Option<String> {
+    if ["STM32WB", "STM32MP1"].contains(&ioc.text("Mcu.Family")) {
+        return None; // their buses hang on other clocks
+    }
+    let by = |names: &[&str]| -> Option<f64> { names.iter().find_map(|n| ioc.get(&format!("RCC.{n}"))).map_or(Some(1.0), |v| v.rsplit_once("DIV")?.1.parse().ok()) };
+    let buses: [(&str, &str, &[&str]); 5] = [
+        ("HCLKFreq_Value", "SYSCLKFreq_VALUE", &["AHBCLKDivider", "HPRE", "BMPRE"]),
+        ("AHBFreq_Value", "HCLKFreq_Value", &[]),
+        ("APB1Freq_Value", "HCLKFreq_Value", &["APB1CLKDivider", "D2PPRE1", "CDPPRE1", "PPRE1"]),
+        ("APB2Freq_Value", "HCLKFreq_Value", &["APB2CLKDivider", "D2PPRE2", "CDPPRE2", "PPRE2"]),
+        ("APB3Freq_Value", "HCLKFreq_Value", &["APB3CLKDivider", "D1PPRE", "CDPPRE"]),
+    ];
+    buses.iter().find_map(|(bus, from, dividers)| {
+        let (now, above) = (number(ioc, &format!("RCC.{bus}"))?, number(ioc, &format!("RCC.{from}"))?);
+        let right = above / by(dividers)? / if *bus == "HCLKFreq_Value" { by(&["D1CPRE", "CDCPRE", "CPRE"])? } else { 1.0 };
+        let name = |key: &str| key.split("Freq").next().unwrap_or(key).to_string();
+        ((now - right).abs() > 2.0).then(|| format!("{} is {} in the saved file, but with {} at {} it has to be {}", name(bus), say(now, "Hz"), name(from), say(above, "Hz"), say(right, "Hz")))
+    })
 }
 
 /// The peripherals of the project whose name has this form.
@@ -951,6 +1059,9 @@ pub fn warnings(ioc: &Ioc, names: &Dictionary) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod st;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -961,7 +1072,7 @@ mod tests {
     use std::path::Path;
 
     fn step(line: &str) -> Step {
-        single(&parse_plan(line).unwrap()).remove(0)
+        single(&parse_plan(line).unwrap(), &Dictionary { ips: vec![], read: &|_| None }).remove(0)
     }
 
     const XML: &str = r#"<IP>
@@ -1065,7 +1176,64 @@ mod tests {
     #[test]
     fn the_last_word_about_a_setting_counts() {
         let steps = parse_plan("TIM3: Prescaler=1; Pulse=5\npin PA5=GPIO_Output\ntim3: prescaler=2").unwrap();
+        let single = |steps: &[Step]| single(steps, &Dictionary { ips: vec![], read: &|_| None });
         assert_eq!(single(&steps).iter().map(|s| s.line.as_str()).collect::<Vec<_>>(), ["pin PA5=GPIO_Output", "TIM3: Pulse=5", "tim3: prescaler=2"]);
+    }
+
+    /// Eight data pins without the mode of their port: CubeMX and the compiler are content, and the memory never answers.
+    #[test]
+    fn pins_that_no_mode_uses_are_named() {
+        let ioc = Ioc::parse("PF0.Signal=OCTOSPIM_P2_IO0\nPF1.Signal=OCTOSPIM_P2_IO1\nPF2.Signal=OCTOSPIM_P2_IO2\nPA2.Signal=USART2_TX\nPA2.Mode=Asynchronous\nPA0.Signal=S_TIM2_CH1\nSH.S_TIM2_CH1.0=TIM2_CH1,PWM Generation1 CH1\nPC1.Signal=GPIO_Output\nPC13.Signal=GPXTI13\nPB3.Signal=I2C2_SDA");
+        let plan = |t: &str| loose_pins(&ioc, &parse_plan(t).unwrap());
+        let found = plan("pin PF0=OCTOSPIM_P2_IO0\npin pf1=OCTOSPIM_P2_IO1\npin PA2=USART2_TX\npin PA0=TIM2_CH1\npin PC1=output\npin PC13=GPIO_EXTI13\npin PB3=I2C2_SDA; pull=up");
+        assert!(found.len() == 2 && found[0].starts_with("PB3 has a signal of I2C2") && found[1].starts_with("PF0, PF1 have a signal of OCTOSPIM"), "{found:?}");
+        assert!(plan("pin PA2=USART2_TX\nOCTOSPI2: Mode=Octo SPI").is_empty()); // pins that the plan does not name may be meant so
+        assert!(is_of("OCTOSPIM_P2_IO0", "OCTOSPI2") && !is_of("OCTOSPIM_P2_IO0", "SPI2") && is_of("OCTOSPI1_IO3", "OCTOSPI1") && !is_of("USART10_TX", "USART1"));
+    }
+
+    /// Two lists have the same name, one in each group; each line is about its own.
+    #[test]
+    fn lists_with_one_name_are_told_apart_by_their_values() {
+        let group = |n: u32| format!(r#"<Mode Name="Group{n}" UserName="Group {n}"><Mode Name="S{n}" UserName="Sampling"><Mode Name="s{n}_1" UserName="G{n}_IO1"><Signal Name="G{n}_IO1"/></Mode><Mode Name="s{n}_2" UserName="G{n}_IO2"><Signal Name="G{n}_IO2"/></Mode></Mode></Mode>"#);
+        let xml = [group(1), group(4)].concat();
+        let read = |_: &str| Some(Rc::new(Names::parse(&xml)));
+        let names = Dictionary { ips: vec![("TSC".into(), "x".into())], read: &read };
+        let steps = parse_plan("TSC: Sampling=G1_IO1; Sampling=G4_IO2").unwrap();
+        assert_eq!(single(&steps, &names).len(), 2);
+        let good = "Mcu.IP0=TSC\nPB12.Mode=s1_1\nPB12.Signal=TSC_G1_IO1\nPC7.Mode=s4_2\nPC7.Signal=TSC_G4_IO2";
+        let of = |file: &str, steps: &[Step]| compare(&Ioc::parse(file), steps, &[], &names).into_iter().map(|(_, v)| v).collect::<Vec<_>>();
+        assert_eq!(of(good, &steps), [Verdict::Saved, Verdict::Saved]);
+        // either one that is missing is seen, and so is another choice in the same group
+        assert!(matches!(&of(&good.replace("s1_1", "x"), &steps)[..], [Verdict::Differs(_), Verdict::Saved]) && matches!(&of(&good.replace("s4_2", "x"), &steps)[..], [Verdict::Saved, Verdict::Differs(_)]));
+        assert!(matches!(&of(&good.replace("s4_2", "s4_1"), &steps)[..], [Verdict::Saved, Verdict::Differs(why)] if why.contains("G4_IO1")));
+        let path = parse_plan("TSC: Group 4 > Sampling=G4_IO2; Group 1 > Sampling=off").unwrap();
+        assert!(matches!(&of(good, &path)[..], [Verdict::Saved, Verdict::Differs(why)] if why.contains("G1_IO1")));
+        // of two for the same list the last one still counts
+        assert_eq!(single(&parse_plan("TSC: Sampling=G1_IO1\nTSC: Sampling=G1_IO2").unwrap(), &names).len(), 1);
+    }
+
+    /// An input of a timer that takes the pin of its neighbour can only be 'Indirect', and CubeMX does not write that down.
+    #[test]
+    fn what_a_mode_allows_comes_before_the_default() {
+        let xml = r#"<RefParameter Name="Sel" Comment="IC Selection" DefaultValue="DIRECT"><PossibleValue Value="DIRECT" Comment="Direct"/><PossibleValue Value="INDIRECT" Comment="Indirect"/></RefParameter>
+            <RefMode Name="own" Group="Input Capture Channel 1"><Parameter Name="Sel"/></RefMode>
+            <RefMode Name="next" Group="Input Capture Channel 1"><Parameter Name="Sel"><PossibleValue>INDIRECT</PossibleValue></Parameter></RefMode>"#;
+        let read = |_: &str| Some(Rc::new(Names::parse(xml)));
+        let names = Dictionary { ips: vec![("TIM2".into(), "x".into())], read: &read };
+        let of = |mode: &str, line: &str| compare(&Ioc::parse(&format!("Mcu.IP0=TIM2\nTIM2.Channel-{mode}=C_1")), &parse_plan(line).unwrap(), &[], &names).remove(0).1;
+        let line = |v: &str| format!("TIM2: Input Capture Channel 1 > IC Selection={v}");
+        assert_eq!([of("next", &line("Indirect")), of("own", &line("Direct"))], [Verdict::Saved, Verdict::Saved]);
+        assert!(matches!(of("next", &line("Direct")), Verdict::Differs(why) if why.contains("Indirect")) && matches!(of("own", &line("Indirect")), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn a_bus_clock_must_fit_the_one_before_it() {
+        let u5 = "Mcu.Family=STM32U5\nRCC.SYSCLKFreq_VALUE=160000000\nRCC.HCLKFreq_Value=160000000\nRCC.AHBFreq_Value=160000000\nRCC.APB1Freq_Value=80000000\nRCC.APB1CLKDivider=RCC_HCLK_DIV2\n";
+        let h7 = "Mcu.Family=STM32H7\nRCC.SYSCLKFreq_VALUE=400000000\nRCC.HPRE=RCC_HCLK_DIV2\nRCC.HCLKFreq_Value=200000000\nRCC.APB1Freq_Value=100000000\nRCC.D2PPRE1=RCC_APB1_DIV2\n";
+        assert_eq!([old_clock(&Ioc::parse(u5)), old_clock(&Ioc::parse(h7)), old_clock(&Ioc::parse("Mcu.Family=STM32F4\n"))], [None, None, None]);
+        assert_eq!(old_clock(&Ioc::parse(&u5.replace("AHBFreq_Value=16", "AHBFreq_Value=8"))).unwrap(), "AHB is 80 MHz in the saved file, but with HCLK at 160 MHz it has to be 160 MHz");
+        assert!(old_clock(&Ioc::parse(&h7.replace("RCC.HPRE=RCC_HCLK_DIV2\n", ""))).unwrap().starts_with("HCLK is 200 MHz"));
+        assert!(old_clock(&Ioc::parse(&u5.replace("CLKDivider=RCC_HCLK_DIV2", "CLKDivider=RCC_HCLK_DIV1"))).unwrap().contains("APB1"));
     }
 
     #[test]

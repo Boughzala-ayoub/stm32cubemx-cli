@@ -10,6 +10,7 @@ type Dialog = (&'static str, &'static str, &'static [&'static str]);
 #[derive(PartialEq)]
 enum Kind {
     List(&'static [&'static str]),
+    Spin(&'static [&'static str]),
     Tick,
     Param,
 }
@@ -36,6 +37,19 @@ const SETTINGS: &[Setting] = &[
     ("ADC1", "Injected > Rank 1 > Sampling Time", Param, "3", None),
     ("PWR", "Power Regulator", List(&["LDO", "SMPS"]), "LDO", None),
     ("RCC", "Low Speed Clock (LSE)", List(&["Disable", "BYPASS Clock Source", "Crystal/Ceramic Resonator"]), "Crystal/Ceramic Resonator", None),
+    ("TSC", "Group 1 > Sampling", List(&["Disable", "G1_IO1", "G1_IO2"]), "Disable", None),
+    ("TSC", "Group 1 > Shield", List(&["Disable", "G1_IO1", "G1_IO2"]), "Disable", None),
+    ("TSC", "Group 4 > Sampling", List(&["Disable", "G4_IO1", "G4_IO2"]), "Disable", None),
+    ("TSC", "Filter", Tick, "false", None),
+    ("TSC", "Address valid", Tick, "false", None),
+    ("TSC", "Software NSS", Tick, "false", None),
+    ("TSC", "Width", Spin(&["Disable", "8 bits", "24 bits"]), "Disable", None),
+    ("TSC", "Timing", Param, "0x10", Some(("SPI1", "Mode"))),
+    ("TSC", "Timing Time (ns)", Param, "5", None),
+    ("TIM2", "Channel1", List(&["Disable", "Indirect"]), "Disable", Some(("TIM2", "Channel2"))),
+    ("TIM2", "Channel2", List(&["Disable", "Direct"]), "Disable", None),
+    ("TIM2", "One > Polarity", Param, "Rising", Some(("TIM2", "Channel1"))),
+    ("TIM2", "Two > Polarity", Param, "Rising", Some(("TIM2", "Channel2"))),
     ("GPDMA1", "Channel 10 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
     ("GPDMA1", "Channel 1 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
     ("GPDMA1", "Channel 0 - 2 Words Internal FIFO", CHANNEL, "Disable", None),
@@ -49,7 +63,7 @@ const SETTINGS: &[Setting] = &[
     ("GPDMA1", "CH1 > Source Address Increment After Transfer", Param, "Disabled", None),
 ];
 const CHANNEL: Kind = List(&["Disable", "Standard Request Mode"]);
-const PAGES: [&str; 7] = ["ADC1", "GPDMA1", "GPIO", "PWR", "RCC", "SPI1", "SYS"];
+const PAGES: [&str; 9] = ["ADC1", "GPDMA1", "GPIO", "PWR", "RCC", "SPI1", "SYS", "TIM2", "TSC"];
 
 #[derive(Default)]
 struct Fake {
@@ -71,6 +85,11 @@ struct Fake {
     chip: Option<Chip>,
     search: String,
     divider: i32,
+    /// The groups of the Mode pane are open, and how far it is scrolled down.
+    groups_open: bool,
+    scrolled: i32,
+    /// So many saves write an old number for the clock of a bus.
+    old_clock: u32,
     list: String,
     focus: String,
     typed: String,
@@ -96,6 +115,8 @@ struct Fake {
     red_for_good: bool,
     /// The folder of the last project is gone; CubeMX says so when its page is left.
     no_drive: bool,
+    /// Setting the first one brings the default of the second one back.
+    resets: Option<(&'static str, &'static str)>,
     /// A value that CubeMX does not take before the clock is set.
     refuses: Option<&'static str>,
     /// A value that is no more than a pink cross.
@@ -107,6 +128,7 @@ struct Fake {
     /// The dialog in front closes when it is read; this one follows a second later.
     fleeting: Option<(f64, Dialog)>,
     signs: Vec<(String, bool)>,
+    no_refresh: bool,
 }
 
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
@@ -141,6 +163,9 @@ impl Fake {
         let need = SETTINGS.iter().find(|s| s.0 == page && s.1 == key).and_then(|s| s.4);
         if need.is_none_or(|(p, k)| self.get(p, k) != "Disable") {
             self.set.insert(format!("{page}.{key}"), val.into());
+            if let Some((_, other)) = self.resets.filter(|(this, _)| *this == key) {
+                self.set.remove(&format!("{page}.{other}"));
+            }
             self.title = self.title.replace(".ioc:", ".ioc*:");
         }
     }
@@ -149,9 +174,27 @@ impl Fake {
         self.dialogs.front()
     }
 
-    fn mode_rows(&self) -> Vec<(&'static str, &'static Kind, i32)> {
-        let rows = SETTINGS.iter().filter(|s| s.0 == self.page && s.2 != Param && !self.lost_track).enumerate();
-        rows.map(|(i, s)| (s.1, &s.2, 240 + 30 * i as i32)).filter(|(.., y)| *y + 20 < self.divider).collect()
+    /// Every row of the Mode pane, in view or not: a list or tick box, or the heading of a group.
+    fn mode_rows(&self) -> Vec<El> {
+        let (mut out, mut group): (Vec<El>, &str) = (vec![], "");
+        for (_, key, kind, ..) in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 != Param && !self.lost_track) {
+            let (above, name) = key.split_once(" > ").unwrap_or(("", key));
+            if above != group {
+                group = above;
+                out.extend((!above.is_empty()).then(|| el("tree item", above, "", [480, 0, 300, 20])));
+            }
+            let val = self.get(&self.page, key);
+            let e = match kind {
+                List(items) => El { row_label: name.into(), items: items.iter().map(|i| i.to_string()).collect(), ..el("combo box", name, &val, [500, 0, 300, 20]) },
+                Spin(items) => El { row_label: name.into(), items: items.iter().map(|i| i.to_string()).collect(), ..el("spin box", name, &val, [500, 0, 300, 20]) },
+                _ => El { checked_state: val, ..el("check box", name, "", [500, 0, 300, 20]) },
+            };
+            out.extend((above.is_empty() || self.groups_open).then(|| El { col_header: key.to_string(), ..e }));
+        }
+        for (i, e) in out.iter_mut().enumerate() {
+            (e.rect.y, e.row) = (240 + 30 * i as i32 - self.scrolled, i as i32);
+        }
+        out
     }
 
     /// Rows of the table: the name, and the key of a value or nothing for the head of a section.
@@ -159,6 +202,7 @@ impl Fake {
         let mut out = vec![];
         let hidden = |s: &Setting| match s.1.strip_prefix("Rank ").map(|r| r.split_at(1)) {
             Some((n, rest)) => n.parse::<usize>().unwrap() > self.ranks || !rest.is_empty() && self.unfolded != n,
+            None if s.0 == "TIM2" => s.4.is_some_and(|(p, k)| self.get(p, k) == "Disable"),
             None => s.1 == "Number Of Conversion" && self.get("ADC1", "Enable Regular Conversions") != "Enable",
         };
         if self.page == "ADC1" && self.channel == "NVIC Settings" {
@@ -257,15 +301,11 @@ impl Fake {
         out.push(el("label", &format!("{} Mode and Configuration", self.page), "", [400, 180, 640, 20]));
         out.push(el("label", "Mode", "", [400, 200, 640, 20]));
         out.push(el("label", "Configuration", "", [400, self.divider, 640, 20]));
-        for (key, kind, y) in self.mode_rows() {
-            let val = self.get(&self.page, key);
-            out.push(match kind {
-                List(items) => El { row_label: key.into(), items: items.iter().map(|i| i.to_string()).collect(), ..el("combo box", key, &val, [500, y, 300, 20]) },
-                _ => El { checked_state: val, ..el("check box", key, "", [500, y, 300, 20]) },
-            });
-            if let (List(items), true) = (kind, self.list == key) {
-                out.extend(items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
+        for e in self.mode_rows().into_iter().filter(|e| e.rect.y > 224 && e.rect.y + 20 < self.divider) {
+            if self.list == e.col_header && !self.list.is_empty() {
+                out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
             }
+            out.push(e);
         }
         let on = |n: &&&str| self.page == "GPDMA1" && (**n == "All Channels" || self.get("GPDMA1", &format!("Channel {} - 2 Words Internal FIFO", &n[2..])).starts_with("Standard"));
         for (i, name) in ["All Channels", "CH1", "CH0"].iter().filter(on).enumerate() {
@@ -300,7 +340,8 @@ impl Fake {
         let own: String = self.set.iter().filter(|(k, _)| self.forgets == 0 || *k != "SPI1.Data Size").map(|(k, v)| format!("{k}={v}\n")).collect();
         self.forgets = self.forgets.saturating_sub(1);
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nPA13.Signal=SWDIO\n{own}")).unwrap();
+        let clock = if self.old_clock > 0 { "RCC.HCLKFreq_Value=160000000\nRCC.APB1Freq_Value=80000000\n" } else { "" };
+        std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nPA13.Signal=SWDIO\n{own}")).unwrap();
         // two saves within one tick of the real clock would have the same time
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs_f64(self.t);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
@@ -355,21 +396,23 @@ impl Fake {
             }
             "text" => (self.focus, self.fresh) = (if e.name.is_empty() { "field".into() } else { e.name }, false),
             "combo box" if e.name == "FindPeripheralComboBox" => self.focus = if x < 194 { "search".into() } else { String::new() },
-            "combo box" => self.list = e.name,
+            "combo box" => self.list = e.col_header,
+            "spin box" => (self.focus, self.typed) = (e.col_header, e.value),
             "radio button" if self.dialog().is_some() => self.typed = e.name,
             "radio button" => {
                 let src = if e.rect.y < 350 { "HSI" } else { "PLLCLK" };
+                self.old_clock = self.old_clock.saturating_sub(self.set.contains_key("mux") as u32);
                 self.dead_clock &= self.set.get("mux").is_some_and(|m| m == src);
                 self.set.insert("mux".into(), src.into());
             }
             "check box" => {
-                let on = self.get(&self.page, &e.name) != "true";
-                self.put(&self.page.clone(), &e.name, &on.to_string());
+                let on = self.get(&self.page, &e.col_header) != "true";
+                self.put(&self.page.clone(), &e.col_header, &on.to_string());
             }
             "list item" if !list.is_empty() => self.put(&self.page.clone(), &list, &e.name),
             "list item" if was == "search" => {
                 if !self.lost_track && self.closed_page != e.name {
-                    self.page = e.name;
+                    (self.page, self.groups_open, self.scrolled) = (e.name, false, 0);
                 }
                 self.search = String::new();
             }
@@ -452,18 +495,27 @@ impl World for Fake {
         let win = |title: &str, is_dialog| Win { title: title.into(), is_dialog, is_popup: false, rect: Rect { x: 0, y: 0, width: 1920, height: 1080 } };
         let mut s = Snap { ok: true, elements: self.elements(), windows: vec![win(&self.title, false)], ..Default::default() };
         s.windows.extend(self.dialog().map(|d| win(d.0, true)));
+        s.rows = if tables && self.dialog().is_none() && self.tab.starts_with("Pinout") { self.mode_rows() } else { vec![] };
         if tables && self.dialog().is_none() && self.tab.starts_with("Pinout") {
             let cells = |(i, (name, key)): (usize, (&str, Option<&str>))| {
                 let y = self.divider + 70 + 20 * i as i32;
                 let val = key.map_or(String::new(), |k| self.shows(k));
                 let name = self.starred(name, key);
-                vec![Cell { name: name.clone(), text: name, screen_y: y, ..Default::default() }, Cell { text: val.clone(), value: val, editable: key.is_some(), screen_y: y, ..Default::default() }]
+                let locked = key == Some("Timing") && self.get("SPI1", "Mode") == "Disable";
+                vec![Cell { name: name.clone(), text: name, screen_y: y, ..Default::default() }, Cell { text: val.clone(), value: val, editable: key.is_some() && !locked, screen_y: y, ..Default::default() }]
             };
             s.tables = vec![Table { table_rect: Rect { x: 400, y: self.divider + 60, width: 600, height: 400 }, rows: self.params().into_iter().enumerate().map(cells).collect(), ..Default::default() }];
+            if self.page == "GPIO" && self.get("SPI1", "Mode") != "Disable" {
+                let cell = |head: &str, text: &str| Cell { col_header: head.into(), name: text.into(), screen_y: self.divider + 70, ..Default::default() };
+                s.tables.push(Table { headers: vec!["Pin Name".into()], rows: vec![vec![cell("Pin Name", "PB1"), cell("Signal on Pin", "SPI1_SCK")]], ..s.tables[0].clone() });
+            }
         }
         Some(s)
     }
     fn focused(&mut self) -> Option<El> {
+        if let Some(e) = self.mode_rows().into_iter().find(|e| e.role == "spin box" && e.col_header == self.focus) {
+            return Some(el("text", "", &self.typed, [e.rect.x, e.rect.y, 200, 20]));
+        }
         let row = self.params().iter().position(|(_, k)| *k == Some(self.focus.as_str()))? as i32;
         Some(el("text", "", &self.typed, [700, self.divider + 60 + 20 * row, 300, 20]))
     }
@@ -487,7 +539,10 @@ impl World for Fake {
         match act {
             Act::Click { x, y, .. } => self.click(*x, *y),
             Act::Drag { y2, .. } => self.divider = *y2,
-            Act::Scroll { .. } => {}
+            Act::Scroll { .. } | Act::Show { tree: false, .. } => {}
+            Act::Show { rect, .. } => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
+            Act::Unfold { .. } => self.groups_open = true,
+            Act::Refresh(on) => self.no_refresh = !on,
             Act::Type(text) => {
                 assert!(!self.focus.is_empty() || !self.dialogs.is_empty(), "{text} is typed, but the cursor is in no field that can be seen");
                 let field = if self.focus == "search" { &mut self.search } else { &mut self.typed };
@@ -502,6 +557,7 @@ impl World for Fake {
                 "esc" => self.list = String::new(),
                 "ctrl+s" if self.file.is_empty() => (self.typed, _) = (String::new(), self.dialogs.push_back(("Save Project As", "Folder", &["Save"]))),
                 "ctrl+s" => self.save(),
+                "ctrl+n" if !self.no_refresh => panic!("CubeMX would read its whole catalogue again"),
                 "ctrl+n" => (self.typed, _) = (String::new(), self.dialogs.push_back(("New Project", "", &["Start Project"]))),
                 "ctrl+l" => {
                     self.dialogs.extend(self.ask_to_save.take());
@@ -550,7 +606,11 @@ impl World for Fake {
         self.chip.clone().ok_or("no chip".into())
     }
     fn names(&self, _: &str) -> Option<Rc<check::Names>> {
-        Some(Rc::new(check::Names::parse(r#"<RefParameter Name="Data Size" Comment="Data Size" DefaultValue="8" Type="integer"/>"#)))
+        Some(Rc::new(check::Names::parse(
+            r#"<RefParameter Name="Data Size" Comment="Data Size" DefaultValue="8" Type="integer"/><RefParameter Name="Late" Comment="Late" DefaultValue="8" Type="integer"/><RefParameter Name="Polarity" Comment="Polarity" DefaultValue="0" Type="integer"/>
+            <Mode Name="F" UserName="Filter"><Mode Name="F_on" UserName="Activated"/></Mode><Mode Name="A" UserName="Address"><Mode Name="A8" UserName="8 bits"/></Mode>
+            <Mode Name="N" UserName="NSS Management"><Mode Name="N_soft" UserName="Software NSS"/><Mode Name="N_hard" UserName="Hardware NSS"/></Mode>"#,
+        )))
     }
     fn compile(&mut self, _: &Path) -> Result<Built, String> {
         Ok(Built { ok: true, ..Default::default() })
@@ -585,6 +645,7 @@ fn a_plan_is_done_and_sending_it_again_changes_nothing() {
     let v = send(&mut w, &mut s, &plan);
     assert_eq!(v["status"], "applied", "{v:#}");
     assert_eq!((w.get("SPI1", "Mode"), w.get("SPI1", "Data Size"), w.get("ADC1", "IN0")), ("Transmit Only Master".into(), "16".into(), "true".into()));
+    assert!(!w.no_refresh); // and may do so for the user
     assert!(failed_at_first().is_empty() && w.signs.iter().any(|(t, _)| t.contains("SPI1: Data Size=16")) && w.signs.last().unwrap().0.is_empty());
     let v = send(&mut w, &mut s, &plan);
     assert_eq!(steps(&v).iter().filter(|s| s.starts_with("already_set")).count(), 4, "{v:#}");
@@ -636,6 +697,11 @@ fn the_folder_of_the_last_project_does_not_matter() {
     let v = send(&mut w, &mut s, &format!("SPI1: Data Size=16\nsave {}", own.0.join("a/a.ioc").display()));
     assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16", "{v:#}");
     assert_eq!(w.pressed, ["Project Manager Settings: OK"]);
+    // it is there already when the work starts
+    let gone = ("Project Manager Settings", "The Project Location path is invalid. The Drive [P:] does not exist in your system", &["OK"][..]);
+    w.dialogs.push_back(gone);
+    let v = send(&mut w, &mut s, "SPI1: Data Size=8");
+    assert!(v["status"] == "applied" && w.dialogs.is_empty() && w.pressed.last().is_some_and(|p| p == "Project Manager Settings: OK"), "{:?} {v:#}", w.pressed);
 }
 
 /// The question about a red clock hides the page: that is no clean page.
@@ -1098,6 +1164,63 @@ fn an_impossible_pin_is_refused_before_the_first_click() {
     assert!(w.acts > 0 && w.get("SPI1", "Data Size") == "16" && v["next"].as_str().unwrap().starts_with("Everything else"), "{v:#}");
     let v = send(&mut w, &mut s, "pin PB1=SPI1_SCK\npin PB12=output");
     assert!(v["not_done"].as_array().unwrap().len() == 1, "{v:#}");
+}
+
+/// CubeMX takes the mode of channel 1 only after the one of channel 2. Before that 'Polarity' fits channel 2 alone, and
+/// the value went there without a word.
+#[test]
+fn a_value_waits_for_every_mode_of_its_line() {
+    let _own = own_folder();
+    let chip = Chip { ips: vec![("TIM2".into(), "x".into())], ..small_chip() };
+    let (mut w, mut s) = (Fake { chip: Some(chip.clone()), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\nTIM2: Channel1=Indirect; Channel2=Direct; Polarity=Falling");
+    let left = v["not_done"].as_array().unwrap();
+    assert!(left.len() == 1 && left[0]["why"].as_str().unwrap().contains("fits several rows"), "{v:#}");
+    assert_eq!([w.get("TIM2", "One > Polarity"), w.get("TIM2", "Two > Polarity"), w.get("TIM2", "Channel1")], ["Rising", "Rising", "Indirect"]);
+    let v = send(&mut w, &mut s, "TIM2: One > Polarity=Falling");
+    assert!(v["status"] == "applied" && w.get("TIM2", "One > Polarity") == "Falling" && w.get("TIM2", "Two > Polarity") == "Rising", "{v:#}");
+}
+
+/// The file has no line for a default, so it cannot tell that a later line has reset a value.
+#[test]
+fn a_value_that_a_later_line_resets_is_set_again() {
+    let own = own_folder();
+    let file = own.0.join("demo/demo.ioc").display().to_string();
+    let chip = Chip { ips: vec![("TSC".into(), "x".into())], ..small_chip() };
+    let (mut w, mut s) = (Fake { chip: Some(chip), resets: Some(("Width", "Timing Time (ns)")), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &format!("new STM32F429ZIT6\nTSC: Timing Time (ns)=7\nTSC: Width=8 bits\nsave {file}"));
+    assert!(v["status"] == "applied" && w.get("TSC", "Timing Time (ns)") == "7" && w.title.contains("demo.ioc:"), "{v:#}");
+    assert!(steps(&v).contains(&"applied: TSC: Timing Time (ns)=7 (again, a later line had reset it)"), "{v:#}");
+    // nothing is touched when all is still in place
+    w.resets = None;
+    let before = w.acts;
+    let v = send(&mut w, &mut s, &format!("TSC: Timing Time (ns)=7\nsave {file}"));
+    assert!(v["status"] == "applied" && w.acts - before < 12 && !steps(&v).iter().any(|s| s.contains("again")), "{} {v:#}", w.acts - before);
+}
+
+#[test]
+fn a_question_is_shown_without_html() {
+    let shown = "<html>\n  <head>\n    <style>a { }</style>\n  </head>\n  <body>\n    &#160; - ICACHE must be on &amp; ready.<br>Do you still want to generate code ? </b>\n  </body>\n</html>";
+    assert_eq!(plain(shown), "- ICACHE must be on & ready. Do you still want to generate code ?");
+    assert_eq!(plain("The value  a < b"), "The value  a < b");
+}
+
+/// CubeMX puts the signals of a mode on their pins by itself. Where only one pin is possible a look is enough.
+#[test]
+fn a_mode_places_the_signals_that_have_one_pin() {
+    let step = |line: &str| parse_plan(line).unwrap().remove(0);
+    let mut chip = small_chip();
+    assert!(one_place(&chip, &step("pin PB1=SPI1_SCK")) && !one_place(&chip, &step("pin PB3=SPI1_SCK")));
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { chip: Some(chip.clone()), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\npin PB1=SPI1_SCK\nSPI1: Mode=Full-Duplex Master");
+    let did: Vec<&str> = steps(&v).into_iter().filter(|s| s.contains("SPI1")).collect();
+    assert!(v["status"] == "applied" && did == ["applied: SPI1: Mode=Full-Duplex Master", "applied: pin PB1=SPI1_SCK"], "{v:#}");
+    // without the mode in the plan, or with a second pin that can have it, the pin comes first as before
+    chip.pins[1].2.push("SPI1_SCK".into());
+    assert!(!one_place(&chip, &step("pin PB1=SPI1_SCK")));
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\npin PB1=SPI1_SCK");
+    assert!(v["status"] == "not_applied", "{v:#}"); // this CubeMX has no picture of the chip to click on
 }
 
 /// The field 'Request' on the tab 'All Channels' is only a caption: a project that has it filled in compiles, and its
@@ -1710,4 +1833,92 @@ fn the_lists_on_the_screen_are_those_of_st_files() {
     let _ = r.close_pin_list();
     println!("{}: {seen} pins, {} differ\n{}", chip.part, bad.len(), bad.join("\n"));
     assert!(bad.is_empty());
+}
+
+/// Each group of a touch controller has its own 'Sampling', and all but the first are folded or out of view.
+#[test]
+fn of_several_lists_with_one_name_the_one_with_the_value_is_set() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { divider: 320, chip: Some(Chip { ips: vec![("TSC".into(), "x".into())], ..Default::default() }), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "TSC: Sampling=G1_IO2; Sampling=G4_IO1; Filter=Activated");
+    assert!(v["status"] == "applied" && failed_at_first().is_empty(), "{v:#}");
+    assert_eq!([w.get("TSC", "Group 1 > Sampling"), w.get("TSC", "Group 4 > Sampling"), w.get("TSC", "Filter")], ["G1_IO2", "G4_IO1", "true"]);
+    // where only one choice is left CubeMX shows a tick box with its name
+    let v = send(&mut w, &mut s, "TSC: NSS Management=Software NSS");
+    assert!(v["status"] == "applied" && w.get("TSC", "Software NSS") == "true" && failed_at_first().is_empty(), "{v:#}");
+    assert!(send(&mut w, &mut s, "TSC: NSS Management=Hardware NSS")["not_done"].to_string().contains("no setting 'NSS Management' now"));
+    let v = send(&mut w, &mut s, "TSC: Group 4 > Sampling=Disable");
+    assert!(v["status"] == "applied" && [w.get("TSC", "Group 1 > Sampling"), w.get("TSC", "Group 4 > Sampling")] == ["G1_IO2", "Disable"], "{v:#}");
+}
+
+/// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.
+#[test]
+fn a_notice_is_no_question() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    w.dialogs.push_back(("Configuration warning", "The write FIFO enable/disable feature applies to all NOR/PSRAM banks.", &["OK"]));
+    let v = send(&mut w, &mut s, "TSC: Width=8 bits");
+    assert!(v["status"] == "applied" && w.pressed == ["Configuration warning: OK"] && steps(&v).iter().any(|s| s.contains("CubeMX said: Configuration warning") && s.contains("all NOR/PSRAM banks")), "{v:#}");
+    for (title, text, buttons) in [("Warning", "The pin conflict cannot be solved", &["OK"][..]), ("Warning", "Your pins will be reset", &["OK"]), ("Warning", "Go on with the other pins?", &["OK", "Cancel"]), ("Update", "A new package was installed", &["OK"])] {
+        w.dialogs.push_back((title, text, buttons));
+        let v = send(&mut w, &mut s, "TSC: Width=24 bits");
+        assert!(v["status"] == "needs_user_decision" && w.dialogs.len() == 1, "{v:#}");
+        (w.dialogs, s.pending) = (Default::default(), None);
+    }
+}
+
+/// The number of address lines of FMC is not a list but a field with arrows.
+#[test]
+fn a_field_with_arrows_in_the_mode_pane_is_set() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let v = send(&mut w, &mut s, "TSC: Width=24 bits");
+    assert!(v["status"] == "applied" && w.get("TSC", "Width") == "24 bits" && failed_at_first().is_empty(), "{v:#}");
+    let v = send(&mut w, &mut s, "TSC: Width=26 bits");
+    assert!(v["not_done"].to_string().contains("On offer") && w.get("TSC", "Width") == "24 bits", "{v:#}");
+}
+
+/// 'Address valid' and 'Timing Time (ns)' are other settings than 'Address' and 'Timing', which cannot be set now.
+#[test]
+fn a_setting_is_not_mixed_up_with_one_that_has_a_longer_name() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { chip: Some(Chip { ips: vec![("TSC".into(), "x".into())], ..Default::default() }), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "TSC: Address=8 bits; Timing=0x20");
+    let why = v["not_done"].to_string();
+    assert!(why.contains("no setting 'Address' now. ST has a setting with this name") && why.contains("'Timing' is read-only now and shows '0x10'"), "{v:#}");
+    assert_eq!([w.get("TSC", "Address valid"), w.get("TSC", "Timing Time (ns)")], ["false", "5"]);
+    // the value that it has already is right, and one that another line sets free is set at the end
+    assert_eq!(send(&mut w, &mut s, "TSC: Timing=0x10")["status"], "applied");
+    let v = send(&mut w, &mut s, "TSC: Timing=0x20\nSPI1: Mode=Transmit Only Master");
+    assert!(v["status"] == "applied" && w.get("TSC", "Timing") == "0x20" && steps(&v).iter().any(|s| s.ends_with("(worked at the end)")), "{v:#}");
+}
+
+/// The user clicks while the new project loads and asks about TrustZone: the question stays answered by the plan.
+#[test]
+fn a_new_project_goes_on_where_the_user_came_in() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { bare: 3, ..Fake::new() }, Session::default());
+    let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+    r.starting = "STM32F429ZIT6".into();
+    r.s.title = "STM32CubeMX old.ioc: STM32F429ZITx".into();
+    r.w.title = "STM32CubeMX Untitled: STM32F429ZITx".into();
+    r.w.dialogs.push_back(("TrustZone feature available", "Do you want to create a new project :", &["No", "Yes"]));
+    r.w.user_until = 1.0;
+    let done = r.op_new(&parse_plan("new STM32F429ZIT6; trustzone=off").unwrap()[0]);
+    assert!(done.is_ok() && r.receipts.last().is_some_and(|r| r.status == DONE) && r.starting.is_empty(), "{:?}", r.receipts);
+    assert_eq!(w.pressed, ["TrustZone feature available: No"]);
+}
+
+/// CubeMX counts in the background: a save in between has the old clock of a bus, and rates that are worked out with it.
+#[test]
+fn an_old_clock_in_the_file_is_counted_again() {
+    let own = own_folder();
+    let plan = |n: &str| format!("new STM32F429ZIT6\nclock source=PLL\nsave {}", own.0.join(format!("{n}/{n}.ioc")).display());
+    let (mut w, mut s) = (Fake { old_clock: 2, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, &plan("a"));
+    assert!(v["status"] == "applied" && w.old_clock == 0 && v["doubts"].is_null() && !s.reopened && failed_at_first().iter().any(|(f, how)| f == "saved clock" && how.contains("source")), "{v:#}");
+    // one that stays is said, and the project is opened again once only
+    w.old_clock = 1000;
+    let v = send(&mut w, &mut s, &plan("b"));
+    assert!(v["status"] == "applied" && s.reopened && v["doubts"].to_string().contains("APB1 is 80 MHz in the saved file"), "{v:#}");
 }

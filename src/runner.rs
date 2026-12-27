@@ -5,13 +5,13 @@
 //! plan, then after opening the saved project again. When CubeMX itself stops, it is started again.
 
 use crate::{
-    check::{self, Verdict},
+    check::{self, Names, Verdict},
     compile::{self, Built},
     learn::{self, Rule, Taught},
     mx::{Act, Cell, Chip, El, Health, Picture, Rect, Snap, Win, World, first},
     re,
     session::{self, Ask, Entry, Failed, Run, Session},
-    text::{Ioc, Step, best, context_of, covers_exti, dma_settings, exti_wanted, gpdma_settings, gpio_words, ioc_lines, is_off, is_on, list, mhz, norm, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers, words},
+    text::{Ioc, Step, best, context_of, covers_exti, dma_settings, exti_wanted, feeds, gpdma_settings, gpio_words, ioc_lines, is_off, is_on, list, mhz, norm, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers},
 };
 use serde_json::{Value, json};
 use std::{
@@ -51,6 +51,9 @@ const DONE: Status = "applied";
 const SAME: Status = "already_set";
 const BAD: Status = "not_applied";
 
+/// The rank of a pin that is only looked at after the modes, see `one_place`.
+const PLACED: f64 = 3.3;
+/// How often a line is tried.
 const TRIES: u32 = 3;
 const RESTARTS: u32 = 2;
 /// A window that has not reacted for so long hangs.
@@ -59,6 +62,9 @@ const PATIENCE: f64 = 180.0;
 /// CubeMX 6 fills pins with exactly these: free, power, assigned, reset or boot.
 // free and fixed pins, then those with a function: in use, not in use yet, and of a peripheral that is off
 const PIN_COLOURS: [[u8; 3]; 5] = [[185, 196, 202], [255, 246, 204], [0, 204, 68], [187, 204, 0], [255, 211, 0]];
+const NO_DRIVE: &str = "Project Manager Settings";
+/// The page has nothing with this name.
+const ABSENT: &str = " has no setting ";
 /// The page is in CubeMX's own list and does not open.
 const NO_PAGE: &str = "CubeMX does not open its page";
 /// The window that asks for a project file.
@@ -80,9 +86,14 @@ const MADE: &str = "The chip and its security are chosen when a project is made"
 
 fn hopeless(why: &str) -> bool {
     !why.starts_with(REFUSED) && re!(
-        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
+        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
     )
     .is_match(why)
+}
+
+/// No use to try it again at once, but the rest of the plan can bring it: the interrupt of a peripheral that was not on yet.
+fn waits(why: &str) -> bool {
+    re!(r"not one clear|is read-only now").is_match(why)
 }
 
 /// CubeMX itself may have lost track.
@@ -144,6 +155,8 @@ pub struct Runner<'a, W: World> {
     going: bool,
     /// The window that asks for a project file is ours.
     opening: bool,
+    /// The part whose new project loads now: its chip was chosen and Start Project pressed.
+    starting: String,
     /// Until when it makes no sense to look for the way back to the project again.
     stuck: f64,
     doing: String,
@@ -177,6 +190,7 @@ impl<'a, W: World> Runner<'a, W> {
             sure: false,
             going: false,
             opening: false,
+            starting: String::new(),
             stuck: 0.0,
             doing: String::new(),
             signed: 0.0,
@@ -300,7 +314,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.sure = false;
         let was = std::mem::take(&mut self.s.title);
         self.refresh()?;
-        if !was.is_empty() && was != self.s.title {
+        if !was.is_empty() && was != self.s.title && self.starting.is_empty() {
             self.s.title = was;
             return Err(Stop::Busy);
         }
@@ -423,7 +437,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn read_dialog(&mut self, title: &str) -> R<(String, Vec<El>)> {
         let snap = self.look(title, false)?;
         let els = if snap.dialogs().iter().any(|d| d.title == title) { snap.elements.clone() } else { vec![] };
-        let text: Vec<&str> = els.iter().filter(|e| ["label", "text"].contains(&e.role.as_str())).map(|e| first(&[&e.name, &e.value])).filter(|t| !t.is_empty()).collect();
+        let text: Vec<String> = els.iter().filter(|e| ["label", "text"].contains(&e.role.as_str())).map(|e| plain(first(&[&e.name, &e.value]))).filter(|t| !t.is_empty()).collect();
         Ok((text.join(" | "), els))
     }
 
@@ -466,6 +480,14 @@ impl<'a, W: World> Runner<'a, W> {
             if !title.is_empty() && (ready || !wanted.is_empty()) {
                 if wanted.is_empty() && generated(&flat, &names) {
                     wanted = "close".into(); // it only says that the code is there
+                }
+                // the folder of the last project is gone, such as one on a USB stick: said when Project Manager is left, and at times by itself
+                if wanted.is_empty() && title == NO_DRIVE && flat.contains("project location path is invalid") {
+                    wanted = "ok".into();
+                }
+                if wanted.is_empty() && is_notice(&whole, &els, &names) {
+                    wanted = names[0].clone();
+                    self.receipts.push(Receipt { step: format!("CubeMX said: {}", whole.chars().take(300).collect::<String>()), status: "ok", message: String::new() });
                 }
                 if wanted.is_empty() {
                     let ioc = self.project_path(&text);
@@ -691,6 +713,7 @@ impl<'a, W: World> Runner<'a, W> {
     // ---- getting around -----------------------------------------------------------------------------------
 
     fn tab(&mut self, name: &str) -> R<bool> {
+        self.no_drive()?;
         if TOPS.contains(&name) {
             self.back_to_project()?;
         }
@@ -698,12 +721,13 @@ impl<'a, W: World> Runner<'a, W> {
         if !tab.is("selected") {
             self.click(&tab)?;
             self.settle(0.05)?;
-            // CubeMX says so when Project Manager is left and the folder of the last project is gone, such as one on a USB stick
-            if self.dialogs()?.iter().any(|t| t == "Project Manager Settings") {
-                self.guard(&[("project location path is invalid", "OK")])?;
-            }
+            self.no_drive()?;
         }
         Ok(true)
+    }
+
+    fn no_drive(&mut self) -> R {
+        if self.dialogs()?.iter().any(|t| t == NO_DRIVE) { self.guard(&[]) } else { Ok(()) }
     }
 
     /// The Home page has none of the project's tabs, and the LPBAM page has two of its own with the same names. The bar
@@ -844,6 +868,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.sign(name, 15);
         let n = self.receipts.len();
         let (mut rec, mut entry, mut tries) = (Receipt { step: name.into(), ..Default::default() }, 0, 0);
+        let most = if self.round == Round::First { TRIES } else { 2 };
         let end = loop {
             match f(self) {
                 Ok(status) => {
@@ -861,13 +886,15 @@ impl<'a, W: World> Runner<'a, W> {
                     if tries == 1 {
                         entry = self.note_failure(name, &why);
                     }
-                    let last = tries >= TRIES || hopeless(&why) || why.starts_with(REFUSED);
+                    // a page that was left and opened again and still has nothing with this name will not get it by waiting
+                    let absent = why.contains(ABSENT);
+                    let last = tries >= most || hopeless(&why) || why.starts_with(REFUSED) || absent && (why == rec.message || self.round != Round::First);
                     (rec.status, rec.message) = (BAD, why);
                     if last {
                         break Ok(());
                     }
                     self.receipts.truncate(n);
-                    match self.calm(tries, redo.is_some()) {
+                    match self.calm(if absent { 2 } else { tries }, redo.is_some()) {
                         Err(stop @ (Stop::Gone(_) | Stop::Busy | Stop::Ask)) => break Err(stop),
                         Err(Stop::Fail(why)) if why.starts_with(NO_PAGE) => {
                             rec.message = why; // the page was empty: CubeMX has lost track, and more tries only take time
@@ -1013,8 +1040,17 @@ impl<'a, W: World> Runner<'a, W> {
             self.todo(&format!("open {target}"), None, &mut |r| r.open_page(&target).map(|_| DONE))?;
         }
         self.s.pages.push(target.clone());
-        step.opts.sort_by_key(|(k, _)| norm(k) != "context"); // all is greyed out before it
+        // all is greyed out before the context, and a mode brings its values: with one channel on, a name fits that
+        // channel only, and with all of them on it is clear that the line does not say which
+        let st = self.names_of(&target)?;
+        let is_value = |k: &str| !k.to_lowercase().starts_with("mode >") && st.as_ref().is_some_and(|n| !n.has_field(k) && n.has_param(k.rsplit('>').next().unwrap_or(k)));
+        step.opts.sort_by_key(|(k, _)| (norm(k) != "context", is_value(k)));
+        let mut modes = self.round == Round::First;
         for (key, val) in &step.opts {
+            if modes && is_value(key) {
+                modes = false;
+                self.modes_again(&target)?;
+            }
             let rule = step.learned.iter().find(|l| l.key == *key && l.val == *val).cloned();
             self.one_line(&target, key, val, if rule.is_some() { " (learned)" } else { "" })?;
             if let Some(l) = rule
@@ -1029,6 +1065,16 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         Ok(())
+    }
+
+    /// The modes of this peripheral that failed, once more now that the others are set.
+    fn modes_again(&mut self, target: &str) -> R {
+        let (mine, rest): (Vec<Failed>, Vec<Failed>) = std::mem::take(&mut self.s.failed).into_iter().partition(|f| !f.old && !f.tried && f.redo.target == target);
+        self.s.failed = mine;
+        let done = if self.s.failed.is_empty() { Ok(true) } else { self.once_more(self.end) };
+        self.s.failed.iter_mut().for_each(|f| f.tried = false); // the end of the plan is one more chance
+        self.s.failed.splice(..0, rest);
+        done.map(|_| ())
     }
 
     fn one_line(&mut self, target: &str, key: &str, val: &str, note: &str) -> R {
@@ -1051,13 +1097,13 @@ impl<'a, W: World> Runner<'a, W> {
         {
             return self.set_param(rest.trim(), val);
         }
-        let mut found = self.mode_controls(key)?;
-        if found.is_empty() && norm(key) == "debug" && page == "sys" {
+        let mut found = self.mode_control(key, val, false)?;
+        if found.is_none() && norm(key) == "debug" && page == "sys" {
             self.open_page("DEBUG")?; // H7 and U5 have it on a page of its own
-            found = self.wait(1.0, |r| Ok(Some(r.mode_controls(key)?).filter(|f| !f.is_empty())))?.unwrap_or_default();
+            found = self.wait(1.0, |r| r.mode_control(key, val, false))?;
         }
-        if !found.is_empty() {
-            return self.set_mode(found, key, val);
+        if let Some(e) = found {
+            return self.set_mode(e, key, val);
         }
         let seen = self.find_param_tab(key);
         if let Ok(true) = seen {
@@ -1081,12 +1127,27 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         seen?;
-        if self.unfold_mode(key)? {
-            let found = self.mode_controls(key)?;
-            return self.set_mode(found, key, val);
+        if let Some(e) = self.mode_control(key, val, true)? {
+            return self.set_mode(e, key, val);
         }
         let (page, modes, params) = (self.page()?, self.mode_names()?, self.param_names()?);
-        fail(format!("{page} has no setting {}. Mode pane: {}. This tab: {}", q(key), list(&modes), list(&params)))
+        let known = self.names()?.is_some_and(|n| n.has_field(key) || n.has_param(key.rsplit('>').next().unwrap_or(key)));
+        let hint = if known { " ST has a setting with this name, so another one must be set first." } else { "" };
+        fail(format!("{page} has no setting {} now.{hint} Mode pane: {}. This tab: {}", q(key), list(&modes), list(&params)))
+    }
+
+    /// ST's names for the page that is open.
+    fn names(&mut self) -> R<Option<Rc<Names>>> {
+        let page = self.page()?;
+        self.names_of(&page)
+    }
+
+    fn names_of(&mut self, page: &str) -> R<Option<Rc<Names>>> {
+        if let Err(stop @ (Stop::Gone(_) | Stop::Interrupted)) = self.chip() {
+            return Err(stop); // without ST's files it goes on by what the screen shows
+        }
+        let file = self.chip.iter().flat_map(|c| &c.ips).find(|(ip, _)| ip.eq_ignore_ascii_case(page)).map(|(_, file)| file.clone());
+        Ok(file.and_then(|f| self.w.names(&f)))
     }
 
     /// The 'Runtime contexts' choice of this page (TrustZone or two-core projects only).
@@ -1156,63 +1217,52 @@ impl<'a, W: World> Runner<'a, W> {
     /// What stands in the Mode pane.
     fn in_mode(&mut self) -> R<Vec<El>> {
         let (mode, conf) = self.panes()?;
-        let roles = ["combo box", "check box", "radio button", "tree item"];
+        let roles = ["combo box", "spin box", "check box", "radio button", "tree item"];
         self.all("", |e| roles.contains(&e.role.as_str()) && mode.bottom() <= e.rect.cy() && e.rect.cy() < conf.y && mode.x <= e.rect.cx() && e.rect.cx() <= mode.right())
     }
 
+    /// All rows of the Mode pane, also those of folded groups and those out of view.
+    fn mode_rows(&mut self) -> R<Vec<El>> {
+        let (mode, conf) = self.panes()?;
+        self.act(Act::Unfold { x: mode.x + 60, y: (mode.bottom() + conf.y) / 2 })?;
+        self.settle(0.03)?;
+        Ok(self.look("", true)?.rows.iter().filter(|e| mode.x <= e.rect.cx() && e.rect.cx() <= mode.right()).cloned().collect())
+    }
+
     fn mode_names(&mut self) -> R<Vec<String>> {
-        Ok(self.in_mode()?.iter().map(|e| first(&[&e.row_label, &e.name]).to_string()).take(40).collect())
+        let mut rows = self.mode_rows()?;
+        if rows.is_empty() {
+            rows = self.in_mode()?; // no tree, or one without a row
+        }
+        let mut names: Vec<String> = rows.iter().map(|e| first(&[&e.row_label, &e.name]).to_string()).collect();
+        names.dedup();
+        names.truncate(60);
+        Ok(names)
     }
 
-    fn mode_controls(&mut self, key: &str) -> R<Vec<El>> {
-        let (inside, k) = (self.in_mode()?, norm(key));
-        for test in [&|t: &str| norm(t) == k, &|t: &str| norm(t).starts_with(&k) && whole_numbers(t, key)] as [&dyn Fn(&str) -> bool; 2] {
-            let hits: Vec<El> = inside.iter().filter(|e| e.role != "tree item" && (test(&e.name) || test(&e.row_label))).cloned().collect();
-            if !hits.is_empty() {
-                return Ok(hits);
-            }
+    /// The control of the Mode pane with this name, and `everywhere` also when it is folded away or out of view: then it
+    /// is brought into view.
+    fn mode_control(&mut self, key: &str, val: &str, everywhere: bool) -> R<Option<El>> {
+        let names = self.names()?;
+        let mut seen = self.in_mode()?;
+        let near = control(&seen, key, val, names.as_deref())?;
+        match near {
+            Some((i, true)) => return Ok(Some(seen.swap_remove(i))),
+            None if !everywhere => return Ok(None),
+            _ => {}
         }
-        Ok(vec![])
+        let rows = self.mode_rows()?;
+        // a list with one choice left is a tick box with the name of the choice
+        let as_box = |k: &str| rows.iter().position(|e| e.role == "check box" && norm(&e.name) == norm(val)).filter(|_| names.as_ref().is_some_and(|n| n.is_choice(k, val))).map(|i| (i, true));
+        let Some((i, _)) = control(&rows, key, val, names.as_deref())?.or_else(|| as_box(key)) else { return Ok(near.map(|(i, _)| seen.swap_remove(i))) };
+        self.act(Act::Show { rect: rows[i].rect, tree: true })?;
+        self.settle(0.03)?;
+        let now = self.look("", true)?.rows.iter().find(|e| (&e.role, &e.name, &e.row_label, e.row) == (&rows[i].role, &rows[i].name, &rows[i].row_label, rows[i].row)).cloned();
+        Ok(now)
     }
 
-    /// Open the folded groups of the Mode pane, likeliest name first, and scroll it, until the control shows up.
-    fn unfold_mode(&mut self, key: &str) -> R<bool> {
-        let wanted = words(key);
-        let mut tried: BTreeSet<String> = BTreeSet::new();
-        for way in [0, 3, -3] {
-            for _ in 0..if way == 0 { 1 } else { 12 } {
-                let before: Vec<(String, i32)> = self.in_mode()?.iter().map(|e| (first(&[&e.row_label, &e.name]).to_string(), e.rect.y)).collect();
-                if way != 0 {
-                    let (mode, conf) = self.panes()?;
-                    self.scroll(mode.x + 60, (mode.bottom() + conf.y) / 2, way)?;
-                    let now: Vec<(String, i32)> = self.in_mode()?.iter().map(|e| (first(&[&e.row_label, &e.name]).to_string(), e.rect.y)).collect();
-                    if now == before {
-                        break; // an end
-                    }
-                }
-                loop {
-                    if !self.mode_controls(key)?.is_empty() {
-                        return Ok(true);
-                    }
-                    let nodes: Vec<El> = self.in_mode()?.into_iter().filter(|n| n.role == "tree item" && n.is("collapsed") && !tried.contains(&n.name)).collect();
-                    let likely = |n: &El| words(&n.name).intersection(&wanted).count();
-                    let most = nodes.iter().map(likely).max().unwrap_or(0);
-                    let Some(node) = nodes.into_iter().find(|n| likely(n) == most) else { break };
-                    tried.insert(node.name.clone());
-                    self.click_at(node.rect.x - 10, node.rect.cy(), 1)?;
-                    self.settle(0.08)?;
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    fn set_mode(&mut self, found: Vec<El>, key: &str, val: &str) -> R<Status> {
-        let e = found[0].clone();
-        if found.len() > 1 {
-            return fail(format!("{} matches several controls: {}", q(key), list(&found.iter().map(|x| x.name.as_str()).collect::<Vec<_>>())));
-        }
-        if e.role == "combo box" {
+    fn set_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
+        if has_list(&e) {
             if same_value(&e.value, val) {
                 return Ok(SAME);
             }
@@ -1223,15 +1273,27 @@ impl<'a, W: World> Runner<'a, W> {
             if same_value(&e.value, &choice) {
                 return Ok(SAME);
             }
-            self.pick(&e, &choice, false)?;
+            if e.role == "combo box" {
+                self.pick(&e, &choice, false)?;
+            } else {
+                self.click_at(e.rect.x + 20, e.rect.cy(), 1)?;
+                if !self.until(1.0, |r| Ok(r.w.focused().is_some_and(|f| f.role == "text" && (f.rect.cy() - e.rect.cy()).abs() < 14)))? {
+                    return fail(format!("The field {} did not take the cursor.", q(key)));
+                }
+                self.overwrite(&choice)?;
+                self.keys("enter")?;
+                self.settle(0.05)?;
+            }
             self.guard_value()?;
-            if !self.until(1.5, |r| Ok(r.mode_controls(key)?.iter().any(|x| same_value(&x.value, &choice))))? {
-                let shown: Vec<String> = self.mode_controls(key)?.into_iter().map(|x| x.value).collect();
-                return fail(format!("CubeMX refused {} (it shows {}); a pin or another mode is in the way.", q(&choice), list(&shown)));
+            if !self.until(1.5, |r| Ok(r.mode_control(key, &choice, true)?.is_some_and(|x| same_value(&x.value, &choice))))? {
+                let shown = self.mode_control(key, &choice, true)?.map_or(String::new(), |x| x.value);
+                return fail(format!("CubeMX refused {} (it shows {}); a pin or another mode is in the way.", q(&choice), q(&shown)));
             }
             return Ok(DONE);
         }
-        let want = tick(key, val)?;
+        // a box can stand for the only choice of a list, such as 'Activated'
+        let named = tick(key, val).is_err() && self.names()?.is_some_and(|n| n.is_choice(key, val));
+        let want = if named { "true" } else { tick(key, val)? };
         if e.checked_state == want {
             return Ok(SAME);
         }
@@ -1241,7 +1303,7 @@ impl<'a, W: World> Runner<'a, W> {
         self.click_at(e.rect.x + 10, e.rect.cy(), 1)?;
         self.settle(0.05)?;
         self.guard_value()?;
-        if !self.until(1.5, |r| Ok(r.mode_controls(key)?.iter().any(|x| x.checked_state == want)))? {
+        if !self.until(1.5, |r| Ok(r.mode_control(key, val, true)?.is_some_and(|x| x.checked_state == want)))? {
             return fail(format!("{} did not change; it is probably greyed out.", q(key)));
         }
         Ok(DONE)
@@ -1259,10 +1321,12 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     /// Scroll the Configuration pane until the element is inside the window.
-    fn reveal(&mut self, over: &str, want: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
+    /// `at` is where a row of a table is now when that is known: then it is shown at once.
+    fn reveal(&mut self, over: &str, at: Option<i32>, want: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
         let conf = self.panes()?.1;
         let form = over == "combo box"; // the pin form scrolls in a small box of its own under the table
         let foot = self.main.rect.bottom() - 24;
+        let mut at = at.map(|y| Rect { x: conf.x + 40, y: y - 50, width: 10, height: 100 }); // with its neighbours
         for way in [3, -3, 3] {
             let mut before: Vec<(String, i32)> = vec![];
             for _ in 0..40 {
@@ -1275,6 +1339,13 @@ impl<'a, W: World> Runner<'a, W> {
                     if want(self, e)? {
                         return Ok(Some(e.clone()));
                     }
+                }
+                if let Some(rect) = at.take() {
+                    match self.act(Act::Show { rect, tree: false }) {
+                        Ok(()) | Err(Stop::Fail(_)) => self.settle(0.03)?,
+                        stop => stop?,
+                    }
+                    continue;
                 }
                 let inside: Vec<&El> = all.iter().filter(|e| e.rect.y > high && conf.x <= e.rect.x && e.rect.x < conf.right() && e.rect.bottom() <= low).collect();
                 let now: Vec<(String, i32)> = inside.iter().map(|e| (e.name.clone(), e.rect.y)).collect();
@@ -1302,6 +1373,9 @@ impl<'a, W: World> Runner<'a, W> {
         if same_value(value.shown(), &val) {
             return Ok(SAME);
         }
+        if !value.editable {
+            return fail(format!("{} is read-only now and shows {}: CubeMX works it out from other settings, or another one must be set first.", q(&label), q(value.shown())));
+        }
         let (name, first) = (label.clone(), value.clone());
         let plain = |label: &str| label.trim_start_matches("* ").to_string(); // the star of a value that has just changed comes and goes
         let mut cell = move |r: &mut Self, e: &El| {
@@ -1312,7 +1386,7 @@ impl<'a, W: World> Runner<'a, W> {
             Ok((e.rect.cy() - now.screen_y).abs() < 6 && e.col == i32::from(!now.shown().is_empty()))
         };
         let hidden = format!("{} exists but could not be scrolled into view.", q(&label));
-        let Some(mut at) = self.value_cell(&mut cell)? else { return fail(hidden) };
+        let Some(mut at) = self.value_cell(key, &mut cell)? else { return fail(hidden) };
         if is_box {
             self.click_at(at.rect.x + 10, at.rect.cy(), 1)?;
             self.settle(0.05)?;
@@ -1337,10 +1411,10 @@ impl<'a, W: World> Runner<'a, W> {
                 if same_value(value.shown(), &val) {
                     return fail(why); // the plan wants the value that is wrong; it may be right after the other lines
                 }
-                let Some(now) = self.value_cell(&mut cell)? else { return fail(hidden) };
+                let Some(now) = self.value_cell(key, &mut cell)? else { return fail(hidden) };
                 at = now;
             }
-            let done = if list { self.pick(&at, &val, true) } else { self.type_cell(&mut cell, value.shown(), &val) };
+            let done = if list { self.pick(&at, &val, true) } else { self.type_cell(key, &mut cell, value.shown(), &val) };
             if matches!(done, Ok(_) | Err(Stop::Fail(_))) {
                 self.guard_value()?; // CubeMX's own reason is the better one
             }
@@ -1355,22 +1429,28 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     /// The cell of a value. One that CubeMX marks as wrong is no more than a pink cross: then there is only the name before it.
-    fn value_cell(&mut self, cell: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
-        let mut at = self.reveal("table cell", cell)?;
+    fn value_cell(&mut self, key: &str, cell: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
+        let y = self.param(key)?.map(|(_, c)| c.screen_y);
+        let mut at = self.reveal("table cell", y, cell)?;
         if let Some(name) = at.as_mut().filter(|e| e.col == 0) {
             (name.rect.x, name.rect.width) = (name.rect.right(), 32); // its own width is not known
         }
         Ok(at)
     }
 
+    /// Where the row with such a cell is, also out of view.
+    fn row_y(&mut self, want: &dyn Fn(&Cell) -> bool) -> R<Option<i32>> {
+        Ok(self.table_rows("")?.iter().flatten().find(|c| want(c)).map(|c| c.screen_y))
+    }
+
     /// The first click may open a help box over the foot of the list, which moves the rows: type only when the
     /// cursor is in this very cell.
-    fn type_cell(&mut self, cell: &mut dyn FnMut(&mut Self, &El) -> R<bool>, old: &str, val: &str) -> R<String> {
+    fn type_cell(&mut self, key: &str, cell: &mut dyn FnMut(&mut Self, &El) -> R<bool>, old: &str, val: &str) -> R<String> {
         let mut focus = El::default();
         let mut there = false;
         for _ in 0..4 {
             focus = self.w.focused().unwrap_or_default();
-            if let Some(at) = self.value_cell(cell)? {
+            if let Some(at) = self.value_cell(key, cell)? {
                 if focus.role == "text" && (focus.rect.cy() - at.rect.cy()).abs() < 10 && focus.rect.x >= at.rect.x - 5 {
                     there = true;
                     break;
@@ -1445,7 +1525,12 @@ impl<'a, W: World> Runner<'a, W> {
         let n = norm(name);
         let bare = |t: &str| norm(t.split('(').next().unwrap_or("")); // 'Prescaler (PSC - 16 bits value)'
         let tests: [&dyn Fn(&str) -> bool; 4] = [&|t| norm(t) == n, &|t| bare(t) == n, &|t| norm(t).starts_with(&n), &|t| norm(t).contains(&n)];
-        for test in tests {
+        // a row with just this name that takes no value, or one that ST knows and that is not shown: no other one is meant
+        let fixed = (start..stop).find(|i| norm(&names[*i]) == n && !rows[*i][1].shown().is_empty()).map(|i| (names[i].clone(), rows[i][1].clone()));
+        for (vague, test) in tests.into_iter().enumerate() {
+            if vague > 1 && (fixed.is_some() || self.names()?.is_some_and(|st| st.has_param(name))) {
+                break;
+            }
             let hits: Vec<usize> = (start..stop).filter(|i| rows[*i][1].editable && test(&names[*i])).collect();
             // 'Trigger Event Selection TRGO', not its second one, 'Trigger Event Selection TRGO2'
             let plain = hits.first().map(|i| norm(&names[*i])).filter(|t| !t.ends_with(|c: char| c.is_ascii_digit()));
@@ -1464,7 +1549,7 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         // 'Sampling Time' stands in the folded row of a rank
-        let Some(first) = ranks.first() else { return Ok(None) };
+        let Some(first) = ranks.first().filter(|_| fixed.is_none()) else { return Ok(fixed) };
         let found = self.param(&format!("{first} > {name}"))?;
         if found.is_some() && ranks.len() > 1 { fail(each_rank) } else { Ok(found) }
     }
@@ -1501,7 +1586,7 @@ impl<'a, W: World> Runner<'a, W> {
             let y = r.table_rows("")?.iter().filter(|c| c.len() == 2 && c[0].name == name && c[1].shown() == shown).nth(before).map_or(-1, |c| c[0].screen_y);
             Ok((e.rect.cy() - y).abs() < 6)
         };
-        let Some(at) = self.reveal("table cell", &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
+        let Some(at) = self.reveal("table cell", Some(row[0].screen_y), &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
         self.click_at(at.rect.x + 8, at.rect.cy(), 1)?;
         self.settle(0.08)
     }
@@ -1653,7 +1738,8 @@ impl<'a, W: World> Runner<'a, W> {
         let (pin, func) = pin_wish(&self.chip().unwrap_or_default(), step);
         if !func.is_empty() {
             let redo = Step { id: self.s.id(), ..step.clone() };
-            self.todo(&format!("pin {pin}={func}"), Some(&redo), &mut |r| r.pin_menu(&pin, &func))?;
+            let placed = step.rank == PLACED;
+            self.todo(&format!("pin {pin}={func}"), Some(&redo), &mut |r| if placed && r.is_placed(&pin, &func)? { Ok(DONE) } else { r.pin_menu(&pin, &func) })?;
             if self.first_failed(step) {
                 return Ok(());
             }
@@ -1666,6 +1752,18 @@ impl<'a, W: World> Runner<'a, W> {
             self.todo(&format!("pin {pin}: {key}={val}"), Some(&redo), &mut |r| r.set_gpio(&pin, key, val))?;
         }
         Ok(())
+    }
+
+    /// Has the mode of the peripheral put the signal on this pin? One look at the list of its pins.
+    fn is_placed(&mut self, pin: &str, func: &str) -> R<bool> {
+        self.open_page("GPIO")?;
+        let conf = self.panes()?.1;
+        let tabs = self.all("", |e| e.role == "page tab" && e.rect.x > conf.x - 10 && e.rect.y > conf.y && check::is_of(func, &e.name))?;
+        if let Some(tab) = tabs.first().filter(|t| !t.is("selected")) {
+            self.tab(&tab.name)?;
+            self.until(0.3, |r| Ok(!r.gpio_row(pin)?.is_empty()))?;
+        }
+        Ok(self.gpio_shows(pin, "Signal on Pin")? == func)
     }
 
     fn gpio_row(&mut self, pin: &str) -> R<Vec<(String, String)>> {
@@ -1702,7 +1800,8 @@ impl<'a, W: World> Runner<'a, W> {
         if same_value(&self.gpio_shows(pin, &col)?, &val) {
             return Ok(SAME);
         }
-        let hit = self.reveal("table cell", &mut |_, e| Ok(e.role == "table cell" && e.col_header == "Pin Name" && pin_of(&e.name) == pin))?;
+        let y = self.row_y(&|c| c.col_header == "Pin Name" && pin_of(c.label()) == pin)?;
+        let hit = self.reveal("table cell", y, &mut |_, e| Ok(e.role == "table cell" && e.col_header == "Pin Name" && pin_of(&e.name) == pin))?;
         let Some(at) = hit else { return fail(format!("{pin} could not be scrolled into view.")) };
         if !at.is("selected") {
             self.click(&at)?;
@@ -1713,7 +1812,7 @@ impl<'a, W: World> Runner<'a, W> {
             self.type_label(&val)?;
         } else {
             let want: String = norm(&col).chars().take(18).collect();
-            let form = self.reveal("combo box", &mut |_, e| Ok(e.role == "combo box" && norm(&e.name).chars().take(18).eq(want.chars())))?;
+            let form = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "combo box" && norm(&e.name).chars().take(18).eq(want.chars())))?;
             let Some(form) = form else {
                 let has: Vec<&str> = row.iter().filter(|(_, v)| !v.is_empty() && v != "n/a").map(|(k, _)| k.as_str()).collect();
                 return fail(format!("{pin} has no setting {}. It has: {}", q(key), list(&has)));
@@ -1730,7 +1829,7 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// The label field rebuilds the table on every key and drops keys sent meanwhile: letter by letter.
     fn type_label(&mut self, val: &str) -> R {
-        let label = self.reveal("combo box", &mut |_, e| Ok(e.role == "label" && norm(&e.name) == "userlabel"))?;
+        let label = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "label" && norm(&e.name) == "userlabel"))?;
         let Some(label) = label else { return fail("The User Label field is not on screen.") };
         let field = |r: &mut Self| -> R<Option<El>> { Ok(r.els(&["text"])?.into_iter().find(|e| (e.rect.cy() - label.rect.cy()).abs() < 14 && e.rect.x > label.rect.right())) };
         for _ in 0..3 {
@@ -1782,6 +1881,9 @@ impl<'a, W: World> Runner<'a, W> {
         if self.first_failed(step) {
             return Ok(());
         }
+        if step.opt("direction").is_none() && feeds(&req).is_none() {
+            self.receipts.push(Receipt { step: format!("dma {req}: Peripheral To Memory assumed. If the memory feeds it, add Direction=Memory To Peripheral"), status: "ok", message: String::new() });
+        }
         for (key, val) in gpdma_settings(step) {
             self.todo(&format!("dma {req}: CH{n} > {key}={val}"), Some(step), &mut |r| {
                 r.open_page("GPDMA1")?;
@@ -1804,13 +1906,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         for n in 0..16 {
             let key = format!("Channel {n}");
-            if !self.unfold_mode(&key)? {
-                continue;
-            }
-            let free = self.mode_controls(&key)?;
-            if !free.first().is_some_and(|e| e.is("enabled") && norm(&e.value) == "disable") {
-                continue;
-            }
+            let Some(free) = self.mode_control(&key, "", true)?.filter(|e| e.is("enabled") && norm(&e.value) == "disable") else { continue };
             self.set_mode(free, &key, "Standard Request Mode")?;
             let done = match self.until(2.0, |r| r.tab(&format!("CH{n}"))) {
                 Ok(true) => self.set_param("Request", req),
@@ -1818,9 +1914,7 @@ impl<'a, W: World> Runner<'a, W> {
                 Err(stop) => Err(stop),
             };
             if let Err(Stop::Fail(why)) = done {
-                self.unfold_mode(&key)?;
-                let taken = self.mode_controls(&key)?;
-                if !taken.is_empty() {
+                if let Some(taken) = self.mode_control(&key, "", true)? {
                     self.set_mode(taken, &key, "Disable")?;
                 }
                 return fail(format!("{why} The peripheral of a request must be on first."));
@@ -1981,7 +2075,7 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(SAME);
         }
         let label = row[0].label().to_string();
-        let hit = self.reveal("table cell", &mut |_, e| Ok(e.role == "check box" && e.row_label == label))?;
+        let hit = self.reveal("table cell", Some(row[0].screen_y), &mut |_, e| Ok(e.role == "check box" && e.row_label == label))?;
         let Some(at) = hit else { return fail(format!("{} could not be scrolled into view.", q(&label))) };
         for _ in 0..2 {
             // the first click on another row may only select it
@@ -2001,8 +2095,9 @@ impl<'a, W: World> Runner<'a, W> {
         if same_value(&shown(self)?, val) {
             return Ok(SAME);
         }
-        let label = self.find_irq(name)?[0].label().to_string();
-        let hit = self.reveal("table cell", &mut |_, e| Ok(e.col_header == col && e.row_label == label))?;
+        let first = self.find_irq(name)?.swap_remove(0);
+        let label = first.label().to_string();
+        let hit = self.reveal("table cell", Some(first.screen_y), &mut |_, e| Ok(e.col_header == col && e.row_label == label))?;
         let Some(at) = hit else { return fail(format!("{} could not be scrolled into view.", q(&label))) };
         self.pick(&at, val, false)?;
         self.guard(&[])?;
@@ -2048,7 +2143,8 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(SAME);
         }
         if !have.is_empty() {
-            let hit = self.reveal("table cell", &mut |_, e| Ok(e.role == "table cell" && e.name == name && e.col_header == column))?;
+            let y = self.row_y(&|c| c.col_header == column && c.label() == name)?;
+            let hit = self.reveal("table cell", y, &mut |_, e| Ok(e.role == "table cell" && e.name == name && e.col_header == column))?;
             let Some(at) = hit else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
             self.click_at(at.rect.cx(), at.rect.cy(), 2)?;
             self.settle(0.03)?;
@@ -2375,7 +2471,8 @@ impl<'a, W: World> Runner<'a, W> {
         let (src, rate) = self.pll_input()?;
         let family = self.part();
         let out = if family.starts_with("STM32U5") { 'R' } else { 'P' };
-        let Some(mut choice) = pll_dividers(rate, sysclk, &family, out) else { return fail(format!("No PLL1 dividers give {sysclk} MHz from {src} {rate} MHz.")) };
+        let now: Vec<(char, u32)> = self.pll1()?.into_iter().filter_map(|(l, e)| Some((l, number(&e.value)? as u32))).collect();
+        let Some(mut choice) = pll_dividers(rate, sysclk, &family, out, &now) else { return fail(format!("No PLL1 dividers give {sysclk} MHz from {src} {rate} MHz.")) };
         choice.sort_by_key(|(l, _)| *l == out); // the output that feeds the system last
         let mut changed = false;
         for (letter, to) in choice {
@@ -2408,10 +2505,16 @@ impl<'a, W: World> Runner<'a, W> {
     /// Seen on a U575: the right source is chosen, and CubeMX still has 0 MHz behind it (and saves another frequency).
     /// To choose a different source and then this one again makes it count.
     fn wake_clock(&mut self) -> R<bool> {
-        let names = ["System Clock Mux"];
-        if self.real_hclk()? != Some(0.0) {
+        if self.real_hclk()? != Some(0.0) || !self.count_again()? {
             return Ok(false);
         }
+        let id = self.s.id();
+        self.s.run.failed.push(Entry { id, step: "system clock".into(), why: "CubeMX showed 0 MHz behind the right source".into(), solved: "another source chosen and this one again".into() });
+        Ok(true)
+    }
+
+    fn count_again(&mut self) -> R<bool> {
+        let names = ["System Clock Mux"];
         let Some(head) = self.mux(&names)? else { return Ok(false) };
         let (mut on, mut other) = (None, None);
         for source in ["HSI", "PLLCLK", "HSE", "MSIS", "MSI", "CSI"] {
@@ -2424,8 +2527,6 @@ impl<'a, W: World> Runner<'a, W> {
         let (Some(on), Some(other)) = (on, other) else { return Ok(false) };
         self.set_mux(&names, other)?;
         self.set_mux(&names, on)?;
-        let id = self.s.id();
-        self.s.run.failed.push(Entry { id, step: "system clock".into(), why: "CubeMX showed 0 MHz behind the right source".into(), solved: "another source chosen and this one again".into() });
         Ok(true)
     }
 
@@ -2529,7 +2630,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         let key = "Low Speed Clock (LSE)";
         self.open_page("RCC")?;
-        let was = self.mode_controls(key)?.first().map_or(String::new(), |e| e.value.clone());
+        let was = self.mode_control(key, "", true)?.map_or(String::new(), |e| e.value);
         if was.is_empty() || norm(&was) == "disable" {
             self.tab("Clock Configuration")?;
             return Ok(false);
@@ -2636,6 +2737,9 @@ impl<'a, W: World> Runner<'a, W> {
         for key in ["trustzone", "mpu"] {
             step.opt(key).map_or(Ok(""), |v| tick(key, v))?;
         }
+        if self.starting == part {
+            return self.new_loads(part, step); // the user came in between
+        }
         self.widened = false;
         let open = self.locate()?;
         if self.is_chip(part) {
@@ -2659,6 +2763,7 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         if !self.dialogs()?.iter().any(|t| t.starts_with("New Project")) {
+            self.act(Act::Refresh(false))?;
             self.keys("ctrl+n")?;
         }
         let begun = self.w.now();
@@ -2690,6 +2795,7 @@ impl<'a, W: World> Runner<'a, W> {
         let Some(search) = self.wait(10.0, |r| Ok(r.all(&title, |e| ["combo box", "text"].contains(&e.role.as_str()) && e.name == "PN_search")?.into_iter().next()))? else {
             return fail("The part number box of the chip selector is not on screen.");
         };
+        self.act(Act::Refresh(true))?;
         let reel = format!("{part}TR"); // some are sold on a reel only
         let row = |r: &mut Self| -> R<Option<El>> {
             let mut all = r.all(&title, |e| e.role == "table cell" && [part, &reel].iter().any(|p| e.name.eq_ignore_ascii_case(p)) && e.col_header.contains("Commercial"))?;
@@ -2728,6 +2834,12 @@ impl<'a, W: World> Runner<'a, W> {
         self.click(&start)?;
         // still the title of the old project until this one has loaded
         self.s.untitled = first(&[&self.main.title, "-"]).into();
+        self.starting = part.into();
+        self.new_loads(part, step)
+    }
+
+    /// Answer what CubeMX asks while the new project loads, until it is there.
+    fn new_loads(&mut self, part: &str, step: &Step) -> R<Status> {
         let mpu = if step.opt("mpu").is_some_and(is_on) { "Yes" } else { "No" };
         let asked: Vec<(&str, &str)> = step.opt("mpu").map(|_| ("such default configuration", mpu)).into_iter().collect();
         let end = self.w.now() + 90.0;
@@ -2741,10 +2853,12 @@ impl<'a, W: World> Runner<'a, W> {
                 _ => {}
             }
             if self.w.now() > end {
+                self.starting.clear();
                 return fail("The new project did not finish loading.");
             }
             self.w.sleep(0.05);
         }
+        self.starting.clear();
         self.settle(0.2)?;
         self.refresh()?;
         if !self.is_chip(part) {
@@ -2951,16 +3065,20 @@ impl<'a, W: World> Runner<'a, W> {
         self.saved = true;
         let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.to_lowercase()).collect(); // already reported
         let known = |s: &Step| failed.iter().any(|f| f.strip_prefix(&check::about(s).to_lowercase()).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
-        let mut latest = check::single(&self.s.all); // also what an earlier command did of this plan
-        let earlier: Vec<Step> = check::single(&self.s.seen).into_iter().filter(|s| !latest.iter().any(|l| l.kind == s.kind && norm(&check::about(l)) == norm(&check::about(s)))).collect();
+        let single = |steps: &[Step]| -> R<Vec<Step>> { Ok(check::by_chip(Some(&*self.w), &Ioc::read(Path::new(&target))?, |_, names| check::single(steps, names))) };
+        let mut latest = single(&self.s.all)?; // also what an earlier command did of this plan
+        let earlier: Vec<Step> = single(&self.s.seen)?.into_iter().filter(|s| !latest.iter().any(|l| l.kind == s.kind && norm(&check::about(l)) == norm(&check::about(s)))).collect();
         latest.retain(|s| !known(s));
-        let wrong = |r: &Self, among: &[Step]| -> R<Vec<(Step, String)>> {
+        let judge = |r: &Self, among: &[Step]| -> R<Vec<(Step, Verdict)>> {
             let ioc = Ioc::read(Path::new(&target))?;
-            let all = check::by_chip(Some(&*r.w), &ioc, |irqs, names| check::compare(&ioc, among, irqs, names));
-            Ok(all.into_iter().filter_map(|(s, v)| if let Verdict::Differs(why) = v { Some((s, why)) } else { None }).collect())
+            Ok(check::by_chip(Some(&*r.w), &ioc, |irqs, names| check::compare(&ioc, among, irqs, names)))
         };
-        let missing = if self.blind() { vec![] } else { wrong(self, &latest)? };
-        if !missing.is_empty() {
+        let differs = |(s, v)| if let Verdict::Differs(why) = v { Some((s, why)) } else { None };
+        let wrong = |r: &Self, among: &[Step]| -> R<Vec<(Step, String)>> { Ok(judge(r, among)?.into_iter().filter_map(differs).collect()) };
+        let (open, rest): (Vec<_>, Vec<_>) = if self.blind() { (vec![], vec![]) } else { judge(self, &latest)?.into_iter().partition(|(_, v)| *v == Verdict::Open) };
+        let missing: Vec<(Step, String)> = rest.into_iter().filter_map(differs).collect();
+        let reset = self.read_again(open.into_iter().map(|(s, _)| s))?;
+        if reset || !missing.is_empty() {
             // a click can be lost although the screen shows it; the file has the last word
             for (s, _) in &missing {
                 if s.kind == "irq" {
@@ -2981,6 +3099,7 @@ impl<'a, W: World> Runner<'a, W> {
                 self.receipts.push(Receipt { step: s.line, status: BAD, message: format!("{why}, although the screen shows it. Send the line and the save line again.") });
             }
         }
+        self.mend_old_clock(&target, &name)?;
         if let Some(new) = begun
             && let Some(message) = self.made_otherwise(&new)?
         {
@@ -3005,18 +3124,74 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(())
     }
 
-    /// Saved, but something still fails that points to CubeMX and not to the plan. In a long session with large
-    /// projects it can stop updating its own pages; opening the saved file again is the cure, once per plan.
+    /// The file leaves a default out, and a later line can bring one back: a new transfer mode of the DMA2D resets the
+    /// colours. So what the file does not tell is read on the screen, now that all is set. True when one had to be set anew.
+    fn read_again(&mut self, open: impl Iterator<Item = Step>) -> R<bool> {
+        let mut reset = false;
+        for s in open.filter(|s| s.kind == "set") {
+            let Some((key, val)) = s.opts.first() else { continue };
+            if self.names_of(&s.target)?.is_none() {
+                continue; // without ST's files that would be the whole plan again
+            }
+            self.sign(&s.line, 15);
+            match self.open_page(&s.target).and_then(|_| self.one_setting(key, val)) {
+                Ok(DONE) => {
+                    reset = true;
+                    for r in self.receipts.iter_mut().filter(|r| r.step == s.line) {
+                        (r.status, r.step) = (DONE, format!("{} (again, a later line had reset it)", r.step));
+                    }
+                }
+                Ok(_) | Err(Stop::Fail(_)) => {} // it stays under not_verified
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(reset)
+    }
+
+    /// The clocks in the saved file must fit each other: CubeMX works out rates and timings with them.
+    fn mend_old_clock(&mut self, target: &str, name: &str) -> R {
+        let old = || -> R<Option<String>> { Ok(check::old_clock(&Ioc::read(Path::new(target))?)) };
+        let Some(why) = old()? else { return Ok(()) };
+        let mut solved = String::new();
+        if self.s.all.iter().any(|s| s.kind == "clock") && !self.blind() {
+            self.todo("clock counted again", None, &mut |r| {
+                r.tab("Clock Configuration")?;
+                r.guard(NO_SOLVER)?;
+                Ok(if r.count_again()? { DONE } else { SAME })
+            })?;
+            self.receipts.retain(|r| r.step != "clock counted again");
+            self.todo(&format!("{name} (again)"), None, &mut |r| r.save_as(target))?;
+            if old()?.is_none() {
+                solved = "another source chosen and this one again".into();
+            } else if !self.s.reopened {
+                self.spoiled = true;
+                solved = "the project opened again".into();
+            }
+        }
+        if solved.is_empty() {
+            self.doubts.push(format!("{why}. CubeMX may have worked out rates and timings with it: open the project again and save it."));
+        }
+        let id = self.s.id();
+        self.s.run.failed.push(Entry { id, step: "saved clock".into(), why, solved });
+        Ok(())
+    }
+
     /// CubeMX has lost its own pages: they stay empty, and none opens.
     fn blind(&self) -> bool {
         self.receipts.iter().any(|r| r.status == BAD && r.message.contains(NO_PAGE))
     }
 
+    /// Saved, but something still fails that points to CubeMX and not to the plan. In a long session with large
+    /// projects it can stop updating its own pages; opening the saved file again is the cure, once per plan.
     fn stuck(&self) -> bool {
         if self.s.reopened || self.target.is_empty() || !self.receipts.iter().rfind(|r| r.step.starts_with("save ")).is_some_and(|r| r.status == DONE) {
             return false;
         }
-        self.spoiled || self.s.failed.iter().filter(|f| !f.old).any(|f| lost_track(&f.why)) || self.receipts.iter().any(|r| r.status == BAD && lost_track(&r.message))
+        // a cross that comes from a line that CubeMX did not take goes when that line is corrected, not when it opens again
+        let bad: Vec<&Receipt> = self.receipts.iter().filter(|r| r.status == BAD).collect();
+        let plain = |clock: bool| bad.iter().any(|r| !lost_track(&r.message) && (!clock || r.step.starts_with("clock")));
+        let told = |r: &Receipt| r.message.contains("pink cross") && plain(r.message.contains(TOPS[1]));
+        self.spoiled || self.s.failed.iter().filter(|f| !f.old).any(|f| lost_track(&f.why)) || bad.iter().any(|r| lost_track(&r.message) && !told(r))
     }
 
     fn save_as(&mut self, target: &str) -> R<Status> {
@@ -3147,7 +3322,9 @@ impl<'a, W: World> Runner<'a, W> {
             self.is_safe(&ioc); // CubeMX saves the project with the code
         }
         if done || compile::newest(&folder) > before {
-            self.doubts = compile::doubts(&compile::code(&folder), &Ioc::read(Path::new(&ioc)).unwrap_or_default());
+            let saved = Ioc::read(Path::new(&ioc)).unwrap_or_default();
+            self.doubts = compile::doubts(&compile::code(&folder), &saved);
+            self.doubts.extend(check::loose_pins(&saved, &self.s.seen));
             self.doubts.extend(guessed);
             return Ok(DONE);
         }
@@ -3203,7 +3380,21 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Before the save: once more what failed, now that the rest of the plan is in place. False when the time is up.
     fn second_round(&mut self, end: f64) -> R<bool> {
-        while let Some(f) = self.s.failed.iter().find(|f| !f.old && !f.tried && !hopeless(&f.why)).cloned() {
+        let left = |r: &Self| r.s.failed.iter().filter(|f| !f.old).count();
+        let before = left(self);
+        if !self.once_more(end)? {
+            return Ok(false);
+        }
+        if left(self) > 0 && left(self) < before {
+            // what works now may be what another one of them has waited for
+            self.s.failed.iter_mut().filter(|f| !f.old).for_each(|f| f.tried = false);
+            return self.once_more(end);
+        }
+        Ok(true)
+    }
+
+    fn once_more(&mut self, end: f64) -> R<bool> {
+        while let Some(f) = self.s.failed.iter().find(|f| !f.old && !f.tried && (!hopeless(&f.why) || waits(&f.why))).cloned() {
             if self.w.now() > end {
                 return Ok(false);
             }
@@ -3344,6 +3535,11 @@ impl<'a, W: World> Runner<'a, W> {
                 (self.s.rest, self.s.all) = before;
                 return Ok(false);
             }
+            let modes: Vec<String> = steps.iter().filter(|s| s.kind == "set").map(|s| s.name().to_uppercase()).collect();
+            for s in steps.iter_mut().filter(|s| s.kind == "pin" && one_place(&known, s) && modes.iter().any(|ip| check::is_of(&s.func().to_uppercase(), ip))) {
+                s.rank = PLACED;
+            }
+            steps.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         }
         self.s.refused.clear();
         if practice == Some(true) {
@@ -3660,6 +3856,22 @@ fn asks(els: &[El]) -> bool {
     els.iter().any(|e| e.is("enabled") && (e.role == "radio button" || e.role == "push button" && !["", "cancel", "pause"].contains(&norm(&e.name).as_str())))
 }
 
+/// The words of a text that CubeMX writes as a web page. The user reads them in a question.
+fn plain(text: &str) -> String {
+    if !text.contains("<html") {
+        return text.into();
+    }
+    let words = re!(r"(?s)<head>.*?</head>|<[^>]*>|&#160;|&nbsp;").replace_all(text, " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Something that CubeMX only says: one button, nothing to choose from, and no word of trouble. The answer passes it on.
+fn is_notice(text: &str, els: &[El], buttons: &[String]) -> bool {
+    let choice = els.iter().any(|e| ["radio button", "check box", "combo box"].contains(&e.role.as_str()));
+    let trouble = re!(r"(?i)error|fail|problem|invalid|conflict|wrong|missing|lost|remov|reset|unable|cannot|can.t|could not|not (?:found|possible|allowed|supported|available)");
+    matches!(buttons, [one] if ["ok", "close"].contains(&norm(one).as_str())) && !choice && !session::must_ask_user(text) && !trouble.is_match(text)
+}
+
 /// The message after code generation: Open Folder, Open Project, Close.
 fn generated(flat: &str, buttons: &[String]) -> bool {
     let has = |n: &str| buttons.iter().any(|b| norm(b) == n);
@@ -3683,6 +3895,31 @@ fn pink(img: &Picture, corner: Rect, [l, t, r, b]: [i32; 4]) -> bool {
     (t..b).flat_map(|y| (l..r).map(move |x| (x, y))).filter(|(x, y)| bad(img.at(x - corner.x, y - corner.y))).count() >= 4
 }
 
+/// A list, or a field with arrows that goes through one, such as the 'Address' of FMC.
+fn has_list(e: &El) -> bool {
+    ["combo box", "spin box"].contains(&e.role.as_str())
+}
+
+/// The control that is meant among these rows of a Mode pane, and whether it has the value. `Group 4 > Sampling` stands
+/// below the heading 'Group 4'; of several with one name it is the first that offers the value.
+fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option<(usize, bool)>> {
+    let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
+    let (above, k) = (norm(above.rsplit('>').next().unwrap_or("")), norm(name));
+    let below = |i: usize| above.is_empty() || rows[..i].iter().rev().find(|e| e.role == "tree item").is_some_and(|e| norm(&e.name) == above);
+    let of = |test: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..rows.len()).filter(|i| rows[*i].role != "tree item" && (test(&rows[*i].name) || test(&rows[*i].row_label)) && below(*i)).collect() };
+    let mut hits = of(&|t| norm(t) == k);
+    // not 'Address valid' for an 'Address' that CubeMX does not show now
+    if hits.is_empty() && !names.is_some_and(|n| n.has_field(name)) {
+        hits = of(&|t| norm(t).starts_with(&k) && whole_numbers(t, name));
+    }
+    let labels: BTreeSet<&str> = hits.iter().map(|i| if has_list(&rows[*i]) { rows[*i].row_label.as_str() } else { rows[*i].name.as_str() }).collect();
+    if labels.len() > 1 {
+        return fail(format!("{} matches several controls: {}", q(key), list(&labels.into_iter().collect::<Vec<_>>())));
+    }
+    let offers = |e: &El| !has_list(e) || e.items.is_empty() || val.is_empty() || is_off(val) || best(&e.items, val).is_ok();
+    Ok(hits.iter().find(|i| offers(&rows[**i])).map(|i| (*i, true)).or(hits.first().map(|i| (*i, false))))
+}
+
 /// The tab of one DMA channel.
 fn is_channel(tab: &str) -> bool {
     re!(r"^CH\d+$").is_match(tab)
@@ -3691,6 +3928,13 @@ fn is_channel(tab: &str) -> bool {
 fn no_pin(chip: &Chip, pin: &str) -> String {
     let port: Vec<&str> = chip.pins.iter().map(|(n, ..)| pin_of(n)).filter(|n| n.starts_with(pin.get(..2).unwrap_or("P")) && re!(r"^P[A-Z]\d").is_match(n)).collect();
     format!("This {} chip has no pin {pin}. This port has: {}", chip.package, list(&port))
+}
+
+/// Is this the only pin of the chip with that signal? Then its mode puts it there, which saves a click in the list of the pin.
+fn one_place(chip: &Chip, step: &Step) -> bool {
+    let (pin, func) = pin_wish(chip, step);
+    let on: BTreeSet<&str> = chip.pins.iter().filter(|(.., f)| f.contains(&func)).map(|(n, ..)| pin_of(n)).collect();
+    on.into_iter().eq([pin.as_str()])
 }
 
 /// The pin of a line and its function as CubeMX writes it.
