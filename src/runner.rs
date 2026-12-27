@@ -86,7 +86,7 @@ const MADE: &str = "The chip and its security are chosen when a project is made"
 
 fn hopeless(why: &str) -> bool {
     !why.starts_with(REFUSED) && re!(
-        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|Unknown clock option|matches several muxes|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
+        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|Unknown clock option|matches several muxes|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found|kept the previous project open|has TrustZone (?:on|off), not|not a new .* project"
     )
     .is_match(why)
 }
@@ -159,6 +159,8 @@ pub struct Runner<'a, W: World> {
     opening: bool,
     /// The part whose new project loads now: its chip was chosen and Start Project pressed.
     starting: String,
+    /// The project that was open right before Start Project was pressed (title, FindPeripheralComboBox identity).
+    starting_old: Option<(String, Option<String>)>,
     /// Until when it makes no sense to look for the way back to the project again.
     stuck: f64,
     doing: String,
@@ -195,6 +197,7 @@ impl<'a, W: World> Runner<'a, W> {
             going: false,
             opening: false,
             starting: String::new(),
+            starting_old: None,
             stuck: 0.0,
             doing: String::new(),
             signed: 0.0,
@@ -2906,13 +2909,17 @@ impl<'a, W: World> Runner<'a, W> {
         if self.is_chip(part) {
             if self.main.title.to_lowercase().contains("untitled") && !self.s.untitled.is_empty() {
                 if self.s.begun.is_none() {
-                    self.begin(step); // a question came in between, and CubeMX went on when it was answered
-                    return Ok(DONE);
-                }
-                let side = |s: &Step| s.opt("trustzone").map(is_on);
-                let same = step.opt("trustzone").is_none() || self.s.begun.as_ref().is_some_and(|b| side(b) == side(step));
-                if same && (self.target.is_empty() || self.s.begun_for.is_empty() || same_file(&self.s.begun_for, &self.target)) {
-                    return Ok(SAME); // the same plan sent again goes on where it stopped
+                    // A question interrupted `new` before begin(): only accept a clean, genuinely new Untitled project.
+                    if !self.main.title.contains('*') && self.main.title != self.s.untitled && self.trustzone_matches(step)? {
+                        self.begin(step);
+                        return Ok(DONE);
+                    }
+                } else {
+                    let side = |s: &Step| s.opt("trustzone").map(is_on);
+                    let same = step.opt("trustzone").is_none() || self.s.begun.as_ref().is_some_and(|b| side(b) == side(step));
+                    if same && (self.target.is_empty() || self.s.begun_for.is_empty() || same_file(&self.s.begun_for, &self.target)) {
+                        return Ok(SAME); // the same plan sent again goes on where it stopped
+                    }
                 }
             }
             if self.s.ours && !self.target.is_empty() && Path::new(&self.target).exists() {
@@ -2995,10 +3002,14 @@ impl<'a, W: World> Runner<'a, W> {
         self.click(&hit)?;
         let start = self.wait(6.0, |r| Ok(r.all(&title, |e| e.role == "push button" && norm(&e.name) == "startproject" && e.is("enabled"))?.into_iter().next()))?;
         let Some(start) = start else { return fail("Start Project stayed greyed out after choosing the chip.") };
+        let before = self.look_windows("FindPeripheralComboBox")?;
+        let old_title = before.main().map(|m| m.title.clone()).unwrap_or_else(|| self.main.title.clone());
+        let old_probe = before.elements.iter().find(|e| e.name == "FindPeripheralComboBox").map(|e| e.value.clone());
         self.click(&start)?;
         // still the title of the old project until this one has loaded
-        self.s.untitled = first(&[&self.main.title, "-"]).into();
+        self.s.untitled = first(&[&old_title, "-"]).into();
         self.starting = part.into();
+        self.starting_old = Some((old_title, old_probe));
         self.new_loads(part, step)
     }
 
@@ -3006,30 +3017,103 @@ impl<'a, W: World> Runner<'a, W> {
     fn new_loads(&mut self, part: &str, step: &Step) -> R<Status> {
         let mpu = if step.opt("mpu").is_some_and(is_on) { "Yes" } else { "No" };
         let asked: Vec<(&str, &str)> = step.opt("mpu").map(|_| ("such default configuration", mpu)).into_iter().collect();
+        let (old_title, old_probe) = self.starting_old.clone().unwrap_or_default();
+        let mut left = old_probe.is_none();
+        let mut stuck_since: Option<f64> = None;
         let end = self.w.now() + 90.0;
         loop {
             self.seen.clear();
             let snap = self.look_windows("FindPeripheralComboBox")?;
             let open = snap.dialogs().last().map(|d| d.title.clone());
+            let now_title = snap.main().map(|m| m.title.as_str()).unwrap_or("");
+            let probe = snap.elements.iter().find(|e| e.name == "FindPeripheralComboBox");
+            if !left {
+                let ignore_gone = open.as_deref().is_some_and(|t| t.starts_with("New Project") || t.to_lowercase().contains("warning"));
+                let gone = probe.is_none() && !ignore_gone;
+                let replaced = match (&old_probe, probe) {
+                    (Some(old_id), Some(p)) => !old_id.is_empty() && !p.value.is_empty() && p.value != *old_id,
+                    _ => false,
+                };
+                let title_changed = !old_title.is_empty() && !now_title.is_empty() && now_title != old_title && !now_title.contains('*');
+                if gone || replaced || title_changed {
+                    left = true;
+                }
+            }
             match open {
-                None if snap.elements.iter().any(|e| e.name == "FindPeripheralComboBox") => break,
-                Some(t) if !t.is_empty() && !t.starts_with("New Project") && !self.trustzone(&t, step.opt("trustzone").unwrap_or(""))? => self.guard(&asked)?,
-                _ => {}
+                None if probe.is_some() => {
+                    if left {
+                        break;
+                    }
+                    // New Project closed with no dialog open, yet the old project is still on screen.
+                    let since = *stuck_since.get_or_insert(self.w.now());
+                    if self.w.now() - since > 3.0 {
+                        self.starting.clear();
+                        self.starting_old = None;
+                        self.s.untitled.clear();
+                        self.refresh()?;
+                        return fail(format!("CubeMX kept the previous project open ({}) instead of creating a new {part} project.", q(&self.main.title)));
+                    }
+                }
+                Some(t) if !t.is_empty() && !t.starts_with("New Project") => {
+                    stuck_since = None;
+                    if self.trustzone(&t, step.opt("trustzone").unwrap_or(""))? {
+                        left = true;
+                    } else {
+                        if !t.to_lowercase().contains("warning") {
+                            left = true;
+                        }
+                        self.guard(&asked)?;
+                    }
+                }
+                Some(t) if t.is_empty() => {
+                    stuck_since = None;
+                    left = true; // untitled progress dialog while the new project loads
+                }
+                _ => {
+                    stuck_since = None;
+                }
             }
             if self.w.now() > end {
                 self.starting.clear();
+                self.starting_old = None;
                 return fail("The new project did not finish loading.");
             }
             self.w.sleep(0.15);
         }
         self.starting.clear();
+        self.starting_old = None;
         self.settle(0.2)?;
         self.refresh()?;
         if !self.is_chip(part) {
             return fail(format!("The open project is {}, not {part}.", q(&self.main.title)));
         }
+        if !self.open_name().is_empty() || self.main.title.contains('*') {
+            self.s.untitled.clear();
+            return fail(format!("The open project is {}, not a new {part} project.", q(&self.main.title)));
+        }
+        if !self.trustzone_matches(step)? {
+            let want = step.opt("trustzone").is_some_and(is_on);
+            let (is_, not_) = if want { ("off", "on") } else { ("on", "off") };
+            self.s.untitled.clear();
+            return fail(format!("The open project has TrustZone {is_}, not {not_}; CubeMX did not create a new {part} project."));
+        }
         self.begin(step);
         Ok(DONE)
+    }
+
+    /// False when the plan asked for TrustZone on/off and the open project clearly shows the opposite.
+    fn trustzone_matches(&mut self, step: &Step) -> R<bool> {
+        let Some(tz) = step.opt("trustzone") else { return Ok(true) };
+        let want = is_on(tz);
+        let pages = self.pages()?;
+        let has_tz = pages.iter().any(|p| p.eq_ignore_ascii_case("NVIC_S") || p.eq_ignore_ascii_case("NVIC_NS")) || self.trustzone_on()?;
+        if has_tz && !want {
+            return Ok(false);
+        }
+        if !has_tz && want && pages.iter().any(|p| p.eq_ignore_ascii_case("NVIC")) {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Is the open project for this part number?
