@@ -3,7 +3,7 @@
 //! the file. What cannot be decided is said to be open, never to be right.
 
 use crate::mx::World;
-use crate::text::{Ioc, Step, best, dma_settings, gpdma_settings, gpio_words, is_off, is_on, mhz, norm, not_in_file, pin_line, same_value, whole_numbers};
+use crate::text::{Ioc, Step, best, dma_settings, gpdma_channel, gpdma_settings, gpio_words, is_off, is_on, mhz, norm, not_in_file, pin_line, same_value, whole_numbers};
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -217,9 +217,10 @@ impl Names {
         if crate::re!(r"^STM32[A-Z]{1,2}\d$").is_match(said) {
             return Some(ioc.text("Mcu.UserName").starts_with(said));
         }
-        // a channel of a GPDMA without a peripheral
+        // a channel of a GPDMA/LPDMA/HPDMA without a peripheral
         if let Some(channel) = said.strip_prefix("SEM_REQ_SW_").and_then(|s| s.rsplit_once("CH")) {
-            return Some(ioc.get(&format!("{ip}.REQUEST_GPDMACH{}", channel.1)).is_none_or(|r| r.ends_with("_SW")));
+            let kind = ip.trim_end_matches(|c: char| c.is_ascii_digit());
+            return Some(ioc.get(&format!("{ip}.REQUEST_{kind}CH{}", channel.1)).is_none_or(|r| r.ends_with("_SW")));
         }
         (said.starts_with("TRACEREMB") && !has(ioc, "GUI_INTERFACE")).then_some(false) // only that one says so
     }
@@ -419,9 +420,10 @@ fn of_table(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Verdict
     let on = modes_on(ioc, ip);
     let is_there = match &rank {
         Some(ends) => !ends.is_empty(),
-        // the tab of a GPDMA channel
+        // the tab of a GPDMA channel (may only have VP_*_VS_*CHn.Mode when all parameters are at ST's default)
         None if above.iter().any(|a| crate::re!(r"^ch\d+$").is_match(a)) && ip.contains("DMA") => {
-            ioc.0.iter().filter_map(|(k, _)| k.strip_prefix(ip)).any(|k| k.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| above.iter().any(|a| w.to_lowercase().ends_with(&format!("dma{a}")))))
+            on.iter().any(|m| above.iter().any(|a| m.to_lowercase().ends_with(&format!("dma{a}"))))
+                || ioc.0.iter().filter_map(|(k, _)| k.strip_prefix(ip)).any(|k| k.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| above.iter().any(|a| w.to_lowercase().ends_with(&format!("dma{a}")))))
         }
         None => parts.is_empty() || parts.iter().any(|s| on.contains(s.mode.as_str())),
     };
@@ -514,7 +516,32 @@ fn of_clock(ioc: &Ioc, key: &str, val: &str) -> Verdict {
         "pll" | "pllsource" => ("RCC.PLLSourceVirtual", val.to_uppercase()),
         "source" | "sysclksource" => ("RCC.SYSCLKSource", if norm(val).starts_with("pll") { "PLLCLK".into() } else { val.to_uppercase() }),
         "rtc" => ("RCC.RTCClockSelection", val.to_uppercase()),
-        _ => return Verdict::Open,
+        other => {
+            let want = norm(val);
+            let want = want.strip_prefix("rcc").unwrap_or(&want);
+            fn canon(s: &str) -> &str {
+                if s == "ck48" { "clk48" } else { s }
+            }
+            let matches = |k: &str| {
+                let Some(rest) = k.strip_prefix("RCC.") else { return false };
+                let low = rest.to_lowercase();
+                if low.ends_with("arg") || low.ends_with("string") {
+                    return false;
+                }
+                let Some(base) = low.strip_suffix("clockselectionvirtual").or_else(|| low.strip_suffix("clockselection")) else { return false };
+                let base = norm(base);
+                let (a, b) = (canon(&base), canon(other));
+                a == b || a.strip_suffix('1') == Some(b) || b.strip_suffix('1') == Some(a)
+            };
+            fn source_of(now: &str) -> &str {
+                now.split_once("CLKSOURCE_").map(|(_, s)| s).or_else(|| now.rsplit('_').next()).unwrap_or(now)
+            }
+            return match ioc.0.iter().find(|(k, _)| matches(k)) {
+                Some((_, now)) if !want.is_empty() && (norm(now) == want || norm(source_of(now)) == want) => Verdict::Saved,
+                Some((_, now)) if !want.is_empty() => Verdict::Differs(format!("{key} is {} in the saved file", source_of(now))),
+                _ => Verdict::Open,
+            };
+        }
     };
     match ioc.get(line) {
         Some(now) if !want.is_empty() && (now == want || now.rsplit('_').next() == Some(&want)) => Verdict::Saved,
@@ -654,9 +681,7 @@ pub fn compare(ioc: &Ioc, steps: &[Step], irqs: &[(String, String)], names: &Dic
 
 /// The GPDMA and the channel that has this request: `("GPDMA1", "4")`.
 fn gpdma_of(ioc: &Ioc, request: &str) -> Option<(String, String)> {
-    let hit = ioc.0.iter().find(|(k, v)| k.contains("DMA1.REQUEST_") && norm(v).ends_with(&norm(&format!("_REQUEST_{request}"))));
-    let (ip, channel) = hit?.0.rsplit_once(".REQUEST_")?;
-    Some((ip.into(), channel.rsplit_once("DMACH")?.1.into()))
+    gpdma_channel(ioc, request)
 }
 
 /// A dma line turns the interrupt on too; other chips than those with GPDMA do that by themselves.
@@ -1052,7 +1077,7 @@ pub fn warnings(ioc: &Ioc, names: &Dictionary) -> Vec<String> {
         }
     }
     let cache = ioc.0.iter().any(|(k, v)| k.starts_with("CORTEX_M7") && k.ends_with(".CPU_DCache") && v == "Enabled");
-    if cache && ioc.0.iter().any(|(k, _)| k.starts_with("Dma.") || k.contains("DMA1.REQUEST_")) {
+    if cache && ioc.0.iter().any(|(k, _)| k.starts_with("Dma.") || crate::re!(r"^[GLH]PDMA\d+\.REQUEST_|^VP_[GLH]PDMA\d+_VS_").is_match(k)) {
         out.push("The data cache is on and DMA is used: the program and the DMA can see different data in the same buffer. Put DMA buffers in memory that the MPU keeps out of the cache, or clean and invalidate the cache around each transfer".into());
     }
     out
@@ -1379,6 +1404,27 @@ mod tests {
         assert!(of("Mcu.IP0=USART1\nRCC.APB2Freq_Value=8000000\nUSART1.BaudRate=460800")[0].contains("more than 2% off"));
         // priorities are no matter on a Cortex-M0
         assert!(of("Mcu.Family=STM32G0\nMcu.IP0=FREERTOS\nNVIC.USART3_IRQn=true\\:3\\:0").is_empty());
+    }
+
+    #[test]
+    fn hex_sw_gpdma_and_peripheral_clock_muxes_are_checked() {
+        let xml = r#"<RefParameter Name="Init" Comment="Init Value" DefaultValue="0xFFFF" Type="hex"/>
+            <RefParameter Name="DIRECTION_GPDMACH0" Comment="Direction" Group="Channel configuration" TabName="CH0" DefaultValue="DMA_MEMORY_TO_MEMORY" Type="list"><Condition Expression="SEM_REQ_SW_$IpInstanceCH0"/><PossibleValue Comment="Memory To Memory" Value="DMA_MEMORY_TO_MEMORY"/></RefParameter>
+            <RefParameter Name="SRCINC_GPDMACH0" Comment="Source Address Increment After Transfer" Group="Source Data Setting" TabName="CH0" DefaultValue="DMA_SINC_FIXED" Type="list"><PossibleValue Comment="Disabled" Value="DMA_SINC_FIXED"/><PossibleValue Comment="Enabled" Value="DMA_SINC_INCREMENTED"/></RefParameter>
+            <RefParameter Name="DESTINC_GPDMACH0" Comment="Destination Address Increment After Transfer" Group="Destination Data Setting" TabName="CH0" DefaultValue="DMA_DINC_FIXED" Type="list"><PossibleValue Comment="Disabled" Value="DMA_DINC_FIXED"/><PossibleValue Comment="Enabled" Value="DMA_DINC_INCREMENTED"/></RefParameter>"#;
+        let read = |_: &str| Some(Rc::new(Names::parse(xml)));
+        let names = Dictionary { ips: vec![("CRC".into(), "x".into()), ("GPDMA1".into(), "x".into())], read: &read };
+        let ioc = Ioc::parse("Mcu.IP0=CRC\nMcu.IP1=GPDMA1\nVP_GPDMA1_VS_GPDMACH0.Mode=SIMPLEREQUEST_GPDMACH0\nGPDMA1.SRCINC_GPDMACH0=DMA_SINC_INCREMENTED\nGPDMA1.DESTINC_GPDMACH0=DMA_DINC_INCREMENTED\nNVIC.GPDMA1_Channel0_IRQn=true\\:0\\:0\nRCC.LPTIM1CLockSelectionVirtual=RCC_LPTIM1CLKSOURCE_LSE\nRCC.USART1CLockSelectionVirtual=RCC_USART1CLKSOURCE_HSI\nRCC.AdfClockSelection=RCC_ADF1CLKSOURCE_MSIK\n");
+        let say = |line: &str| compare(&ioc, &parse_plan(line).unwrap(), &[], &names).remove(0).1;
+        // 0xFFFF default must NOT match wanted 0
+        assert!(matches!(say("CRC: Init Value=0"), Verdict::Differs(_)), "{:?}", say("CRC: Init Value=0"));
+        assert_eq!(say("CRC: Init Value=65535"), Verdict::Saved);
+        // SW GPDMA channel with omitted REQUEST_GPDMACH0 is verified as Saved
+        assert_eq!(say("dma SoftWare"), Verdict::Saved);
+        assert!(matches!(say("dma SoftWare; Source Address Increment After Transfer=Disabled"), Verdict::Differs(_)));
+        // Peripheral clock muxes
+        assert_eq!(say("clock lptim1=LSE; usart1=HSI; adf1=MSIK"), Verdict::Saved);
+        assert!(matches!(say("clock lptim1=HSI"), Verdict::Differs(w) if w.contains("LSE")));
     }
 
     /// ST's own board projects, turned back into plan lines: none of them may be called wrong, and no other choice right.

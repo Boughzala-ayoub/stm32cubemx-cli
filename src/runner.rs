@@ -11,7 +11,7 @@ use crate::{
     mx::{Act, Cell, Chip, El, Health, Picture, Rect, Snap, Win, World, first},
     re,
     session::{self, Ask, Entry, Failed, Run, Session},
-    text::{Ioc, Step, best, context_of, covers_exti, dma_settings, exti_wanted, feeds, gpdma_settings, gpio_words, ioc_lines, is_off, is_on, list, mhz, norm, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers},
+    text::{Ioc, Step, best, context_of, covers_exti, dma_settings, exti_wanted, feeds, gpdma_settings, gpio_words, ioc_lines, is_off, is_on, is_sw_dma, list, mhz, norm, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers},
 };
 use serde_json::{Value, json};
 use std::{
@@ -86,7 +86,7 @@ const MADE: &str = "The chip and its security are chosen when a project is made"
 
 fn hopeless(why: &str) -> bool {
     !why.starts_with(REFUSED) && re!(
-        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
+        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|Unknown clock option|matches several muxes|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found"
     )
     .is_match(why)
 }
@@ -1520,8 +1520,9 @@ impl<'a, W: World> Runner<'a, W> {
                 self.empty.insert(names[i].clone());
             }
         }
-        let ranks: Vec<String> = (0..rows.len()).filter(|i| path.is_empty() && is_rank(*i)).map(whole).collect();
-        let each_rank = format!("{} fits several rows, one for each of {}. Write '{} > {name}'", q(name), list(&ranks), ranks.first().map_or("", |r| r));
+        let ranks: Vec<String> = (start..stop).filter(|i| is_rank(*i)).map(whole).collect();
+        let prefix = if path.is_empty() { String::new() } else { format!("{} > ", path.join(" > ")) };
+        let each_rank = format!("{} fits several rows, one for each of {}. Write '{prefix}{} > {name}'", q(name), list(&ranks), ranks.first().map_or("", |r| r));
         let n = norm(name);
         let bare = |t: &str| norm(t.split('(').next().unwrap_or("")); // 'Prescaler (PSC - 16 bits value)'
         let tests: [&dyn Fn(&str) -> bool; 4] = [&|t| norm(t) == n, &|t| bare(t) == n, &|t| norm(t).starts_with(&n), &|t| norm(t).contains(&n)];
@@ -1535,22 +1536,25 @@ impl<'a, W: World> Runner<'a, W> {
             // 'Trigger Event Selection TRGO', not its second one, 'Trigger Event Selection TRGO2'
             let plain = hits.first().map(|i| norm(&names[*i])).filter(|t| !t.ends_with(|c: char| c.is_ascii_digit()));
             let copies = plain.is_some_and(|t| hits[1..].iter().all(|i| norm(&names[*i]).strip_prefix(&t).is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))));
-            let in_rank = |i: usize| (0..i).rev().find(|j| is_head(*j) || is_rank(*j)).is_some_and(is_rank);
+            let in_rank = |i: usize| (start..i).rev().find(|j| is_head(*j) || is_rank(*j)).is_some_and(is_rank);
             if ranks.len() > 1 && hits.iter().any(|i| in_rank(*i)) {
                 return fail(each_rank);
             }
-            if hits.len() == 1 || copies || !hits.is_empty() && !path.is_empty() {
+            if hits.len() == 1 || copies {
                 return Ok(Some((names[hits[0]].clone(), rows[hits[0]][1].clone())));
             }
             if !hits.is_empty() {
                 let several: Vec<&str> = hits.iter().map(|i| names[*i].as_str()).collect();
+                if !path.is_empty() {
+                    return fail(format!("{} fits several rows in {}: {}. Use the full row name.", q(name), q(&path.join(" > ")), list(&several)));
+                }
                 let sections: Vec<&str> = names.iter().zip(&rows).filter(|(_, r)| !r[1].editable).map(|(n, _)| n.as_str()).chain(["Rank 1", "Rank 2"]).collect();
                 return fail(format!("{} fits several rows: {}. Write 'Section > {name}'; sections: {}", q(name), list(&several), list(&sections)));
             }
         }
         // 'Sampling Time' stands in the folded row of a rank
         let Some(first) = ranks.first().filter(|_| fixed.is_none()) else { return Ok(fixed) };
-        let found = self.param(&format!("{first} > {name}"))?;
+        let found = self.param(&format!("{prefix}{first} > {name}"))?;
         if found.is_some() && ranks.len() > 1 { fail(each_rank) } else { Ok(found) }
     }
 
@@ -1583,7 +1587,7 @@ impl<'a, W: World> Runner<'a, W> {
                 return Ok(false);
             }
             // where the row with this name and value is now: it moves while scrolling
-            let y = r.table_rows("")?.iter().filter(|c| c.len() == 2 && c[0].name == name && c[1].shown() == shown).nth(before).map_or(-1, |c| c[0].screen_y);
+            let y = r.table_rows("")?.iter().filter(|c| c.len() == 2 && c[0].title() == name && c[1].shown() == shown).nth(before).map_or(-1, |c| c[0].screen_y);
             Ok((e.rect.cy() - y).abs() < 6)
         };
         let Some(at) = self.reveal("table cell", Some(row[0].screen_y), &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
@@ -1881,7 +1885,7 @@ impl<'a, W: World> Runner<'a, W> {
         if self.first_failed(step) {
             return Ok(());
         }
-        if step.opt("direction").is_none() && feeds(&req).is_none() {
+        if step.opt("direction").is_none() && !is_sw_dma(&req) && feeds(&req).is_none() {
             self.receipts.push(Receipt { step: format!("dma {req}: Peripheral To Memory assumed. If the memory feeds it, add Direction=Memory To Peripheral"), status: "ok", message: String::new() });
         }
         for (key, val) in gpdma_settings(step) {
@@ -1897,10 +1901,11 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// The channel that has this request, or the lowest free one with it.
     fn gpdma_channel(&mut self, req: &str) -> R<(u32, Status)> {
+        let req_ui = if is_sw_dma(req) { "SoftWare" } else { req };
         let tabs: Vec<String> = self.els(&["page tab"])?.into_iter().map(|t| t.name).filter(|t| is_channel(t)).collect();
         for tab in tabs {
             self.tab(&tab)?;
-            if self.wait(1.0, |r| r.param("Request"))?.is_some_and(|(_, c)| norm(c.shown()) == norm(req)) {
+            if self.wait(1.0, |r| r.param("Request"))?.is_some_and(|(_, c)| norm(c.shown()) == norm(req_ui)) {
                 return Ok((tab[2..].parse().unwrap_or(0), SAME));
             }
         }
@@ -1909,7 +1914,7 @@ impl<'a, W: World> Runner<'a, W> {
             let Some(free) = self.mode_control(&key, "", true)?.filter(|e| e.is("enabled") && norm(&e.value) == "disable") else { continue };
             self.set_mode(free, &key, "Standard Request Mode")?;
             let done = match self.until(2.0, |r| r.tab(&format!("CH{n}"))) {
-                Ok(true) => self.set_param("Request", req),
+                Ok(true) => self.set_param("Request", req_ui),
                 Ok(false) => fail(format!("CubeMX shows no settings for channel {n}.")),
                 Err(stop) => Err(stop),
             };
@@ -1919,7 +1924,7 @@ impl<'a, W: World> Runner<'a, W> {
                 }
                 return fail(format!("{why} The peripheral of a request must be on first."));
             }
-            return done.map(|status| (n, status));
+            return done.map(|_| (n, DONE));
         }
         fail("Every channel of GPDMA1 is in use.")
     }
@@ -2232,7 +2237,7 @@ impl<'a, W: World> Runner<'a, W> {
             self.todo(&format!("clock PLL source={pll}"), Some(step), &mut |r| r.set_mux(&["PLL Source Mux", "PLL1 Source Mux"], pll))?;
         }
         if let Some(rtc) = opt("rtc") {
-            self.todo(&format!("clock RTC source={rtc}"), Some(step), &mut |r| r.set_mux(&["RTC Clock Mux"], &rtc))?;
+            self.todo(&format!("clock RTC source={rtc}"), Some(step), &mut |r| r.set_mux(&["RTC Clock Mux", "RTC/LCD Source Mux"], &rtc))?;
         }
         let (hclk, sysclk) = (opt("hclk").map(|v| mhz(&v)), opt("sysclk").map(|v| mhz(&v)));
         let goal = hclk.clone().or(sysclk.clone());
@@ -2273,6 +2278,13 @@ impl<'a, W: World> Runner<'a, W> {
                 at => fail(format!("SYSCLK shows {} instead of {s}.", at.map_or("nothing".into(), |a| a.value))),
             })?;
         }
+        const CLOCK_KEYS: &[&str] = &["hse", "lse", "pll", "pllsource", "rtc", "hclk", "sysclk", "source", "sysclksource"];
+        for (key, val) in &step.opts {
+            if CLOCK_KEYS.contains(&norm(key).as_str()) {
+                continue;
+            }
+            self.todo(&format!("clock {key}={val}"), Some(step), &mut |r| r.set_periph_mux(key, val))?;
+        }
         self.todo("clock check", Some(step), &mut |r| r.clock_issues())
     }
 
@@ -2303,10 +2315,23 @@ impl<'a, W: World> Runner<'a, W> {
 
     fn mux_radio(&mut self, head: &El, source: &str) -> R<Option<El>> {
         let top = head.rect;
-        let mut labels = self.all("", |e| e.role == "label" && norm(&e.name) == norm(source) && (1..140).contains(&(e.rect.y - top.y)) && (e.rect.x - top.x).abs() < 140)?;
-        labels.sort_by_key(|e| e.rect.y);
+        // stop before the next mux in the same column so a missing input never matches a mux below it
+        let next_mux = self
+            .all("", |e| e.role == "label" && e.name.to_lowercase().ends_with(" mux") && e.rect.y > top.y && (e.rect.x - top.x).abs() < 80)?
+            .into_iter()
+            .map(|e| e.rect.y)
+            .min()
+            .unwrap_or(top.y + 190)
+            .min(top.y + 190);
+        let mut labels = self.all("", |e| {
+            e.role == "label" && norm(&e.name) == norm(source) && e.rect.y > top.y && e.rect.y < next_mux && (-50..=95).contains(&(e.rect.x - top.x))
+        })?;
+        labels.sort_by_key(|e| ((e.rect.x - top.x).abs(), e.rect.y));
         match labels.first() {
-            Some(l) => self.near(l, "radio button", (10, 90), (2, 30)), // 25 below on U5A5, the next one 45
+            Some(l) => match self.near(l, "radio button", (10, 90), (-6, 30))? {
+                Some(r) => Ok(Some(r)),
+                None => self.near(l, "radio button", (-90, -10), (-6, 30)),
+            },
             None => Ok(None),
         }
     }
@@ -2315,19 +2340,53 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(self.all("", |e| e.role == "label" && names.iter().any(|n| e.name.eq_ignore_ascii_case(n)))?.into_iter().next())
     }
 
+    fn set_periph_mux(&mut self, key: &str, source: &str) -> R<Status> {
+        self.tab("Clock Configuration")?;
+        let labels: Vec<String> = self
+            .all("", |e| e.role == "label" && e.name.to_lowercase().ends_with(" mux"))?
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        if labels.is_empty() {
+            return fail("The clock tree is not on screen.");
+        }
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let name = match_clock_mux(&refs, key).map_err(Stop::Fail)?;
+        self.set_mux(&[&name], source)
+    }
+
     fn set_mux(&mut self, names: &[&str], source: &str) -> R<Status> {
         self.tab("Clock Configuration")?;
-        let Some(head) = self.wait(1.0, |r| r.mux(names))? else { return fail(format!("There is no {} in this clock tree.", q(names[0]))) };
-        let Some(at) = self.mux_radio(&head, source)? else { return fail(format!("{} is not an input of {}.", q(source), head.name)) };
+        let Some(mut head) = self.wait(1.0, |r| r.mux(names))? else { return fail(format!("There is no {} in this clock tree.", q(names[0]))) };
+        let Some(mut at) = self.mux_radio(&head, source)? else { return fail(format!("{} is not an input of {}.", q(source), head.name)) };
         if at.checked_state == "true" {
             return Ok(SAME);
         }
         if !at.is("enabled") {
-            return fail(format!("{source} is greyed out in {}; switch that oscillator on in RCC first.", head.name));
+            return fail(format!("{source} is greyed out in {}; switch its peripheral or oscillator on first.", head.name));
+        }
+        // peripheral muxes sit further down the clock tree; scroll into view before clicking
+        let (top_y, bot_y) = (self.main.rect.y + 180, self.main.rect.bottom() - 40);
+        for _ in 0..24 {
+            let cy = at.rect.cy();
+            if (top_y..=bot_y).contains(&cy) {
+                break;
+            }
+            let dir = if cy > bot_y { 6 } else { -6 };
+            self.scroll(self.main.rect.cx(), self.main.rect.cy(), dir)?;
+            head = self.mux(names)?.unwrap_or(head);
+            let Some(moved) = self.mux_radio(&head, source)? else { break };
+            if moved.rect.cy() == cy {
+                break;
+            }
+            at = moved;
         }
         self.click(&at)?;
         self.guard(NO_SOLVER)?;
-        if !self.until(1.5, |r| Ok(r.mux_radio(&head, source)?.is_some_and(|e| e.checked_state == "true")))? {
+        if !self.until(1.5, |r| {
+            let h = r.mux(names)?.unwrap_or_else(|| head.clone());
+            Ok(r.mux_radio(&h, source)?.is_some_and(|e| e.checked_state == "true"))
+        })? {
             return fail(format!("{} did not switch to {source}.", head.name));
         }
         Ok(DONE)
@@ -4083,6 +4142,71 @@ fn without_spoiled_clock(ioc: &str) -> Option<String> {
         None => l.into(),
     };
     Some(ioc.lines().filter(|l| keep(l)).map(fix).collect::<Vec<_>>().join("\n") + "\n")
+}
+
+/// Match a `clock <key>=<source>` key against the mux labels on CubeMX's Clock Configuration page,
+/// e.g. `lptim1` -> `LPTIM1 Clock Mux`, `lptim3` -> `LPTIM3,4 Clock Mux`, `adc` -> `ADC,DAC Clock Mux`, `dac` -> `DAC Clock Mux`.
+fn match_clock_mux(labels: &[&str], key: &str) -> Result<String, String> {
+    fn canon(s: &str) -> &str {
+        if s == "ck48" { "clk48" } else { s }
+    }
+    let k = canon(&norm(key)).to_string();
+    let head = |l: &str| -> String {
+        let low = l.trim();
+        for suf in [" Clock Mux", " Source Mux", " Mux", " clock mux", " source mux", " mux"] {
+            if let Some(h) = low.strip_suffix(suf) {
+                return h.trim().to_string();
+            }
+        }
+        low.to_string()
+    };
+    let tokens = |h: &str| -> Vec<String> {
+        let mut out = vec![];
+        let mut prefix = String::new();
+        for part in h.split([',', '/']).map(str::trim).filter(|p| !p.is_empty()) {
+            let n = norm(part);
+            if n.bytes().all(|b| b.is_ascii_digit()) && !prefix.is_empty() {
+                out.push(format!("{prefix}{n}"));
+            } else {
+                prefix = n.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+                out.push(canon(&n).to_string());
+            }
+        }
+        out
+    };
+    let mut exact: Vec<&str> = labels.iter().copied().filter(|l| canon(&norm(&head(l))) == k || norm(l) == k).collect();
+    exact.sort_unstable();
+    exact.dedup();
+    if exact.len() == 1 {
+        return Ok(exact[0].into());
+    }
+    let mut by_tok: Vec<&str> = labels.iter().copied().filter(|l| tokens(&head(l)).iter().any(|t| t == &k)).collect();
+    by_tok.sort_unstable();
+    by_tok.dedup();
+    if by_tok.len() == 1 {
+        return Ok(by_tok[0].into());
+    }
+    if by_tok.is_empty() {
+        let mut loose: Vec<&str> = labels
+            .iter()
+            .copied()
+            .filter(|l| tokens(&head(l)).iter().any(|t| t.strip_suffix('1') == Some(k.as_str()) || k.strip_suffix('1') == Some(t.as_str())))
+            .collect();
+        loose.sort_unstable();
+        loose.dedup();
+        if loose.len() == 1 {
+            return Ok(loose[0].into());
+        }
+        if !loose.is_empty() {
+            return Err(format!("Clock option {} matches several muxes: {}.", q(key), list(&loose)));
+        }
+    } else {
+        return Err(format!("Clock option {} matches several muxes: {}.", q(key), list(&by_tok)));
+    }
+    let mut offer: Vec<&str> = labels.iter().copied().filter(|l| !["System Clock Mux", "PLL Source Mux", "PLL1 Source Mux"].contains(l)).collect();
+    offer.sort_unstable();
+    offer.dedup();
+    Err(format!("Unknown clock option {}. Use hclk, sysclk, hse, lse, pll, source, rtc, or a peripheral mux on screen: {}", q(key), list(&offer)))
 }
 
 fn same_file(a: &str, b: &str) -> bool {
