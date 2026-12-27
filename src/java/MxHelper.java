@@ -401,7 +401,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.7\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.8\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -764,7 +764,7 @@ public final class MxHelper {
     }
 
     private static void handleType(HttpExchange ex) throws IOException {
-        act(ex, q -> {
+        act(ex, true, q -> {
             for (char ch : q.getOrDefault("text", "").toCharArray()) {
                 int code = KeyEvent.getExtendedKeyCodeForChar(ch);
                 key(KeyEvent.KEY_PRESSED, 0, code, ch);
@@ -777,7 +777,7 @@ public final class MxHelper {
 
     /** One key with its helpers held, such as ctrl+l. */
     private static void handleKeys(HttpExchange ex) throws IOException {
-        act(ex, q -> {
+        act(ex, true, q -> {
             int mods = 0;
             for (String k : q.getOrDefault("combo", "").toLowerCase(java.util.Locale.ROOT).split("\\+")) {
                 int code;
@@ -1014,6 +1014,10 @@ public final class MxHelper {
 
     /** Run an action in the thread of the window, and answer when CubeMX has worked it off. */
     private static void act(HttpExchange ex, Action action) throws IOException {
+        act(ex, false, action);
+    }
+
+    private static void act(HttpExchange ex, boolean mayBlock, Action action) throws IOException {
         if (!checkAuth(ex)) return;
         Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
         AtomicReference<String> err = new AtomicReference<>();
@@ -1024,14 +1028,19 @@ public final class MxHelper {
                 if (!taken.compareAndSet(false, true)) return; // too late: the caller was told that nothing happened
                 boolean user = System.nanoTime() - userNs < 2_000_000_000L; // they work in this window: they go first
                 if (user) err.set("user");
-                begun.countDown(); // a key that opens a dialog comes back only when the dialog is closed
-                if (user) return;
+                if (mayBlock) begun.countDown(); // a key that opens a dialog comes back only when the dialog is closed
+                if (user) {
+                    if (!mayBlock) begun.countDown();
+                    return;
+                }
                 try {
                     OURS.clear(); // moves that Java has merged never come out of the queue
                     keepPopupNs = System.nanoTime() + 10_000_000_000L;
                     err.set(action.run(q));
                 } catch (Throwable t) {
                     err.set(String.valueOf(t));
+                } finally {
+                    if (!mayBlock) begun.countDown();
                 }
             });
             if (!begun.await(20, java.util.concurrent.TimeUnit.SECONDS) && taken.compareAndSet(false, true)) {
@@ -1057,7 +1066,9 @@ public final class MxHelper {
         final int sh = parseInt(q.get("scope_h"), 0);
         final Rectangle scopeRect = (sw > 0 && sh > 0) ? new Rectangle(sx, sy, sw, sh) : null;
         final String targetTitle = q.getOrDefault("window_title", "");
-        final boolean includeTables = !"0".equals(q.getOrDefault("include_tables", "1"));
+        final boolean windowsOnly = "1".equals(q.get("windows_only"));
+        final String probe = q.getOrDefault("probe", "");
+        final boolean includeTables = !windowsOnly && !"0".equals(q.getOrDefault("include_tables", "1"));
         final boolean interactiveOnly = "1".equals(q.getOrDefault("interactive_only", "0"));
         final int maxElements = Math.max(50, Math.min(2000, parseInt(q.get("max_elements"), MAX_ELEMENTS_DEFAULT)));
         final int maxTableRows = Math.max(10, Math.min(200, parseInt(q.get("max_table_rows"), MAX_TABLE_ROWS_DEFAULT)));
@@ -1066,7 +1077,7 @@ public final class MxHelper {
         try {
             Runnable task = () -> {
                 long edt0 = System.nanoTime();
-                res.set(buildSnapshotJson(scopeRect, targetTitle, includeTables, interactiveOnly, maxElements, maxTableRows, t0, edt0));
+                res.set(buildSnapshotJson(scopeRect, targetTitle, includeTables, interactiveOnly, windowsOnly, probe, maxElements, maxTableRows, t0, edt0));
             };
             if (SwingUtilities.isEventDispatchThread()) {
                 task.run();
@@ -1079,11 +1090,24 @@ public final class MxHelper {
         }
     }
 
+    private static boolean hasShowingNamed(Component c, String name, int depth) {
+        if (c == null || !c.isShowing() || depth > 40 || c.getWidth() <= 0 || c.getHeight() <= 0) return false;
+        if (name.equals(c.getName())) return true;
+        if (c instanceof Container) {
+            for (Component ch : ((Container) c).getComponents()) {
+                if (hasShowingNamed(ch, name, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
     private static String buildSnapshotJson(
             Rectangle scopeRect,
             String targetTitle,
             boolean includeTables,
             boolean interactiveOnly,
+            boolean windowsOnly,
+            String probe,
             int maxElements,
             int maxTableRows,
             long reqStartNs,
@@ -1162,40 +1186,49 @@ public final class MxHelper {
             walkRoots.add(primaryWin);
         }
 
-        StringBuilder elementsBuf = new StringBuilder(16384);
-        StringBuilder tablesBuf = new StringBuilder(4096);
+        StringBuilder elementsBuf = new StringBuilder(windowsOnly ? 128 : 16384);
+        StringBuilder tablesBuf = new StringBuilder(windowsOnly ? 16 : 4096);
         int[] counts = new int[]{0, 0}; // [elemCount, tableCount]
         boolean[] truncated = new boolean[]{false};
-        Set<Object> visited = Collections.newSetFromMap(new HashMap<>());
 
-        // Also capture any active Swing popup menu from MenuSelectionManager (lightweight popups!).
-        try {
-            MenuElement[] selPath = MenuSelectionManager.defaultManager().getSelectedPath();
-            if (selPath != null) {
-                for (MenuElement me : selPath) {
-                    Component comp = me.getComponent();
-                    if (comp instanceof JPopupMenu && comp.isShowing()) {
-                        walkComponent(
-                                comp, scopeRect, includeTables, interactiveOnly,
-                                maxElements, maxTableRows, elementsBuf, tablesBuf, counts, truncated, visited, 0
-                        );
+        if (windowsOnly) {
+            if (probe != null && !probe.isEmpty() && primaryWin != null && hasShowingNamed(primaryWin, probe, 0)) {
+                elementsBuf.append("{\"role\":\"probe\",\"name\":").append(js(probe))
+                           .append(",\"rect\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1}}");
+                counts[0] = 1;
+            }
+        } else {
+            Set<Object> visited = Collections.newSetFromMap(new HashMap<>());
+
+            // Also capture any active Swing popup menu from MenuSelectionManager (lightweight popups!).
+            try {
+                MenuElement[] selPath = MenuSelectionManager.defaultManager().getSelectedPath();
+                if (selPath != null) {
+                    for (MenuElement me : selPath) {
+                        Component comp = me.getComponent();
+                        if (comp instanceof JPopupMenu && comp.isShowing()) {
+                            walkComponent(
+                                    comp, scopeRect, includeTables, interactiveOnly,
+                                    maxElements, maxTableRows, elementsBuf, tablesBuf, counts, truncated, visited, 0
+                            );
+                        }
                     }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-        }
 
-        for (Window root : walkRoots) {
-            if (counts[0] >= maxElements) {
-                truncated[0] = true;
-                break;
+            for (Window root : walkRoots) {
+                if (counts[0] >= maxElements) {
+                    truncated[0] = true;
+                    break;
+                }
+                // Do not apply scopeRect clip to floating popup windows (dropdown lists / context menus).
+                Rectangle effScope = isPopupWindow(root) ? null : scopeRect;
+                walkComponent(
+                        root, effScope, includeTables, interactiveOnly,
+                        maxElements, maxTableRows, elementsBuf, tablesBuf, counts, truncated, visited, 0
+                );
             }
-            // Do not apply scopeRect clip to floating popup windows (dropdown lists / context menus).
-            Rectangle effScope = isPopupWindow(root) ? null : scopeRect;
-            walkComponent(
-                    root, effScope, includeTables, interactiveOnly,
-                    maxElements, maxTableRows, elementsBuf, tablesBuf, counts, truncated, visited, 0
-            );
         }
 
         long nowNs = System.nanoTime();

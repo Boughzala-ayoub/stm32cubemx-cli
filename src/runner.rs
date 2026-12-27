@@ -139,6 +139,7 @@ pub struct Runner<'a, W: World> {
     steps: Vec<Step>,
     target: String,
     round: Round,
+    defer_mode: bool,
     main: Win,
     nvic: String,
     widened: bool,
@@ -178,6 +179,7 @@ impl<'a, W: World> Runner<'a, W> {
             steps: vec![],
             target: String::new(),
             round: Round::First,
+            defer_mode: false,
             main: Win::default(),
             nvic: String::new(),
             widened: false,
@@ -201,20 +203,36 @@ impl<'a, W: World> Runner<'a, W> {
 
     fn look(&mut self, title: &str, tables: bool) -> R<Rc<Snap>> {
         let now = self.w.now();
-        if let Some((.., snap)) = self.seen.iter().find(|(t, b, at, _)| t == title && *b == tables && now - at < 0.15) {
+        if let Some((.., snap)) = self.seen.iter().find(|(t, b, at, _)| t == title && (*b || !tables) && now - at < 0.15) {
             return Ok(snap.clone()); // nothing was clicked, typed or waited for since
         }
         self.keep_sign();
         loop {
             if let Some(snap) = self.w.snap(title, tables) {
                 let snap = Rc::new(snap);
-                self.seen.retain(|(t, b, ..)| t != title || *b != tables);
+                self.seen.retain(|(t, b, ..)| t != title || (*b && !tables));
                 self.seen.push((title.into(), tables, self.w.now(), snap.clone()));
                 return Ok(snap);
             }
             self.still_there(now)?;
             if self.w.now() - now > PATIENCE {
                 return Err(Stop::Gone(Health::Stuck)); // the program answers, but its window cannot be read
+            }
+            self.w.sleep(0.3);
+        }
+    }
+
+    /// Only the open windows, without walking the component tree.
+    fn look_windows(&mut self, probe: &str) -> R<Snap> {
+        let now = self.w.now();
+        self.keep_sign();
+        loop {
+            if let Some(snap) = self.w.windows(probe) {
+                return Ok(snap);
+            }
+            self.still_there(now)?;
+            if self.w.now() - now > PATIENCE {
+                return Err(Stop::Gone(Health::Stuck));
             }
             self.w.sleep(0.3);
         }
@@ -244,12 +262,12 @@ impl<'a, W: World> Runner<'a, W> {
     fn wait<T>(&mut self, seconds: f64, mut test: impl FnMut(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
         let end = self.w.now() + seconds;
         loop {
-            self.seen.clear();
             let got = test(self)?;
             if got.is_some() || self.w.now() > end {
                 return Ok(got);
             }
             self.w.sleep(0.03);
+            self.seen.clear();
         }
     }
 
@@ -326,8 +344,7 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     fn click(&mut self, e: &El) -> R {
-        self.click_at(e.rect.cx(), e.rect.cy(), 1)?;
-        self.settle(0.03)
+        self.click_at(e.rect.cx(), e.rect.cy(), 1)
     }
 
     fn keys(&mut self, combo: &str) -> R {
@@ -345,16 +362,13 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     fn scroll(&mut self, x: i32, y: i32, ticks: i32) -> R {
-        self.act(Act::Scroll { x, y, ticks })?;
-        self.settle(0.03)
+        self.act(Act::Scroll { x, y, ticks })
     }
 
     fn type_into(&mut self, e: &El, text: &str) -> R {
         self.click(e)?;
         self.overwrite(text)?;
-        self.settle(0.03)?;
-        self.keys("enter")?;
-        self.settle(0.05)
+        self.keys("enter")
     }
 
     /// Open a drop-down and choose. Long lists are scrolled straight to the item.
@@ -381,7 +395,6 @@ impl<'a, W: World> Runner<'a, W> {
             if let Some(at) = items.iter().find(|i| norm(&i.name) == norm(wanted)) {
                 let at = at.clone();
                 self.click(&at)?;
-                self.settle(0.05)?;
                 return Ok(at.name);
             }
             let (from, to, mid) = (items[0].clone(), items[items.len() - 1].clone(), items[items.len() / 2].clone());
@@ -412,7 +425,6 @@ impl<'a, W: World> Runner<'a, W> {
             Ok(i) => names[i].clone(),
             Err(why) => {
                 self.keys("esc")?;
-                self.settle(0.03)?;
                 return fail(why);
             }
         };
@@ -430,7 +442,11 @@ impl<'a, W: World> Runner<'a, W> {
     // ---- dialogs ----------------------------------------------------------------------------------------
 
     fn dialogs(&mut self) -> R<Vec<String>> {
-        Ok(self.look("", false)?.dialogs().iter().map(|d| d.title.clone()).collect())
+        let now = self.w.now();
+        if let Some((.., snap)) = self.seen.iter().find(|(t, _, at, _)| t.is_empty() && now - at < 0.15) {
+            return Ok(snap.dialogs().iter().map(|d| d.title.clone()).collect());
+        }
+        Ok(self.look_windows("")?.dialogs().iter().map(|d| d.title.clone()).collect())
     }
 
     /// Texts and buttons of a dialog; nothing when it has just closed. The helper shows another window then.
@@ -471,7 +487,7 @@ impl<'a, W: World> Runner<'a, W> {
             if entered && title == PARAMETER_ERROR && names == ["OK"] && self.w.now() < end {
                 let ok = buttons[0].clone();
                 self.click(&ok)?;
-                self.settle(0.1)?;
+                self.until(0.15, |r| Ok(!r.dialogs()?.iter().any(|t| t == &title)))?;
                 if refused.is_empty() {
                     refused = format!("{REFUSED}: {text}"); // more may follow, about other values
                 }
@@ -505,7 +521,7 @@ impl<'a, W: World> Runner<'a, W> {
                 if let Some(hit) = buttons.iter().find(|b| norm(&b.name) == norm(&wanted)) {
                     let hit = (*hit).clone();
                     self.click(&hit)?;
-                    self.settle(0.1)?;
+                    self.until(0.15, |r| Ok(!r.dialogs()?.iter().any(|t| t == &title)))?;
                     continue;
                 }
                 if ready {
@@ -635,7 +651,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn project_page(&mut self) -> R {
         self.tab("Project Manager")?;
         self.tab("Project")?;
-        self.settle(0.1)
+        Ok(())
     }
 
     /// File of the open project. The title has only its name, and two folders can have a file with the same name, so
@@ -720,7 +736,7 @@ impl<'a, W: World> Runner<'a, W> {
         let Some(tab) = self.named("page tab", name)?.into_iter().next() else { return Ok(false) };
         if !tab.is("selected") {
             self.click(&tab)?;
-            self.settle(0.05)?;
+            self.until(0.4, |r| Ok(r.named("page tab", name)?.first().is_some_and(|t| t.is("selected")) || !r.dialogs()?.is_empty()))?;
             self.no_drive()?;
         }
         Ok(true)
@@ -796,7 +812,6 @@ impl<'a, W: World> Runner<'a, W> {
         for by_click in [["nvics", "nvicns"].contains(&want.as_str()), true, false, true] {
             let r = search.rect; // in a narrow left pane its middle is cut off, and a click there misses it
             self.click_at(r.x + (r.width / 2).min(40), r.cy(), 3)?;
-            self.settle(0.03)?;
             self.overwrite(ip)?; // three clicks do not always select what is left from the last search
             if !self.until(0.5, |r| Ok(r.search_box()?.is_some_and(|b| norm(&b.value) == want)))? {
                 self.keys("esc")?;
@@ -809,11 +824,9 @@ impl<'a, W: World> Runner<'a, W> {
                     self.click(&offer)?;
                 }
             } else {
-                self.settle(0.05)?;
                 self.keys("enter")?;
             }
             if self.until(1.5, |r| Ok(norm(&r.page()?) == want))? {
-                self.settle(0.05)?;
                 self.share_room()?;
                 return Ok(true);
             }
@@ -888,7 +901,8 @@ impl<'a, W: World> Runner<'a, W> {
                     }
                     // a page that was left and opened again and still has nothing with this name will not get it by waiting
                     let absent = why.contains(ABSENT);
-                    let last = tries >= most || hopeless(&why) || why.starts_with(REFUSED) || absent && (why == rec.message || self.round != Round::First);
+                    let defer = self.defer_mode && why.starts_with("CubeMX refused ");
+                    let last = tries >= most || defer || hopeless(&why) || why.starts_with(REFUSED) || absent && (why == rec.message || self.round != Round::First);
                     (rec.status, rec.message) = (BAD, why);
                     if last {
                         break Ok(());
@@ -1046,13 +1060,17 @@ impl<'a, W: World> Runner<'a, W> {
         let is_value = |k: &str| !k.to_lowercase().starts_with("mode >") && st.as_ref().is_some_and(|n| !n.has_field(k) && n.has_param(k.rsplit('>').next().unwrap_or(k)));
         step.opts.sort_by_key(|(k, _)| (norm(k) != "context", is_value(k)));
         let mut modes = self.round == Round::First;
-        for (key, val) in &step.opts {
+        for (idx, (key, val)) in step.opts.iter().enumerate() {
             if modes && is_value(key) {
                 modes = false;
                 self.modes_again(&target)?;
             }
             let rule = step.learned.iter().find(|l| l.key == *key && l.val == *val).cloned();
-            self.one_line(&target, key, val, if rule.is_some() { " (learned)" } else { "" })?;
+            let more_modes = modes && !is_value(key) && step.opts[idx + 1..].iter().any(|(k, _)| !is_value(k));
+            self.defer_mode = more_modes;
+            let res = self.one_line(&target, key, val, if rule.is_some() { " (learned)" } else { "" });
+            self.defer_mode = false;
+            res?;
             if let Some(l) = rule
                 && self.receipts.last().is_some_and(|r| r.status == BAD)
             {
@@ -1063,6 +1081,9 @@ impl<'a, W: World> Runner<'a, W> {
                     self.one_line(&target, &l.was_key, &l.was_val, "")?;
                 }
             }
+        }
+        if modes && step.opts.len() > 1 {
+            self.modes_again(&target)?;
         }
         Ok(())
     }
@@ -1168,7 +1189,6 @@ impl<'a, W: World> Runner<'a, W> {
             return fail(format!("{page} cannot run in {}.", at.name));
         }
         self.click(&at)?;
-        self.settle(0.05)?;
         self.guard(&[])?;
         if !self.until(1.5, |r| Ok(r.contexts()?.iter().any(|e| e.name == at.name && e.checked_state == "true")))? {
             return fail(format!("{page} did not switch to {}.", at.name));
@@ -1202,7 +1222,7 @@ impl<'a, W: World> Runner<'a, W> {
         for t in &tabs {
             if !t.is("selected") {
                 self.click(t)?;
-                self.settle(0.05)?;
+                self.until(0.3, |r| Ok(r.named("page tab", &t.name)?.first().is_some_and(|x| x.is("selected"))))?;
             }
             if self.param(key)?.is_some() {
                 if channels.len() > 1 && is_channel(&t.name) {
@@ -1225,7 +1245,6 @@ impl<'a, W: World> Runner<'a, W> {
     fn mode_rows(&mut self) -> R<Vec<El>> {
         let (mode, conf) = self.panes()?;
         self.act(Act::Unfold { x: mode.x + 60, y: (mode.bottom() + conf.y) / 2 })?;
-        self.settle(0.03)?;
         Ok(self.look("", true)?.rows.iter().filter(|e| mode.x <= e.rect.cx() && e.rect.cx() <= mode.right()).cloned().collect())
     }
 
@@ -1256,7 +1275,6 @@ impl<'a, W: World> Runner<'a, W> {
         let as_box = |k: &str| rows.iter().position(|e| e.role == "check box" && norm(&e.name) == norm(val)).filter(|_| names.as_ref().is_some_and(|n| n.is_choice(k, val))).map(|i| (i, true));
         let Some((i, _)) = control(&rows, key, val, names.as_deref())?.or_else(|| as_box(key)) else { return Ok(near.map(|(i, _)| seen.swap_remove(i))) };
         self.act(Act::Show { rect: rows[i].rect, tree: true })?;
-        self.settle(0.03)?;
         let now = self.look("", true)?.rows.iter().find(|e| (&e.role, &e.name, &e.row_label, e.row) == (&rows[i].role, &rows[i].name, &rows[i].row_label, rows[i].row)).cloned();
         Ok(now)
     }
@@ -1282,10 +1300,16 @@ impl<'a, W: World> Runner<'a, W> {
                 }
                 self.overwrite(&choice)?;
                 self.keys("enter")?;
-                self.settle(0.05)?;
             }
             self.guard_value()?;
-            if !self.until(1.5, |r| Ok(r.mode_control(key, &choice, true)?.is_some_and(|x| same_value(&x.value, &choice))))? {
+            let patience = if self.defer_mode { 0.5 } else { 1.5 };
+            if !self.until(patience, |r| {
+                let ok = r.mode_control(key, &choice, true)?.is_some_and(|x| same_value(&x.value, &choice));
+                if !r.dialogs()?.is_empty() {
+                    r.guard_value()?;
+                }
+                Ok(ok)
+            })? {
                 let shown = self.mode_control(key, &choice, true)?.map_or(String::new(), |x| x.value);
                 return fail(format!("CubeMX refused {} (it shows {}); a pin or another mode is in the way.", q(&choice), q(&shown)));
             }
@@ -1301,9 +1325,14 @@ impl<'a, W: World> Runner<'a, W> {
             return self.greyed(key);
         }
         self.click_at(e.rect.x + 10, e.rect.cy(), 1)?;
-        self.settle(0.05)?;
         self.guard_value()?;
-        if !self.until(1.5, |r| Ok(r.mode_control(key, val, true)?.is_some_and(|x| x.checked_state == want)))? {
+        if !self.until(1.5, |r| {
+            let ok = r.mode_control(key, val, true)?.is_some_and(|x| x.checked_state == want);
+            if !r.dialogs()?.is_empty() {
+                r.guard_value()?;
+            }
+            Ok(ok)
+        })? {
             return fail(format!("{} did not change; it is probably greyed out.", q(key)));
         }
         Ok(DONE)
@@ -1342,7 +1371,7 @@ impl<'a, W: World> Runner<'a, W> {
                 }
                 if let Some(rect) = at.take() {
                     match self.act(Act::Show { rect, tree: false }) {
-                        Ok(()) | Err(Stop::Fail(_)) => self.settle(0.03)?,
+                        Ok(()) | Err(Stop::Fail(_)) => {}
                         stop => stop?,
                     }
                     continue;
@@ -1389,14 +1418,14 @@ impl<'a, W: World> Runner<'a, W> {
         let Some(mut at) = self.value_cell(key, &mut cell)? else { return fail(hidden) };
         if is_box {
             self.click_at(at.rect.x + 10, at.rect.cy(), 1)?;
-            self.settle(0.05)?;
             self.guard_value()?;
         } else {
             let refuses = |r: &mut Self| -> R<bool> { Ok(r.dialogs()?.last().is_some_and(|t| t == PARAMETER_ERROR)) };
             let mut list = false;
             for _ in 0..3 {
                 self.click(&at)?;
-                self.until(0.12, |r| Ok(refuses(r)? || !r.els(&["list item"])?.is_empty()))?;
+                let text_here = |r: &mut Self| r.w.focused().is_some_and(|f| f.role == "text" && (f.rect.cy() - at.rect.cy()).abs() < 10 && f.rect.x >= at.rect.x - 5);
+                self.until(0.05, |r| Ok(!r.els(&["list item"])?.is_empty() || refuses(r)? || text_here(r)))?;
                 if !refuses(self)? {
                     list = !self.els(&["list item"])?.is_empty();
                     break;
@@ -1421,7 +1450,13 @@ impl<'a, W: World> Runner<'a, W> {
             val = done?;
         }
         let shown = |r: &mut Self| -> R<String> { Ok(r.param(key)?.map_or(String::new(), |(_, c)| c.shown().to_string())) };
-        if !self.until(1.5, |r| Ok(same_value(&shown(r)?, &val)))? {
+        if !self.until(1.5, |r| {
+            let ok = same_value(&shown(r)?, &val);
+            if !r.dialogs()?.is_empty() {
+                r.guard_value()?;
+            }
+            Ok(ok)
+        })? {
             let now = shown(self)?;
             return fail(format!("{} shows {} after entering {}; CubeMX did not take the value.", q(&label), q(&now), q(&val)));
         }
@@ -1456,7 +1491,6 @@ impl<'a, W: World> Runner<'a, W> {
                     break;
                 }
                 self.click_at(at.rect.x + 16, at.rect.cy(), 1)?;
-                self.settle(0.05)?;
                 if !self.els(&["list item"])?.is_empty() {
                     return self.pick(&at, val, true);
                 }
@@ -1474,9 +1508,7 @@ impl<'a, W: World> Runner<'a, W> {
         } else {
             self.overwrite(val)?;
         }
-        self.settle(0.03)?;
         self.keys("enter")?;
-        self.settle(0.05)?;
         Ok(val.into())
     }
 
@@ -1591,8 +1623,7 @@ impl<'a, W: World> Runner<'a, W> {
             Ok((e.rect.cy() - y).abs() < 6)
         };
         let Some(at) = self.reveal("table cell", Some(row[0].screen_y), &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
-        self.click_at(at.rect.x + 8, at.rect.cy(), 1)?;
-        self.settle(0.08)
+        self.click_at(at.rect.x + 8, at.rect.cy(), 1)
     }
 
     /// The settings of this tab; the head of a section as 'Section >'.
@@ -1691,7 +1722,6 @@ impl<'a, W: World> Runner<'a, W> {
     fn pin_menu(&mut self, pin: &str, choice: &str) -> R<Status> {
         self.tab("Pinout & Configuration")?;
         let (at, items, before) = self.open_pin_list(pin)?;
-        self.settle(0.05)?;
         let index = match pin_function(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), choice) {
             Ok(i) => i as i32,
             Err(why) => {
@@ -1726,7 +1756,6 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(SAME);
         }
         self.click_at(x + 40 + self.main.rect.x, y + self.main.rect.y, 1)?;
-        self.settle(0.05)?;
         self.guard(&[])?;
         let taken = |r: &mut Self| -> R<bool> {
             let (img, w) = (r.picture()?, r.main.rect);
@@ -2213,13 +2242,11 @@ impl<'a, W: World> Runner<'a, W> {
         let opt = |k: &str| step.opt(k).filter(|v| !v.is_empty()).map(String::from);
         self.todo("clock page", None, &mut |r| {
             r.tab("Clock Configuration")?;
-            r.settle(0.1)?;
             r.guard(NO_SOLVER)?;
             if !r.until(8.0, |r| Ok(r.label("System Clock Mux")?.is_some()))? {
                 return fail("The clock tree is not on screen.");
             }
             r.guard(NO_SOLVER)?;
-            r.settle(0.1)?;
             r.mend_units()?;
             Ok("ok")
         })?;
@@ -2544,7 +2571,6 @@ impl<'a, W: World> Runner<'a, W> {
             self.guard(NO_SOLVER)?;
             changed = true;
         }
-        self.settle(0.1)?;
         Ok(if changed { DONE } else { SAME })
     }
 
@@ -2627,7 +2653,6 @@ impl<'a, W: World> Runner<'a, W> {
                 done = DONE;
             }
         }
-        self.settle(0.1)?;
         Ok(done)
     }
 
@@ -2713,7 +2738,6 @@ impl<'a, W: World> Runner<'a, W> {
     /// A value out of range is saved without a word; only a pink cross on the tab tells.
     fn check_errors(&mut self) -> R<Status> {
         self.back_to_project()?;
-        self.settle(0.1)?;
         self.guard(NO_SOLVER)?;
         self.refresh()?;
         let (img, at) = (self.picture()?, self.main.rect);
@@ -2906,7 +2930,7 @@ impl<'a, W: World> Runner<'a, W> {
         let end = self.w.now() + 90.0;
         loop {
             self.seen.clear();
-            let snap = self.look("", false)?;
+            let snap = self.look_windows("FindPeripheralComboBox")?;
             let open = snap.dialogs().last().map(|d| d.title.clone());
             match open {
                 None if snap.elements.iter().any(|e| e.name == "FindPeripheralComboBox") => break,
@@ -2917,7 +2941,7 @@ impl<'a, W: World> Runner<'a, W> {
                 self.starting.clear();
                 return fail("The new project did not finish loading.");
             }
-            self.w.sleep(0.05);
+            self.w.sleep(0.15);
         }
         self.starting.clear();
         self.settle(0.2)?;
@@ -3033,14 +3057,14 @@ impl<'a, W: World> Runner<'a, W> {
         if again {
             // the same file once more: do not take the old picture for the new one
             self.until(2.0, |r| {
-                let s = r.look("", false)?;
+                let s = r.look_windows("FindPeripheralComboBox")?;
                 Ok(!s.dialogs().is_empty() || !s.elements.iter().any(|e| e.name == "FindPeripheralComboBox"))
             })?;
         }
         let end = self.w.now() + 90.0;
         loop {
             self.seen.clear();
-            let snap = self.look("", false)?;
+            let snap = self.look_windows("FindPeripheralComboBox")?;
             let there = snap.main().is_some_and(|m| m.title.contains(&name));
             match snap.dialogs().last() {
                 None if there && snap.elements.iter().any(|e| e.name == "FindPeripheralComboBox") => break,
@@ -3050,7 +3074,7 @@ impl<'a, W: World> Runner<'a, W> {
             if self.w.now() > end {
                 return fail(format!("{name} did not finish loading."));
             }
-            self.w.sleep(0.1);
+            self.w.sleep(0.15);
         }
         self.settle(0.3)?;
         (self.s.ioc, self.s.begun, self.widened, self.sure) = (path.into(), None, false, true);
@@ -3306,9 +3330,10 @@ impl<'a, W: World> Runner<'a, W> {
             }
             let Some(field) = self.all("Save Project As", |e| e.role == "text")?.into_iter().next() else { return fail("The field for the folder is not on screen.") };
             self.type_into(&field, &folder.to_string_lossy())?;
+            self.until(2.0, |r| Ok(!r.dialogs()?.iter().any(|t| t.contains("Save Project As"))))?;
         }
         self.guard(&[])?;
-        if !self.until(10.0, |r| Ok(stamp().is_some() && stamp() != before && !r.look("", false)?.windows.is_empty()))? {
+        if !self.until(10.0, |r| Ok(stamp().is_some() && stamp() != before && !r.look_windows("")?.windows.is_empty()))? {
             return fail(format!("CubeMX did not write {target}."));
         }
         self.refresh()?;
@@ -3382,7 +3407,7 @@ impl<'a, W: World> Runner<'a, W> {
                     self.s.under_way = true; // a firmware package can take many minutes to arrive
                     return Err(Stop::Later);
                 }
-                self.w.sleep(0.1);
+                self.w.sleep(0.2);
             } else if flat.contains("not configured or wrong parameter values") {
                 self.press_in(&title, "No")?; // code from wrong values is of no use to anyone
                 self.settle(0.2)?;

@@ -19,7 +19,7 @@ use std::{
 
 const HELPER: &[u8] = include_bytes!("java/helper.jar");
 /// Changes whenever the program and the helper could misunderstand each other. The same text is in MxHelper.java.
-const VERSION: &str = "3.7";
+const VERSION: &str = "3.8";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -189,6 +189,10 @@ pub trait World {
     fn now(&self) -> f64;
     fn sleep(&mut self, seconds: f64);
     fn snap(&mut self, title: &str, tables: bool) -> Option<Snap>;
+    /// Only the open windows, and optionally whether one named component is showing.
+    fn windows(&mut self, _probe: &str) -> Option<Snap> {
+        self.snap("", false)
+    }
     /// The field that has the cursor.
     fn focused(&mut self) -> Option<El>;
     /// Wait until CubeMX has worked off everything that is in its queue.
@@ -462,6 +466,12 @@ impl World for Real {
         s.elements.retain(|e| e.rect.width > 0 && e.rect.height > 0);
         s.elements.sort_by_key(|e| ((e.rect.y - top).div_euclid(10), e.rect.x));
         Some(s)
+    }
+
+    fn windows(&mut self, probe: &str) -> Option<Snap> {
+        let path = if probe.is_empty() { "/snapshot?windows_only=1".into() } else { format!("/snapshot?windows_only=1&probe={}", url(probe)) };
+        let s: Snap = serde_json::from_slice(&self.get(&path, 4.0)?).ok()?;
+        s.ok.then_some(s)
     }
 
     fn focused(&mut self) -> Option<El> {
