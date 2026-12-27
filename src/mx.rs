@@ -19,7 +19,7 @@ use std::{
 
 const HELPER: &[u8] = include_bytes!("java/helper.jar");
 /// Changes whenever the program and the helper could misunderstand each other. The same text is in MxHelper.java.
-const VERSION: &str = "3.8";
+const VERSION: &str = "3.9";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -140,6 +140,8 @@ impl Snap {
 
 /// The CubeMX window as Java paints it, also when other windows cover it.
 pub struct Picture {
+    pub ox: i32,
+    pub oy: i32,
     pub w: i32,
     pub h: i32,
     pub rgb: Vec<u8>,
@@ -147,6 +149,7 @@ pub struct Picture {
 
 impl Picture {
     pub fn at(&self, x: i32, y: i32) -> [u8; 3] {
+        let (x, y) = (x - self.ox, y - self.oy);
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return [0; 3];
         }
@@ -168,6 +171,8 @@ pub enum Act {
     /// May CubeMX download its catalogue when the list of chips opens?
     Refresh(bool),
     Type(String),
+    /// Replace the text of the focused text field in one edit.
+    Paste(String),
     /// Such as `ctrl+l`.
     Keys(String),
 }
@@ -200,6 +205,10 @@ pub trait World {
     /// `Err("user")` when the user is working in the CubeMX window at this moment.
     fn act(&mut self, act: &Act) -> Result<(), String>;
     fn picture(&mut self) -> Option<Picture>;
+    /// A cropped part of the window in window-relative pixels.
+    fn picture_in(&mut self, _rect: Option<Rect>) -> Option<Picture> {
+        self.picture()
+    }
     fn health(&mut self) -> Health;
     /// Seconds since the user last clicked or typed in the CubeMX window.
     fn user_idle(&mut self) -> f64;
@@ -492,16 +501,25 @@ impl World for Real {
             Act::Unfold { x, y } => format!("/unfold?x={x}&y={y}"),
             Act::Refresh(on) => format!("/refresh?on={}", *on as u8),
             Act::Type(text) => format!("/type?text={}", url(text)),
+            Act::Paste(text) => format!("/paste?text={}", url(text)),
             Act::Keys(combo) => format!("/keys?combo={}", url(combo)),
         };
         self.call(&path, 30.0)
     }
 
     fn picture(&mut self) -> Option<Picture> {
-        let raw = self.get("/shot?raw=1", 10.0)?;
+        self.picture_in(None)
+    }
+
+    fn picture_in(&mut self, rect: Option<Rect>) -> Option<Picture> {
+        let (path, ox, oy) = match rect {
+            Some(r) if r.width > 0 && r.height > 0 && r.x >= 0 && r.y >= 0 => (format!("/shot?raw=1&x={}&y={}&w={}&h={}", r.x, r.y, r.width, r.height), r.x, r.y),
+            _ => ("/shot?raw=1".into(), 0, 0),
+        };
+        let raw = self.get(&path, 10.0)?;
         let num = |at: usize| raw.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
         let (w, h) = (num(0)?, num(4)?);
-        (raw.len() == 8 + (w * h * 3) as usize).then(|| Picture { w, h, rgb: raw[8..].to_vec() })
+        (raw.len() == 8 + (w * h * 3) as usize).then(|| Picture { ox, oy, w, h, rgb: raw[8..].to_vec() })
     }
 
     fn health(&mut self) -> Health {

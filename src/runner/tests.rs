@@ -568,6 +568,11 @@ impl World for Fake {
                 }
                 field.push_str(text);
             }
+            Act::Paste(text) => {
+                assert!(!self.focus.is_empty() || !self.dialogs.is_empty(), "{text} is pasted, but the cursor is in no field that can be seen");
+                let field = if self.focus == "search" { &mut self.search } else { &mut self.typed };
+                *field = text.clone();
+            }
             Act::Keys(k) => match k.as_str() {
                 "ctrl+a" => self.fresh = true,
                 "enter" => self.enter(),
@@ -593,7 +598,7 @@ impl World for Fake {
                 rgb[at..at + 60].copy_from_slice(&[230, 0, 126].repeat(20));
             }
         }
-        Some(Picture { w: 1920, h: 1080, rgb })
+        Some(Picture { ox: 0, oy: 0, w: 1920, h: 1080, rgb })
     }
     fn silent(&mut self) -> f64 {
         self.silent
@@ -1124,7 +1129,7 @@ fn the_mode_part_gets_its_room_back_after_the_pins() {
 
 #[test]
 fn pink_is_the_error_colour_only() {
-    let img = |c: [u8; 3]| Picture { w: 10, h: 10, rgb: c.repeat(100) };
+    let img = |c: [u8; 3]| Picture { ox: 0, oy: 0, w: 10, h: 10, rgb: c.repeat(100) };
     let sees = |c| pink(&img(c), Rect::default(), [0, 0, 10, 10]);
     assert!(sees([255, 0, 128]) && !sees([255, 255, 255]) && !sees([255, 246, 204]) && !sees([255, 0, 0]));
 }
@@ -1155,7 +1160,7 @@ fn balls_and_the_legs_of_small_chips_are_found_too() {
 
 #[test]
 fn a_list_is_found_by_what_is_new_in_the_picture() {
-    let paint = |from: i32, to: i32| Picture { w: 200, h: 50, rgb: (0..50).flat_map(|y| (0..200).flat_map(move |x| if y >= 20 && (from..to).contains(&x) { [200, 210, 220] } else { [255, 255, 255] })).collect() };
+    let paint = |from: i32, to: i32| Picture { ox: 0, oy: 0, w: 200, h: 50, rgb: (0..50).flat_map(|y| (0..200).flat_map(move |x| if y >= 20 && (from..to).contains(&x) { [200, 210, 220] } else { [255, 255, 255] })).collect() };
     let (before, now) = (paint(0, 0), paint(30, 130));
     assert_eq!(new_row(&before, &now, [10, 5, 200, 50], 96), Some((30, 20)));
     assert_eq!(new_row(&before, &paint(30, 60), [10, 5, 200, 50], 96), None);
@@ -2011,4 +2016,18 @@ fn refused_mode_defers_to_sibling_modes_and_reuses_snapshot_cache() {
     assert!(r.look("", false).is_ok());
     assert!(r.panes().is_ok());
     assert_eq!(r.w.snaps, before, "expected cached snapshot reuse with zero extra snaps");
+}
+
+#[test]
+fn cropped_picture_maps_window_coordinates_accurately() {
+    let mut rgb = vec![255; 20 * 10 * 3];
+    // Pixel at window-relative (105, 53) maps to crop-local (5, 3) when ox=100, oy=50.
+    let idx = (3 * 20 + 5) * 3;
+    rgb[idx..idx + 3].copy_from_slice(&[0, 204, 68]);
+    let crop = Picture { ox: 100, oy: 50, w: 20, h: 10, rgb };
+    assert_eq!(crop.at(105, 53), [0, 204, 68]);
+    assert_eq!(crop.at(100, 50), [255, 255, 255]);
+    assert_eq!(crop.at(99, 53), [0, 0, 0]);
+    assert_eq!(crop.at(120, 53), [0, 0, 0]);
+    assert_eq!(chip_box(&crop, [100, 50, 120, 60], false), Some([105, 53, 106, 54]));
 }
