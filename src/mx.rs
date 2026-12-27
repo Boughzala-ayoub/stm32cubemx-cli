@@ -19,7 +19,7 @@ use std::{
 
 const HELPER: &[u8] = include_bytes!("java/helper.jar");
 /// Changes whenever the program and the helper could misunderstand each other. The same text is in MxHelper.java.
-const VERSION: &str = "3.6";
+const VERSION: &str = "3.7";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

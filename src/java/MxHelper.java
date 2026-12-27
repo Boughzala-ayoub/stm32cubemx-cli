@@ -100,6 +100,7 @@ public final class MxHelper {
     private static final int MAX_COMBO_ITEMS = 120;
     private static final int MAX_TREE_ROWS = 120;
     private static final int MAX_STRING_LEN = 400;
+    private static final int MAX_HTML_LEN = 1200;
 
     public static void premain(String agentArgs, Instrumentation inst) {
         openAwt(inst);
@@ -400,7 +401,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.6\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.7\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -2267,25 +2268,37 @@ public final class MxHelper {
         return true;
     }
 
-    private static String safeText(String raw) {
-        if (raw == null) return "";
-        String s = raw.trim();
-        return s.length() > MAX_STRING_LEN ? s.substring(0, MAX_STRING_LEN) : s;
-    }
-
-    private static String cleanText(String raw) {
-        if (raw == null || raw.isEmpty()) return "";
+    private static String stripHtml(String raw, int limit) {
         String s = raw;
         if (s.indexOf('<') >= 0 && s.indexOf('>') > s.indexOf('<')) {
-            s = s.replaceAll("(?i)<br\\s*/?>", " ")
+            s = s.replaceAll("(?is)<head\\b[^>]*>.*?</head>", " ")
+                 .replaceAll("(?is)<style\\b[^>]*>.*?</style>", " ")
+                 .replaceAll("(?i)<br\\s*/?>", " ")
                  .replaceAll("<[^>]+>", " ")
+                 .replace("&#160;", " ")
                  .replace("&nbsp;", " ")
                  .replace("&amp;", "&")
                  .replace("&lt;", "<")
                  .replace("&gt;", ">");
         }
         s = s.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
+        return s.length() > limit ? s.substring(0, limit) : s;
+    }
+
+    private static String safeText(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.length() >= 5 && s.substring(0, 5).equalsIgnoreCase("<html")) {
+            // Keep the <html> marker (runner uses it to locate parameter help panes) while stripping
+            // verbose <head>/<style> boilerplate before truncating so long dialog warnings stay intact.
+            return "<html>" + stripHtml(s, MAX_HTML_LEN);
+        }
         return s.length() > MAX_STRING_LEN ? s.substring(0, MAX_STRING_LEN) : s;
+    }
+
+    private static String cleanText(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        return stripHtml(raw, MAX_STRING_LEN);
     }
 
     private static int parseInt(String v, int def) {

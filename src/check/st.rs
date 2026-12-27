@@ -117,7 +117,7 @@ fn plan(ioc: &Ioc, chip: &crate::mx::Chip, names: &Dictionary, folder: &Path, op
                 continue;
             }
             let here: Vec<&Param> = n.params.iter().filter(|p| p.key == key && !p.label.is_empty() && !p.label.starts_with("__")).collect();
-            let sure = |p: &&&Param| holds(&p.when, &|a| n.fact(ioc, ip, key, a, 2));
+            let sure = |p: &&&Param| holds(&p.when, &|a| n.fact_on(ioc, ip, key, a, 2, &on));
             let maybe = |fits: bool| here.iter().find(|p| sure(p).is_none() && (!fits || p.choices.iter().any(|(_, name)| name == v)));
             let Some(p) = here.iter().find(|p| sure(p) == Some(true)).or_else(|| maybe(true)).or_else(|| maybe(false)) else { continue };
             if p.default.starts_with('=') || matches!(n.defaults(ioc, ip, key, 2)[..], [one] if one == v) && end.is_empty() {
