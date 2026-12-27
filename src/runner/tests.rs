@@ -2238,4 +2238,13 @@ fn new_fails_clearly_when_old_project_stays_open() {
     let step = parse_plan("new STM32F429ZIT6; trustzone=off").unwrap().remove(0);
     let res = r.new_loads("STM32F429ZIT6", &step);
     assert!(matches!(res, Err(Stop::Fail(ref why)) if why.contains("TrustZone on, not off")), "{:?}", res.err().map(|_| "err"));
+
+    // Case 4: Right after new with trustzone=on, FindPeripheralComboBox may still show stale items (e.g. NVIC from a prior F4 chip)
+    // and no TrustZone radio buttons yet; new must NOT falsely reject it.
+    let mut w = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), tz_on: false, project_gen: 4, ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    r.starting = "STM32F429ZIT6".into();
+    r.starting_old = Some(("STM32CubeMX old.ioc: STM32F446RETx".into(), Some("gen3".into())));
+    let step = parse_plan("new STM32F429ZIT6; trustzone=on").unwrap().remove(0);
+    assert_eq!(r.new_loads("STM32F429ZIT6", &step).ok(), Some(DONE));
 }

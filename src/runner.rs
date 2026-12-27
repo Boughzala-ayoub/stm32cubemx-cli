@@ -3101,19 +3101,10 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(DONE)
     }
 
-    /// False when the plan asked for TrustZone on/off and the open project clearly shows the opposite.
+    /// False when the plan asked for TrustZone off and the open project shows TrustZone radio buttons on screen.
+    /// Does not inspect FindPeripheralComboBox items, which CubeMX leaves populated with the previous chip right after `new`.
     fn trustzone_matches(&mut self, step: &Step) -> R<bool> {
-        let Some(tz) = step.opt("trustzone") else { return Ok(true) };
-        let want = is_on(tz);
-        let pages = self.pages()?;
-        let has_tz = pages.iter().any(|p| p.eq_ignore_ascii_case("NVIC_S") || p.eq_ignore_ascii_case("NVIC_NS")) || self.trustzone_on()?;
-        if has_tz && !want {
-            return Ok(false);
-        }
-        if !has_tz && want && pages.iter().any(|p| p.eq_ignore_ascii_case("NVIC")) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!(step.opt("trustzone").is_some_and(is_off) && self.trustzone_on()?))
     }
 
     /// Is the open project for this part number?
