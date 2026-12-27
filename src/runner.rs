@@ -3311,19 +3311,9 @@ impl<'a, W: World> Runner<'a, W> {
         let target = full(&step.target);
         let name = format!("save {}", step.target);
         let begun = self.s.begun.clone();
-        let was_untitled = self.open_name().is_empty();
         self.todo(&name, None, &mut |r| r.save_as(&target))?;
         if self.receipts.last().is_none_or(|r| r.status != DONE) {
             return Ok(());
-        }
-        if was_untitled
-            && let Some(tc) = self.s.all.iter().rfind(|s| s.kind == "toolchain").cloned()
-        {
-            let before = self.receipts.len();
-            self.op(&tc)?;
-            if self.receipts[before..].last().is_some_and(|r| r.status == DONE) {
-                self.save_as(&target)?;
-            }
         }
         self.saved = true;
         let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.to_lowercase()).collect(); // already reported
@@ -3903,11 +3893,6 @@ impl<'a, W: World> Runner<'a, W> {
                     return fail("The pages of CubeMX stay empty, which is a fault of CubeMX. Send the lines again together with the save line: the project is then saved and opened again, and the work goes on.");
                 }
                 continue; // all lines are done again after the project was saved and opened again
-            }
-            // CubeMX resets TargetToolchain during Save Project As on an Untitled project (and visiting Project Manager
-            // before the first save pops up Project Manager Settings if the previous drive is missing).
-            if step.kind == "toolchain" && self.open_name().is_empty() && steps[i + 1..].iter().any(|s| s.kind == "save") {
-                continue;
             }
             // code is made without a save line too
             if ["save", "generate"].contains(&step.kind.as_str()) && !blind {

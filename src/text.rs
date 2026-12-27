@@ -669,11 +669,12 @@ pub fn ioc_lines(ioc: &Ioc, steps: &[Step]) -> Vec<String> {
         let on: Vec<&str> = v.split(',').filter(|x| mine.contains(x.split(':').next().unwrap_or(""))).collect();
         format!("{k}={}", on.join(","))
     });
-    let has_clock = steps.iter().any(|s| s.kind == "clock");
+    const CORE_CLOCK: &[&str] = &["hse", "lse", "pll", "pllsource", "rtc", "hclk", "sysclk", "source", "sysclksource"];
+    let has_periph_clock = steps.iter().any(|s| s.kind == "clock" && s.opts.iter().any(|(k, _)| !CORE_CLOCK.contains(&norm(k).as_str())));
     let lines = ioc.0.iter().filter(|(k, v)| {
         !noise.is_match(k)
             && (heads.contains(k)
-                || has_clock && k.starts_with("RCC.") && re!(r"(?i)clockselection(?:virtual)?$").is_match(k)
+                || has_periph_clock && k.starts_with("RCC.") && re!(r"(?i)clockselection(?:virtual)?$").is_match(k)
                 || starts.iter().any(|s| k.starts_with(s.as_str()))
                 || k.ends_with(".Signal") && on_pin(v)
                 || re!(r"^NVIC\d?\..*_IRQn").is_match(k) && v.starts_with("true"))
@@ -870,5 +871,14 @@ mod tests {
         }
         let no_sw_ioc = Ioc::parse("Mcu.IP0=GPDMA1\nVP_GPDMA1_VS_GPDMACH0.Mode=SIMPLEREQUEST_GPDMACH0\nGPDMA1.REQUEST_GPDMACH0=GPDMA1_REQUEST_USART1_TX\n");
         assert_ne!(not_in_file(&no_sw_ioc, &one("dma SoftWare"), &[]), "");
+    }
+
+    #[test]
+    fn ioc_lines_only_includes_peripheral_clock_muxes_when_plan_sets_one() {
+        let ioc = Ioc::parse("RCC.HCLKFreq_Value=160000000\nRCC.LPTIM1CLockSelection=RCC_LPTIM1CLKSOURCE_LSE\n");
+        let plain = ioc_lines(&ioc, &[one("clock hclk=160")]);
+        assert!(!plain.iter().any(|l| l.contains("LPTIM1CLockSelection")), "{plain:?}");
+        let mux = ioc_lines(&ioc, &[one("clock hclk=160; lptim1=LSE")]);
+        assert!(mux.iter().any(|l| l.contains("LPTIM1CLockSelection")), "{mux:?}");
     }
 }

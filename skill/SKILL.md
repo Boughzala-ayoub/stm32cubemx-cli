@@ -57,6 +57,7 @@ build
 - Give a `pin` line to every pin the user named. Without one CubeMX picks the pin itself.
 - `Section > Name` picks one of several rows with the same name: `PWM Generation Channel 2 > Pulse=500`. The same goes for a rank: `ADC_Injected_ConversionMode > Rank 1 > Sampling Time=20 Cycles`.
 - `dma` also works on chips with GPDMA (U5, H5). Each request takes the lowest free channel of GPDMA1, and direction, memory increment and interrupt are set for you. Add `Direction=Memory To Peripheral` for a timer that the memory feeds, and `Data Width=...` for more than a byte. More settings of a channel: `GPDMA1: CH0 > Transaction Mode=...`.
+- For memory-to-memory GPDMA use `dma SoftWare`; peripheral clock muxes can be set on a `clock` line, e.g. `clock lptim1=LSE; fdcan=PLLQ`.
 - `build` generates the code, compiles it and lists every error and warning. `generate` only makes the code. The compile check needs CMake, which is the default toolchain.
 - With TrustZone, add `context=secure` or `context=non-secure` to peripheral, pin and irq lines.
 - `practice on` is for when the user has said that this is a throwaway project and you may answer for them. It also needs a folder called `practice`. Ordinary CubeMX questions are then answered and logged as your choice. Send it in the first plan after each start of CubeMX: it cannot be switched on while a question is open.

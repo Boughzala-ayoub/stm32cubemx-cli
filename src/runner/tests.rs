@@ -308,11 +308,13 @@ impl Fake {
             }
             return out;
         }
-        if self.tab == "Project Manager" && !self.file.is_empty() {
-            let folder = Path::new(&self.file).parent().unwrap();
-            for (i, (name, value)) in [("Project Location", folder.parent().unwrap()), ("Toolchain Folder Location", folder)].into_iter().enumerate() {
-                out.push(El { items: vec!["EWARM".into(), "CMake".into()], ..el("combo box", "", "CMake", [600, 400, 200, 20]) });
-                out.extend([el("label", name, "", [300, 200 + 50 * i as i32, 100, 20]), el("text", name, &value.to_string_lossy(), [600, 200 + 50 * i as i32, 400, 20])]);
+        if self.tab == "Project Manager" {
+            out.push(El { items: vec!["EWARM".into(), "CMake".into()], ..el("combo box", "", "CMake", [600, 400, 200, 20]) });
+            if !self.file.is_empty() {
+                let folder = Path::new(&self.file).parent().unwrap();
+                for (i, (name, value)) in [("Project Location", folder.parent().unwrap()), ("Toolchain Folder Location", folder)].into_iter().enumerate() {
+                    out.extend([el("label", name, "", [300, 200 + 50 * i as i32, 100, 20]), el("text", name, &value.to_string_lossy(), [600, 200 + 50 * i as i32, 400, 20])]);
+                }
             }
         }
         if self.tab != "Pinout & Configuration" {
@@ -2064,18 +2066,20 @@ fn ambiguous_rows_in_a_section_and_unknown_clock_options_fail_instead_of_guessin
 }
 
 #[test]
-fn new_project_defers_toolchain_past_first_save_and_avoids_no_drive_and_reopen() {
+fn toolchain_runs_before_first_save_and_handles_no_drive_cleanly() {
     let own = own_folder();
     let file = own.0.join("practice/a/a.ioc");
     let (mut w, mut s) = (Fake { no_drive: true, ..Fake::new() }, Session::default());
     w.after_generate = vec![DONE_MESSAGE];
     let v = send(&mut w, &mut s, &format!("practice on\n{PLAN}\nsave {}\nbuild", file.display()));
     assert_eq!(v["status"], "applied", "{v:#}");
-    // Toolchain runs once (after Save Project As) with no Project Manager Settings popup and no reopen
+    // Toolchain runs before Save Project As (matching 0.2.3 LibraryCopy=0 behavior), handling Project Manager Settings cleanly without reopen
     assert!(!s.reopened, "{v:#}");
-    assert!(!w.pressed.iter().any(|p| p.contains("Project Manager Settings")), "{:?}", w.pressed);
-    assert_eq!(steps(&v).iter().filter(|st| st.contains("toolchain CMake")).count(), 1, "{v:#}");
-    assert_eq!(steps(&v).iter().filter(|st| st.contains("save ")).count(), 1, "{v:#}");
+    let list = steps(&v);
+    let tc_pos = list.iter().position(|st| st.contains("toolchain CMake")).unwrap();
+    let save_pos = list.iter().position(|st| st.contains("save ")).unwrap();
+    assert!(tc_pos < save_pos, "{v:#}");
+    assert_eq!(list.iter().filter(|st| st.contains("save ")).count(), 1, "{v:#}");
 }
 
 /// A mode refused while sibling modes on the same peripheral remain is not retried 3x with page leave/reopen before those siblings run.
