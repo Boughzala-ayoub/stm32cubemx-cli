@@ -341,7 +341,7 @@ impl Fake {
 
     fn load(&mut self, path: &str) {
         self.set = self.disk.get(path).cloned().unwrap_or_default();
-        (self.file, self.lost_track) = (path.into(), self.lost_for_good);
+        (self.file, self.tab, self.lost_track) = (path.into(), "Pinout & Configuration".into(), self.lost_for_good);
         self.title = format!("STM32CubeMX {}: STM32F429ZITx", Path::new(path).file_name().unwrap().to_string_lossy());
     }
 
@@ -364,7 +364,7 @@ impl Fake {
         self.pressed.push(format!("{title}: {button}"));
         if title == "New Project" {
             let trustzone: Option<Dialog> = (self.bare > 0).then_some(("TrustZone feature available", "Do you want to create a new project :", &["No", "Yes"]));
-            *self = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), set: BTreeMap::new(), file: String::new(), page: "SYS".into(), lost_track: false, ..std::mem::take(self) };
+            *self = Fake { title: "STM32CubeMX Untitled: STM32F429ZITx".into(), set: BTreeMap::new(), file: String::new(), tab: "Pinout & Configuration".into(), page: "SYS".into(), lost_track: false, ..std::mem::take(self) };
             self.dialogs.extend(trustzone);
         }
     }
@@ -1974,4 +1974,19 @@ fn ambiguous_rows_in_a_section_and_unknown_clock_options_fail_instead_of_guessin
     assert_eq!(match_clock_mux(&muxes, "adf").as_deref(), Ok("ADF1 Clock Mux"));
     assert_eq!(match_clock_mux(&muxes, "octospi1").as_deref(), Ok("OCTOSPI Clock Mux"));
     assert!(match_clock_mux(&muxes, "hcl").unwrap_err().contains("Unknown clock option"));
+}
+
+#[test]
+fn new_project_defers_toolchain_past_first_save_and_avoids_no_drive_and_reopen() {
+    let own = own_folder();
+    let file = own.0.join("practice/a/a.ioc");
+    let (mut w, mut s) = (Fake { no_drive: true, ..Fake::new() }, Session::default());
+    w.after_generate = vec![DONE_MESSAGE];
+    let v = send(&mut w, &mut s, &format!("practice on\n{PLAN}\nsave {}\nbuild", file.display()));
+    assert_eq!(v["status"], "applied", "{v:#}");
+    // Toolchain runs once (after Save Project As) with no Project Manager Settings popup and no reopen
+    assert!(!s.reopened, "{v:#}");
+    assert!(!w.pressed.iter().any(|p| p.contains("Project Manager Settings")), "{:?}", w.pressed);
+    assert_eq!(steps(&v).iter().filter(|st| st.contains("toolchain CMake")).count(), 1, "{v:#}");
+    assert_eq!(steps(&v).iter().filter(|st| st.contains("save ")).count(), 1, "{v:#}");
 }

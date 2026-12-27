@@ -2800,7 +2800,6 @@ impl<'a, W: World> Runner<'a, W> {
             return self.new_loads(part, step); // the user came in between
         }
         self.widened = false;
-        let open = self.locate()?;
         if self.is_chip(part) {
             if self.main.title.to_lowercase().contains("untitled") && !self.s.untitled.is_empty() {
                 if self.s.begun.is_none() {
@@ -2813,12 +2812,15 @@ impl<'a, W: World> Runner<'a, W> {
                     return Ok(SAME); // the same plan sent again goes on where it stopped
                 }
             }
-            if self.s.ours && !self.target.is_empty() && Path::new(&self.target).exists() && same_file(&open, &self.target) {
-                if let Some(why) = self.made_otherwise(step)? {
-                    return fail(why);
+            if self.s.ours && !self.target.is_empty() && Path::new(&self.target).exists() {
+                let open = self.locate()?;
+                if same_file(&open, &self.target) {
+                    if let Some(why) = self.made_otherwise(step)? {
+                        return fail(why);
+                    }
+                    self.backup()?; // the user may have saved it since
+                    return Ok(SAME);
                 }
-                self.backup()?; // the user may have saved it since
-                return Ok(SAME);
             }
         }
         if !self.dialogs()?.iter().any(|t| t.starts_with("New Project")) {
@@ -3090,14 +3092,19 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(());
         }
         let first = steps.first().cloned().unwrap_or_default();
-        let open = if ["open", "reopen"].contains(&first.kind.as_str()) { full(&first.target) } else { self.locate()? };
         if first.kind == "new" {
-            let goes_on = self.s.ours && same_file(&open, &target) && self.is_chip(&first.target.to_uppercase());
-            if Path::new(&target).exists() && !goes_on {
-                return fail(format!("{target} already exists, so nothing was changed. To work on that project start the plan with 'open {target}' instead of the new line. For a new project choose another name."));
+            if Path::new(&target).exists() {
+                let open = if self.s.ours && self.is_chip(&first.target.to_uppercase()) { self.locate()? } else { String::new() };
+                let goes_on = self.s.ours && same_file(&open, &target) && self.is_chip(&first.target.to_uppercase());
+                if !goes_on {
+                    return fail(format!("{target} already exists, so nothing was changed. To work on that project start the plan with 'open {target}' instead of the new line. For a new project choose another name."));
+                }
             }
-        } else if !open.is_empty() && !same_file(&open, &target) {
-            return fail(format!("Nothing was changed, because the project {open} cannot be saved as {target}: CubeMX saves a project in its own file only. Use its own path, or make a new project."));
+        } else {
+            let open = if ["open", "reopen"].contains(&first.kind.as_str()) { full(&first.target) } else { self.locate()? };
+            if !open.is_empty() && !same_file(&open, &target) {
+                return fail(format!("Nothing was changed, because the project {open} cannot be saved as {target}: CubeMX saves a project in its own file only. Use its own path, or make a new project."));
+            }
         }
         Ok(())
     }
@@ -3117,9 +3124,19 @@ impl<'a, W: World> Runner<'a, W> {
         let target = full(&step.target);
         let name = format!("save {}", step.target);
         let begun = self.s.begun.clone();
+        let was_untitled = self.open_name().is_empty();
         self.todo(&name, None, &mut |r| r.save_as(&target))?;
         if self.receipts.last().is_none_or(|r| r.status != DONE) {
             return Ok(());
+        }
+        if was_untitled
+            && let Some(tc) = self.s.all.iter().rfind(|s| s.kind == "toolchain").cloned()
+        {
+            let before = self.receipts.len();
+            self.op(&tc)?;
+            if self.receipts[before..].last().is_some_and(|r| r.status == DONE) {
+                self.save_as(&target)?;
+            }
         }
         self.saved = true;
         let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.to_lowercase()).collect(); // already reported
@@ -3271,12 +3288,19 @@ impl<'a, W: World> Runner<'a, W> {
         if !has_file && before.is_some() {
             return fail(format!("{target} already exists and is another project; choose a new name."));
         }
-        self.tab("Pinout & Configuration")?;
+        if has_file {
+            self.back_to_project()?;
+        } else {
+            self.tab("Pinout & Configuration")?;
+        }
         self.keys("ctrl+s")?;
         if has_file {
-            self.until(0.4, |r| Ok(!r.dialogs()?.is_empty()))?;
+            self.until(0.4, |r| Ok(!r.dialogs()?.is_empty() || stamp().is_some() && stamp() != before))?;
         } else {
-            if !self.until(5.0, |r| Ok(r.dialogs()?.iter().any(|t| t.contains("Save Project As"))))? {
+            if !self.until(5.0, |r| {
+                r.no_drive()?;
+                Ok(r.dialogs()?.iter().any(|t| t.contains("Save Project As")))
+            })? {
                 let front = self.dialogs()?.pop().map_or(String::new(), |t| format!(" CubeMX shows {}.", q(&t)));
                 return fail(format!("The window to save the project did not open.{front}"));
             }
@@ -3602,7 +3626,9 @@ impl<'a, W: World> Runner<'a, W> {
         }
         self.s.refused.clear();
         if practice == Some(true) {
-            self.same_project()?;
+            if self.target.is_empty() || steps.first().is_some_and(|s| s.kind == "open") || self.main.title.contains('*') {
+                self.same_project()?;
+            }
             let at = if self.target.is_empty() { self.project_path("") } else { self.target.clone() };
             if !session::in_practice_folder(&at) {
                 return fail("'practice on' only works for a project saved inside a folder called 'practice'.");
@@ -3689,6 +3715,11 @@ impl<'a, W: World> Runner<'a, W> {
                     return fail("The pages of CubeMX stay empty, which is a fault of CubeMX. Send the lines again together with the save line: the project is then saved and opened again, and the work goes on.");
                 }
                 continue; // all lines are done again after the project was saved and opened again
+            }
+            // CubeMX resets TargetToolchain during Save Project As on an Untitled project (and visiting Project Manager
+            // before the first save pops up Project Manager Settings if the previous drive is missing).
+            if step.kind == "toolchain" && self.open_name().is_empty() && steps[i + 1..].iter().any(|s| s.kind == "save") {
+                continue;
             }
             // code is made without a save line too
             if ["save", "generate"].contains(&step.kind.as_str()) && !blind {
