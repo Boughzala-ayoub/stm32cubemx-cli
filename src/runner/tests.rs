@@ -100,6 +100,7 @@ struct Fake {
     pressed: Vec<String>,
     after_generate: Vec<Dialog>,
     acts: usize,
+    snaps: usize,
     lose: Vec<&'static str>,
     /// So many saves leave the data size of the SPI out of the file.
     forgets: u32,
@@ -491,6 +492,7 @@ impl World for Fake {
         self.t += seconds;
     }
     fn snap(&mut self, title: &str, tables: bool) -> Option<Snap> {
+        self.snaps += 1;
         self.t += 0.01;
         match self.fleeting {
             Some((0.0, next)) if title.starts_with("Generating") => {
@@ -1989,4 +1991,24 @@ fn new_project_defers_toolchain_past_first_save_and_avoids_no_drive_and_reopen()
     assert!(!w.pressed.iter().any(|p| p.contains("Project Manager Settings")), "{:?}", w.pressed);
     assert_eq!(steps(&v).iter().filter(|st| st.contains("toolchain CMake")).count(), 1, "{v:#}");
     assert_eq!(steps(&v).iter().filter(|st| st.contains("save ")).count(), 1, "{v:#}");
+}
+
+/// A mode refused while sibling modes on the same peripheral remain is not retried 3x with page leave/reopen before those siblings run.
+#[test]
+fn refused_mode_defers_to_sibling_modes_and_reuses_snapshot_cache() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { page: "TIM2".into(), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "TIM2: Channel1=Indirect; Channel2=Direct");
+    assert_eq!(v["status"], "applied", "{v:#}");
+    assert_eq!((w.get("TIM2", "Channel1"), w.get("TIM2", "Channel2")), ("Indirect".into(), "Direct".into()));
+    // Without defer_mode, Channel1 took 3 tries + leaving TIM2 to GPIO + returning (~24+ acts and >8s).
+    assert!(w.acts <= 8 && w.t < 1.0, "acts={} t={:.2} {v:#}", w.acts, w.t);
+    // Snapshot cache reuses tables=true for tables=false and panes() does not clear seen.
+    let mut w = Fake { page: "SPI1".into(), ..Fake::new() };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.look("", true).is_ok());
+    let before = r.w.snaps;
+    assert!(r.look("", false).is_ok());
+    assert!(r.panes().is_ok());
+    assert_eq!(r.w.snaps, before, "expected cached snapshot reuse with zero extra snaps");
 }
