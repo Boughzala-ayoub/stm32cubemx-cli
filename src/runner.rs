@@ -2387,9 +2387,10 @@ impl<'a, W: World> Runner<'a, W> {
         })?;
         labels.sort_by_key(|e| ((e.rect.x - top.x).abs(), e.rect.y));
         match labels.first() {
-            Some(l) => match self.near(l, "radio button", (10, 90), (-6, 30))? {
+            // every mux radio sits strictly below its label (2..=30 px; on U5G9 the previous row's radio sits at dy=+1)
+            Some(l) => match self.near(l, "radio button", (10, 90), (2, 30))? {
                 Some(r) => Ok(Some(r)),
-                None => self.near(l, "radio button", (-90, -10), (-6, 30)),
+                None => self.near(l, "radio button", (-90, -10), (2, 30)),
             },
             None => Ok(None),
         }
