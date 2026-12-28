@@ -164,6 +164,8 @@ struct Fake {
     taken_pin: Option<String>,
     /// Number of mouse-wheel scrolls sent.
     scrolls: usize,
+    /// Number of clicks on Best fit.
+    best_fit_clicks: usize,
     /// Optional override for Configuration/Mode pane width (default 640).
     pane_width: i32,
 }
@@ -494,7 +496,10 @@ impl Fake {
                 "Stuck" => {}
                 _ => self.tab = "Hidden".into(),
             },
-            "push button" if e.name == "Best fit" => self.chip_rect = Some([1231, 333, 1799, 901]),
+            "push button" if e.name == "Best fit" => {
+                self.best_fit_clicks += 1;
+                self.chip_rect = Some([1231, 333, 1799, 901]);
+            }
             "push button" => self.dialogs.extend(self.after_generate.drain(..)),
             "page tab" if e.rect.y > 200 => self.channel = e.name,
             "page tab" if self.tab == "LPBAM" => {} // these are its own
@@ -2300,8 +2305,8 @@ fn clipped_chip_triggers_best_fit_before_clicking_pin() {
         ..Default::default()
     };
     let area = [1135, 217, 1888, 1009];
-    assert!(chip_clipped(&chip, area, [1135, 333, 1455, 901], false));
-    assert!(!chip_clipped(&chip, area, [1231, 333, 1799, 901], false));
+    assert!(chip_clipped(&chip, area, [1135, 333, 1455, 901], false, None));
+    assert!(!chip_clipped(&chip, area, [1231, 333, 1799, 901], false, None));
     let mut w = Fake { title: "STM32CubeMX Untitled: STM32U575ZITxQ".into(), chip: Some(chip), chip_rect: Some([1135, 333, 1455, 901]), ..Fake::new() };
     let mut r = Runner::new(&mut w, Session::default());
     assert!(r.refresh().is_ok());
@@ -2628,4 +2633,70 @@ fn late_pin_list_waits_longer_and_clears_stale_late_popup() {
     assert_eq!(w.taken_pin.as_deref(), Some("PA0"));
     assert_eq!(w.popup_clicks, 2);
     assert!(w.popup_closes >= 1);
+}
+
+/// Reproduces bad-bn-1-e925 (STM32H743XIH6 / e960): a fully visible BGA chip ending at x=1887 (1px before area[2]=1888)
+/// or x=1888 with white margin at x=1888 must NOT click Best fit; a genuinely right-clipped chip continuing past 1888 still must.
+#[test]
+fn fully_visible_bga_near_right_edge_does_not_click_best_fit() {
+    let chip = Chip {
+        part: "STM32H743XIHx".into(),
+        package: "TFBGA240".into(),
+        pins: vec![("PA0".into(), "A1".into(), vec!["GPIO_Output".into()]), ("PB7".into(), "A17".into(), vec!["GPIO_Output".into()])],
+        ..Default::default()
+    };
+    let draw_bga = |l: i32, t: i32, r: i32, b: i32| {
+        let mut rgb = vec![255; 1920 * 1080 * 3];
+        for y in t..b {
+            for x in l..r {
+                let border = y == t || y == b - 1 || x == l || x == r - 1;
+                let c = if border { [89, 89, 89] } else { [151, 154, 154] };
+                let i = ((y * 1920 + x) * 3) as usize;
+                rgb[i..i + 3].copy_from_slice(&c);
+            }
+        }
+        rgb
+    };
+    // Case 1: Fully visible H743 at [1165, 241, 1887, 963] (ends 1px left of area[2]=1888) -> 0 Best fit clicks!
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32H743XIHx".into(),
+        chip: Some(chip.clone()),
+        chip_rect: Some([1165, 241, 1887, 963]),
+        custom_rgb: Some(draw_bga(1165, 241, 1887, 963)),
+        pane_width: 752,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert!(r.pin_spot("PA0", false).is_ok());
+    assert!(r.pin_spot("PB7", false).is_ok());
+    assert_eq!(w.best_fit_clicks, 0, "fully visible chip at x=1887 must not trigger Best fit");
+
+    // Case 2: Fully visible chip ending right at x=1888 (border at 1887, pure white at x=1888) -> 0 Best fit clicks!
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32H743XIHx".into(),
+        chip: Some(chip.clone()),
+        chip_rect: Some([1166, 241, 1888, 963]),
+        custom_rgb: Some(draw_bga(1166, 241, 1888, 963)),
+        pane_width: 752,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert!(r.pin_spot("PA0", false).is_ok());
+    assert_eq!(w.best_fit_clicks, 0, "fully visible chip with white pixel at area[2]=1888 must not trigger Best fit");
+
+    // Case 3: Genuinely right-clipped BGA continuing past area[2]=1888 (to x=1894) -> MUST trigger Best fit!
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32H743XIHx".into(),
+        chip: Some(chip),
+        chip_rect: Some([1200, 241, 1894, 963]),
+        custom_rgb: Some(draw_bga(1200, 241, 1894, 963)),
+        pane_width: 752,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert!(r.pin_spot("PA0", false).is_ok());
+    assert_eq!(w.best_fit_clicks, 1, "genuinely right-clipped chip past 1888 must trigger Best fit");
 }

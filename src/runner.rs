@@ -1697,26 +1697,30 @@ impl<'a, W: World> Runner<'a, W> {
             Some(d) => Some(d),
             None => find_box(&img, area),
         };
-        let needs_fit = allow_fit && (fresh || drawn.is_none_or(|d| chip_clipped(&chip, area, d, balls)));
+        let needs_fit = allow_fit && (fresh || drawn.is_none_or(|d| chip_clipped(&chip, area, d, balls, Some(&img))));
         if needs_fit
             && let Some(fit) = self.named("push button", "Best fit")?.into_iter().find(|b| b.is("enabled"))
         {
             self.click(&fit)?;
             self.chip_box = None;
-            let (mut prev, mut settled, mut last) = (None, None, None);
+            let (mut prev, mut same, mut settled, mut last) = (None, 0u8, None, None);
             self.until(1.5, |r| {
                 let a = r.canvas()?;
                 let c = Rect { x: a[0].max(0), y: a[1].max(0), width: r.main.rect.width - a[0].max(0), height: a[3] - a[1].max(0) };
                 let pic = r.picture_in(Some(c))?;
                 let now = find_box(&pic, a);
                 if let Some(d) = now {
-                    if !chip_clipped(&chip, a, d, balls) && prev == Some(d) {
+                    same = if prev == Some(d) { same.saturating_add(1) } else { 0 };
+                    let clipped = chip_clipped(&chip, a, d, balls, Some(&pic));
+                    if (!clipped && same >= 1) || same >= 8 {
                         settled = Some((a, d, pic));
                         return Ok(true);
                     }
                     last = Some((a, d, pic));
+                } else {
+                    same = 0;
                 }
-                prev = now.filter(|d| !chip_clipped(&chip, a, *d, balls));
+                prev = now;
                 Ok(false)
             })?;
             if let Some((a, d, pic)) = settled.or(last) {
@@ -4287,9 +4291,10 @@ fn pin_pitch(chip: &Chip, [l, t, r, b]: [f64; 4]) -> Option<(i32, f64)> {
     Some((side, ((r - l) + (b - t)) / 2.0 / (side as f64 + 3.5)))
 }
 
-/// True when the measured chip touches the edge of the visible canvas or a square QFP/QFN drawing is clipped.
-fn chip_clipped(chip: &Chip, area: [i32; 4], drawn: [i32; 4], balls: bool) -> bool {
-    let edge = drawn[0] <= area[0] + 2 || drawn[1] <= area[1] + 2 || drawn[2] >= area[2] - 2 || drawn[3] >= area[3] - 2;
+/// True when the measured chip is cut off by a canvas edge or a square QFP/QFN drawing is non-square.
+fn chip_clipped(chip: &Chip, area: [i32; 4], drawn: [i32; 4], balls: bool, img: Option<&Picture>) -> bool {
+    let right_cut = drawn[2] >= area[2] && img.is_none_or(|pic| (drawn[1]..drawn[3]).any(|y| pic.at(area[2], y) != [255, 255, 255]));
+    let edge = drawn[0] <= area[0] || drawn[1] <= area[1] || right_cut || drawn[3] >= area[3];
     let non_square = !balls && pin_pitch(chip, drawn.map(f64::from)).is_some() && ((drawn[2] - drawn[0]) - (drawn[3] - drawn[1])).abs() > 16;
     edge || non_square
 }
