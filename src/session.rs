@@ -9,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     hash::{Hash, Hasher},
     path::Path,
@@ -64,6 +64,14 @@ pub struct Run {
     pub failed: Vec<Entry>,
 }
 
+/// Where a line of a plan belongs that does not name the group.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub group: String,
+    pub guess: bool,
+    pub done: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -91,6 +99,10 @@ pub struct Session {
     pub pages: Vec<String>,
     /// Those with a mode that the plan at work has changed, in capitals.
     pub modes_set: BTreeSet<String>,
+    /// The group of the Mode pane that each line took (page, name and value). From earlier plans only those that failed.
+    pub groups: BTreeMap<String, Place>,
+    /// Controls of the Mode pane that the plan at work has set: page, group and name.
+    pub placed: BTreeSet<String>,
     pub failed: Vec<Failed>,
     pub reopened: bool,
     pub restarts: u32,

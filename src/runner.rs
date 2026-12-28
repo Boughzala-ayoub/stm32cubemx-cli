@@ -10,7 +10,7 @@ use crate::{
     learn::{self, Rule, Taught},
     mx::{Act, Cell, Chip, El, Health, Picture, Rect, Snap, Win, World, first},
     re,
-    session::{self, Ask, Entry, Failed, Run, Session},
+    session::{self, Ask, Entry, Failed, Place, Run, Session},
     text::{Ioc, Step, best, context_of, covers_exti, dma_settings, exti_wanted, feeds, gpdma_settings, gpio_words, ioc_lines, is_off, is_on, is_sw_dma, list, mhz, norm, parse_plan, pin_function, pll_dividers, q, same_value, tick, whole_numbers},
 };
 use serde_json::{Value, json};
@@ -82,6 +82,7 @@ const PARAMETER_ERROR: &str = "Parameter Error";
 const REFUSED: &str = "CubeMX does not take this value";
 
 /// A second try cannot help.
+const UNCLEAR: &str = "matches several controls";
 const MADE: &str = "The chip and its security are chosen when a project is made";
 
 fn hopeless(why: &str) -> bool {
@@ -140,7 +141,7 @@ pub struct Runner<'a, W: World> {
     target: String,
     round: Round,
     defer_mode: bool,
-    guessed: bool, // the control is the first free one of several with its name
+    fit: Fit, // of the control that mode_control found last
     main: Win,
     nvic: String,
     widened: bool,
@@ -186,7 +187,7 @@ impl<'a, W: World> Runner<'a, W> {
             target: String::new(),
             round: Round::First,
             defer_mode: false,
-            guessed: false,
+            fit: Fit::Sure,
             main: Win::default(),
             nvic: String::new(),
             widened: false,
@@ -1082,7 +1083,13 @@ impl<'a, W: World> Runner<'a, W> {
         let is_value = |k: &str| !k.to_lowercase().starts_with("mode >") && st.as_ref().is_some_and(|n| !n.has_field(k) && n.has_param(k.rsplit('>').next().unwrap_or(k)));
         step.opts.sort_by_key(|(k, _)| (norm(k) != "context", is_value(k)));
         let mut modes = self.round == Round::First;
+        let mut unclear: Option<String> = None;
         for (idx, (key, val)) in step.opts.iter().enumerate() {
+            if let Some(first) = unclear.as_ref().filter(|_| !key.contains('>')) {
+                let step = self.redo_of(&target, key, val).line;
+                self.receipts.push(Receipt { step, status: BAD, message: format!("Not tried: {} of this line {UNCLEAR}, so it is not clear where this belongs.", q(first)) });
+                continue;
+            }
             if modes && is_value(key) {
                 modes = false;
                 self.modes_again(&target)?;
@@ -1102,6 +1109,9 @@ impl<'a, W: World> Runner<'a, W> {
                     self.s.failed.pop();
                     self.one_line(&target, &l.was_key, &l.was_val, "")?;
                 }
+            }
+            if self.receipts.last().is_some_and(|r| r.status == BAD && r.message.contains(UNCLEAR)) {
+                unclear = Some(key.clone());
             }
         }
         if modes && step.opts.len() > 1 {
@@ -1142,13 +1152,16 @@ impl<'a, W: World> Runner<'a, W> {
         }
         // folded away it must not lose against parameters with a longer name, such as 'Audio Mode' for 'Mode'
         let sure = self.names()?.is_some_and(|n| n.has_field(key) && !n.has_param(key.rsplit('>').next().unwrap_or(key)));
-        let mut found = self.mode_control(key, val, sure)?;
+        // a line keeps to the group that it took, whatever the others have by now
+        let id = [&page, &norm(key), &norm(val)].map(String::as_str).join("|");
+        let at = self.s.groups.get(&id).map_or(key.to_string(), |p| in_group(&p.group, key));
+        let mut found = self.mode_control(&at, val, sure)?;
         if found.is_none() && norm(key) == "debug" && page == "sys" {
             self.open_page("DEBUG")?; // H7 and U5 have it on a page of its own
             found = self.wait(1.0, |r| r.mode_control(key, val, false))?;
         }
         if let Some(e) = found {
-            return self.set_mode(e, key, val);
+            return self.set_found(e, id, &at, val);
         }
         let seen = self.find_param_tab(key);
         if let Ok(true) = seen {
@@ -1172,8 +1185,8 @@ impl<'a, W: World> Runner<'a, W> {
             }
         }
         seen?;
-        if let Some(e) = self.mode_control(key, val, true)? {
-            return self.set_mode(e, key, val);
+        if let Some(e) = self.mode_control(&at, val, true)? {
+            return self.set_found(e, id, &at, val);
         }
         let (page, modes, params) = (self.page()?, self.mode_names()?, self.param_names()?);
         let known = self.names()?.is_some_and(|n| n.has_field(key) || n.has_param(key.rsplit('>').next().unwrap_or(key)));
@@ -1286,14 +1299,18 @@ impl<'a, W: World> Runner<'a, W> {
     /// The control of the Mode pane with this name, and `everywhere` also when it is folded away or out of view: then it
     /// is brought into view.
     fn mode_control(&mut self, key: &str, val: &str, everywhere: bool) -> R<Option<El>> {
-        self.guessed = false;
         let names = self.names()?;
         let mut seen = self.in_mode()?;
-        let near = control(&seen, key, val, names.as_deref())?;
+        let near = control(&seen, key, val, names.as_deref());
+        // one without a group has no twin in another group
+        let single = |i: usize| names.as_ref().map_or(seen[i].col_header.is_empty(), |n| n.is_one(key));
         match near {
-            // another one with this name may be folded away or out of view
-            Some((i, 1..)) if !names.as_ref().is_some_and(|n| n.several(key, val)) => return Ok(Some(seen.swap_remove(i))),
-            None if !everywhere => return Ok(None),
+            // else another one with this name may be folded away or out of view
+            Ok(Some((i, Fit::Sure))) if single(i) => {
+                self.fit = Fit::Sure;
+                return Ok(Some(seen.swap_remove(i)));
+            }
+            Ok(None) if !everywhere => return Ok(None),
             _ => {}
         }
         let rows = self.mode_rows()?;
@@ -1305,24 +1322,42 @@ impl<'a, W: World> Runner<'a, W> {
             }
             found => found,
         };
-        let Some((i, fit)) = found else { return Ok(near.map(|(i, _)| seen.swap_remove(i))) };
-        self.guessed = fit > 1;
+        let Some((i, fit)) = found else {
+            let Some((i, fit)) = near? else { return Ok(None) }; // no tree, or one without a row
+            self.fit = fit;
+            return Ok(Some(seen.swap_remove(i)));
+        };
+        self.fit = fit;
         self.act(Act::ShowRow(rows[i].rect))?;
         let now = self.look("", true)?.rows.iter().find(|e| (&e.role, &e.name, &e.row_label, e.row) == (&rows[i].role, &rows[i].name, &rows[i].row_label, rows[i].row)).cloned();
         Ok(now)
     }
 
-    fn set_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
-        let group = std::mem::take(&mut self.guessed).then(|| e.col_header.clone()).filter(|g| !g.is_empty());
-        let done = self.change_mode(e, key, val)?;
-        if done == DONE
-            && let Some(group) = group
-        {
-            let step = format!("{}: the name is there more than once, so the first free place was used: {}. For another one write 'Group > Name=...'", self.page()?, q(&group));
+    /// Set what `mode_control` found for a line of the plan, and remember where that was.
+    fn set_found(&mut self, e: El, id: String, key: &str, val: &str) -> R<Status> {
+        let (page, group) = (self.page()?, e.col_header.clone());
+        let place = in_group(&group, key);
+        if self.fit == Fit::Only && !holds(&e, val) && self.s.placed.contains(&format!("{page}|{}", norm(&place))) {
+            return fail(format!("{} {UNCLEAR}, and this plan has set {} already. For another one write 'Group > Name=...'.", q(key), q(&place)));
+        }
+        if !group.is_empty() {
+            self.s.groups.entry(id.clone()).or_insert(Place { group, guess: self.fit == Fit::Guess, done: false }).done = false;
+        }
+        let done = self.set_mode(e, key, val)?;
+        self.s.placed.insert(format!("{page}|{}", norm(&place)));
+        let Some(p) = self.s.groups.get_mut(&id) else { return Ok(done) };
+        p.done = true;
+        if p.guess && done == DONE {
+            let step = format!("{page}: the name is there more than once, so the first free place was used: {}. For another one write 'Group > Name=...'", q(&p.group));
             if !self.receipts.iter().any(|r| r.step == step) {
                 self.receipts.push(Receipt { step, status: "ok", message: String::new() });
             }
         }
+        Ok(done)
+    }
+
+    fn set_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
+        let done = self.change_mode(e, key, val)?;
         if done == DONE {
             let page = self.page()?.to_uppercase();
             self.s.modes_set.insert(page);
@@ -1331,6 +1366,7 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     fn change_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
+        let key = &in_group(&e.col_header, key); // so that it is looked at again, and not another one with its name
         if has_list(&e) {
             if same_value(&e.value, val) {
                 return Ok(SAME);
@@ -3283,6 +3319,8 @@ impl<'a, W: World> Runner<'a, W> {
         (self.widened, self.chip, self.chip_box, self.late_pin) = (false, None, None, false);
         self.s.pages.clear();
         self.s.modes_set.clear();
+        self.s.groups.clear();
+        self.s.placed.clear();
         self.s.seen.clear();
         self.s.failed.clear();
         self.s.learned.clear();
@@ -3948,6 +3986,8 @@ impl<'a, W: World> Runner<'a, W> {
         }
         self.s.refused.clear();
         self.s.modes_set.clear();
+        self.s.placed.clear();
+        self.s.groups.retain(|_, p| !p.done);
         if practice == Some(true) {
             if self.target.is_empty() || steps.first().is_some_and(|s| s.kind == "open") || self.main.title.contains('*') {
                 self.same_project()?;
@@ -4315,31 +4355,54 @@ fn below(e: &El, above: &str) -> bool {
     above.split('>').map(norm).filter(|a| !a.is_empty()).all(|a| e.col_header.split('>').any(|h| norm(h) == a))
 }
 
+/// `Group > Name` for a name with or without its group.
+fn in_group(group: &str, key: &str) -> String {
+    let name = key.rsplit('>').next().unwrap_or(key).trim();
+    if group.is_empty() { key.into() } else { format!("{group} > {name}") }
+}
+
+/// How sure it is that a control of the Mode pane is the one that a line means.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fit {
+    Sure,
+    /// The others with its name are greyed out.
+    Only,
+    /// The first of several that are free.
+    Guess,
+    /// It does not offer the value.
+    No,
+}
+
+/// Does this control show the value already?
+fn holds(e: &El, val: &str) -> bool {
+    if has_list(e) { same_value(&e.value, val) || best(&e.items, val).is_ok_and(|i| same_value(&e.items[i], &e.value)) } else { (e.checked_state == "true") != is_off(val) }
+}
+
 fn unclear<T>(rows: &[El], key: &str, hits: &[usize]) -> R<T> {
     let names = hits.iter().map(|i| &rows[*i]).map(|e| [e.col_header.as_str(), if has_list(e) { &e.row_label } else { &e.name }].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" > "));
-    fail(format!("{} matches several controls: {}", q(key), list(&names.collect::<Vec<_>>())))
+    fail(format!("{} {UNCLEAR}: {}", q(key), list(&names.collect::<Vec<_>>())))
 }
 
-/// The one that is meant of these controls, which can all take the value, and among how many it is a guess. While
-/// none is in use it is the first, such as the first bank of an FMC. What is in use is never overwritten by a guess.
-fn one_of(rows: &[El], key: &str, val: &str, mut hits: Vec<usize>) -> R<Option<(usize, usize)>> {
-    if hits.iter().any(|i| rows[*i].is("enabled")) {
-        hits.retain(|i| rows[*i].is("enabled"));
-    }
-    let has = |e: &El| !has_list(e) || same_value(&e.value, val) || best(&e.items, val).is_ok_and(|i| same_value(&e.items[i], &e.value));
-    let used: Vec<&usize> = hits.iter().filter(|i| if has_list(&rows[**i]) { !rows[**i].value.is_empty() && !is_off(&rows[**i].value) } else { rows[**i].checked_state == "true" }).collect();
-    match &used[..] {
-        _ if hits.len() < 2 => Ok(hits.first().map(|i| (*i, 1))),
-        [] => Ok(Some((hits[0], hits.len()))),
-        [one] if is_off(val) => Ok(Some((**one, 1))),
-        // it is there already, also when another place has something else
-        _ => used.iter().find(|i| !is_off(val) && has(&rows[***i])).map_or_else(|| unclear(rows, key, &hits), |i| Ok(Some((**i, 1)))),
-    }
+/// The one that is meant of these controls, which can all take the value. While none is in use it is the first, such as
+/// the first bank of an FMC. What is in use is never overwritten by a guess.
+fn one_of(rows: &[El], key: &str, val: &str, hits: Vec<usize>) -> R<Option<(usize, Fit)>> {
+    let on: Vec<usize> = hits.iter().copied().filter(|i| rows[*i].is("enabled")).collect();
+    let free = if on.is_empty() { &hits } else { &on };
+    let used: Vec<usize> = free.iter().copied().filter(|i| if has_list(&rows[*i]) { !rows[*i].value.is_empty() && !is_off(&rows[*i].value) } else { rows[*i].checked_state == "true" }).collect();
+    let there = used.iter().copied().find(|i| !is_off(val) && holds(&rows[*i], val)).or(used.first().copied().filter(|_| is_off(val) && used.len() == 1));
+    Ok(Some(match (&hits[..], &free[..], &there) {
+        ([], ..) => return Ok(None),
+        ([i], ..) | (_, _, Some(i)) => (*i, Fit::Sure),
+        (_, [i], _) => (*i, Fit::Only),
+        (_, [i, ..], _) if on.is_empty() => (*i, Fit::Sure), // it says that it is greyed out
+        (_, [i, ..], _) if used.is_empty() => (*i, Fit::Guess),
+        _ => return unclear(rows, key, free),
+    }))
 }
 
-/// The control that is meant among these rows of a Mode pane, and how many offer the value. `Group 4 > Sampling` stands
+/// The control that is meant among these rows of a Mode pane, and how sure that is. `Group 4 > Sampling` stands
 /// below the heading 'Group 4'; of several with one name it is one that offers the value.
-fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option<(usize, usize)>> {
+fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option<(usize, Fit)>> {
     let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
     let k = norm(name);
     let of = |test: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..rows.len()).filter(|i| rows[*i].role != "tree item" && (test(&rows[*i].name) || test(&rows[*i].row_label)) && below(&rows[*i], above)).collect() };
@@ -4354,7 +4417,7 @@ fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option
     }
     let offers = |e: &El| !has_list(e) || e.items.is_empty() || val.is_empty() || is_off(val) || best(&e.items, val).is_ok();
     let offered = one_of(rows, key, val, hits.iter().copied().filter(|i| offers(&rows[*i])).collect())?;
-    Ok(offered.or(hits.first().map(|i| (*i, 0))))
+    Ok(offered.or(hits.first().map(|i| (*i, Fit::No))))
 }
 
 /// The tab of one DMA channel.

@@ -1796,7 +1796,8 @@ public final class MxHelper {
         if (all == null) {
             String above = headings(tree, at.getParentPath(), known);
             Object node = at.getLastPathComponent();
-            Component rc = tree.getCellRenderer().getTreeCellRendererComponent(tree, node, false, true, false, row, false);
+            TreeCellRenderer renderer = tree.getCellRenderer();
+            Component rc = renderer == null ? null : renderer.getTreeCellRendererComponent(tree, node, false, true, false, row, false);
             String own = rc == null ? "" : extractTextRecursive(rc);
             if (own.isEmpty()) own = cleanText(String.valueOf(node));
             all = above.isEmpty() ? own : above + " > " + own;

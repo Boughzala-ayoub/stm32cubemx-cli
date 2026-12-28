@@ -191,11 +191,9 @@ impl Names {
         !self.fields(key).is_empty()
     }
 
-    /// Has the Mode pane more than one of this name for this value, such as 'Mode' of each half of a SAI?
-    pub fn several(&self, key: &str, val: &str) -> bool {
-        let all = self.fields(key);
-        let with = all.iter().filter(|f| f.choices.iter().any(|(l, _)| norm(l) == norm(val))).count();
-        (if with > 0 { with } else { all.len() }) > 1
+    /// Is there just one of this name in the Mode pane? Each half of a SAI has its own 'Mode'.
+    pub fn is_one(&self, key: &str) -> bool {
+        self.fields(key).len() == 1
     }
 
     /// Has a table of the page something with just this name?

@@ -47,6 +47,15 @@ const SETTINGS: &[Setting] = &[
     ("TSC", "Width", Spin(&["Disable", "8 bits", "24 bits"]), "Disable", None),
     ("TSC", "Timing", Param, "0x10", Some(("SPI1", "Mode"))),
     ("TSC", "Timing Time (ns)", Param, "5", None),
+    ("FMC", "Bank 1 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
+    ("FMC", "Bank 1 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
+    ("FMC", "Bank 1 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
+    ("FMC", "Bank 2 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
+    ("FMC", "Bank 2 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
+    ("FMC", "Bank 2 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
+    ("FMC", "Bank 3 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
+    ("FMC", "Bank 3 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
+    ("FMC", "Bank 3 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
     ("SAI1", "SAI A > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
     ("SAI1", "SAI A > Basic", Tick, "false", None),
     ("SAI1", "SAI B > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
@@ -71,7 +80,7 @@ const SETTINGS: &[Setting] = &[
     ("GPDMA1", "CH1 > Source Address Increment After Transfer", Param, "Disabled", None),
 ];
 const CHANNEL: Kind = List(&["Disable", "Standard Request Mode"]);
-const PAGES: [&str; 11] = ["ADC1", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SAI1", "SPI1", "SYS", "TIM2", "TSC"];
+const PAGES: [&str; 12] = ["ADC1", "FMC", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SAI1", "SPI1", "SYS", "TIM2", "TSC"];
 
 #[derive(Default)]
 struct Fake {
@@ -254,7 +263,11 @@ impl Fake {
                 Spin(items) => El { row_label: name.into(), items: items.iter().map(|i| i.to_string()).collect(), ..el("spin box", name, &val, [500, 0, 300, 20]) },
                 _ => El { checked_state: val, ..el("check box", name, "", [500, 0, 300, 20]) },
             };
-            out.extend((above.is_empty() || self.groups_open).then(|| El { col_header: above.into(), ..e }));
+            let mut e = El { col_header: above.into(), ..e };
+            if self.page == "FMC" && name != "Chip Select" && self.get("FMC", &format!("{above} > Chip Select")) == "Disable" {
+                e.states.clear();
+            }
+            out.extend((above.is_empty() || self.groups_open).then_some(e));
         }
         for (i, e) in out.iter_mut().enumerate() {
             (e.rect.y, e.row) = (240 + 30 * i as i32 - self.scrolled, i as i32);
@@ -2299,16 +2312,61 @@ fn of_two_halves_with_the_same_settings_none_is_overwritten() {
     }
 }
 
+/// A line without its bank keeps to the bank that it took: in the check, in the retry and when all lines are read again.
+#[test]
+fn a_line_keeps_to_the_group_that_it_took() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
+    let of = |w: &Fake, n: u32| ["Chip Select", "Data", "Wait"].map(|k| w.get("FMC", &format!("Bank {n} > {k}")));
+    let all = |v: &Value| v["steps"].to_string() + &v["not_done"].to_string();
+    // the second bank is not named: nothing of its lines goes to the first one
+    let plan = "FMC: Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits; Wait=Asynchronous\nFMC: Data=8 bits";
+    let v = send(&mut w, &mut s, plan);
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 4) && all(&v).contains("Not tried: 'Chip Select' of this line matches several controls"), "{v:#}");
+    assert_eq!([of(&w, 1), of(&w, 2)], [["NE1", "16 bits", "Disable"], ["Disable"; 3]]);
+    // a later plan may change the only bank that is on
+    assert!(send(&mut w, &mut s, "FMC: Data=8 bits")["status"] == "applied" && of(&w, 1)[1] == "8 bits");
+    // the third bank has it, but it is out of view
+    let v = send(&mut w, &mut s, "FMC: Bank 3 > Chip Select=NE2; Bank 3 > Data=16 bits");
+    assert!(v["status"] == "applied", "{v:#}");
+    for open in [false, true] {
+        (w.groups_open, w.scrolled) = (open, 0);
+        let v = send(&mut w, &mut s, "FMC: Chip Select=NE2");
+        assert!(v["status"] == "applied" && all(&v).contains("already_set") && of(&w, 2) == ["Disable"; 3], "{v:#}");
+    }
+}
+
+/// CubeMX refuses the half that a line took: that half is named and tried again, whatever the other one has.
+#[test]
+fn a_refused_half_is_not_taken_for_the_other_one() {
+    let _own = own_folder();
+    for (old, scrolled) in [("Disable", 0), ("Slave", 0), ("Disable", 120)] {
+        let chip = Some(Chip { ips: vec![("SAI1".into(), "x".into())], ..Default::default() });
+        let (mut w, mut s) = (Fake { divider: 320, chip, scrolled, groups_open: true, revert_on_ok: Some(("SAI1", "SAI A > Mode", old)), ..Fake::new() }, Session::default());
+        let v = send(&mut w, &mut s, "SAI1: Mode=Master; SAI B > Mode=Master");
+        assert!(v["not_done"].to_string().contains(&format!("CubeMX refused 'Master' (it shows '{old}')")), "{v:#}");
+        assert_eq!(["SAI A > Mode", "SAI B > Mode"].map(|k| w.get("SAI1", k)), [old, "Master"]);
+        // sent again once nothing is in the way
+        w.revert_on_ok = None;
+        let v = send(&mut w, &mut s, "SAI1: Mode=Master");
+        assert!(v["steps"].to_string().contains("applied: SAI1: Mode=Master") && w.get("SAI1", "SAI A > Mode") == "Master", "{v:#}");
+        // a tick box with the name of a choice, the beginning of a name, and a page without ST's names
+        (w.groups_open, w.scrolled) = (true, 120);
+        let v = send(&mut w, &mut s, "SAI1: Basic=on");
+        assert!(v["steps"].to_string().contains("the first free place was used: 'SAI A'") && [w.get("SAI1", "SAI A > Basic"), w.get("SAI1", "SAI B > Basic")] == ["true", "false"], "{v:#}");
+    }
+}
+
 /// USBX has the group HID in both halves: every heading that a line names counts, not only the last one.
 #[test]
 fn a_group_is_found_by_all_its_headings() {
     let row = |above: &str, name: &str| El { col_header: above.into(), ..el("check box", name, "", [0, 0, 9, 9]) };
     let mut rows = [row("FS > Class FS > HID", "MOUSE"), row("FS > Class FS", "MSC"), row("HS > Class HS > HID", "MOUSE"), row("HS > Class HS", "MSC")];
     let at = |rows: &[El], key: &str| control(rows, key, "on", None).ok().flatten();
-    assert_eq!(["HS > Class HS > HID > MOUSE", "HS > HID > MOUSE", "Class FS > HID > MOUSE", "Class HS > MSC", "FS > Class HS > MSC", "MSC"].map(|k| at(&rows, k)), [Some((2, 1)), Some((2, 1)), Some((0, 1)), Some((3, 1)), None, Some((1, 2))]);
+    assert_eq!(["HS > Class HS > HID > MOUSE", "HS > HID > MOUSE", "Class FS > HID > MOUSE", "Class HS > MSC", "FS > Class HS > MSC", "MSC"].map(|k| at(&rows, k)), [Some((2, Fit::Sure)), Some((2, Fit::Sure)), Some((0, Fit::Sure)), Some((3, Fit::Sure)), None, Some((1, Fit::Guess))]);
     // greyed out it cannot be the one, such as the settings of an FMC bank without a chip select
     rows[1].states.clear();
-    assert_eq!(at(&rows, "MSC"), Some((3, 1)));
+    assert_eq!(at(&rows, "MSC"), Some((3, Fit::Only)));
 }
 
 /// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.
