@@ -2329,8 +2329,8 @@ fn a_line_keeps_to_the_group_that_it_took() {
     // the third bank has it, but it is out of view
     let v = send(&mut w, &mut s, "FMC: Bank 3 > Chip Select=NE2; Bank 3 > Data=16 bits");
     assert!(v["status"] == "applied", "{v:#}");
-    for open in [false, true] {
-        (w.groups_open, w.scrolled) = (open, 0);
+    for (open, divider) in [(false, 330), (true, 330), (true, 480)] {
+        (w.groups_open, w.scrolled, w.divider) = (open, 0, divider);
         let v = send(&mut w, &mut s, "FMC: Chip Select=NE2");
         assert!(v["status"] == "applied" && all(&v).contains("already_set") && of(&w, 2) == ["Disable"; 3], "{v:#}");
     }
@@ -2367,6 +2367,9 @@ fn a_group_is_found_by_all_its_headings() {
     // greyed out it cannot be the one, such as the settings of an FMC bank without a chip select
     rows[1].states.clear();
     assert_eq!(at(&rows, "MSC"), Some((3, Fit::Only)));
+    // all of them greyed out: the answer is that, and not a question
+    rows.iter_mut().for_each(|r| (r.states, r.checked_state) = (vec![], "true".into()));
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::Sure))));
 }
 
 /// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.
