@@ -828,7 +828,10 @@ impl World for Fake {
                 self.pins_up = self.pins_up.max(0);
             }
             Act::ShowRow(rect) => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
-            Act::Show(r) if self.more.iter().any(|e| e.rect == *r) => self.more.iter_mut().for_each(|e| (e.rect.x, e.states) = (600, vec!["enabled".into()])),
+            Act::Show(r) if self.more.iter().any(|e| e.rect == *r) => {
+                let y = self.divider + 340;
+                self.more.iter_mut().for_each(|e| (e.rect.x, e.rect.y, e.states) = (600, y, vec!["enabled".into()]));
+            }
             Act::Show(r) if self.dma && r.y == 1200 => self.form_in_view = true,
             Act::Show(r) if self.clock_cut && r.x == 1425 => self.clock_cut = false,
             Act::Show(r) if self.dma && r.y == 300 => self.form_in_view = false,
@@ -1598,6 +1601,22 @@ fn a_mode_places_the_signals_that_have_one_pin() {
     let (mut w, mut s) = (Fake { chip: Some(chip.clone()), ..Fake::new() }, Session::default());
     let v = send(&mut w, &mut s, "new STM32F429ZIT6\npin PB1=SPI1_SCK\nspi1: Mode=Full-Duplex Master");
     assert!(steps(&v).ends_with(&["applied: spi1: Mode=Full-Duplex Master", "applied: pin PB1=SPI1_SCK"]), "{v:#}");
+    // the same when the plan is cut in two after the mode
+    let (mut w, mut s) = (Fake { chip: Some(chip.clone()), ..Fake::new() }, Session::default());
+    let mut cuts = 0;
+    let mut plan = "new STM32F429ZIT6\npin PB1=SPI1_SCK\nSPI1: Mode=Full-Duplex Master";
+    let last = loop {
+        let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+        let done = r.run(plan, 0.01);
+        let v = r.answer(done, 1.0);
+        s = r.s;
+        if v["status"] != "not_finished" {
+            break v;
+        }
+        (cuts, plan) = (cuts + 1, "continue");
+        assert!(cuts < 9, "{v:#}");
+    };
+    assert!(cuts > 1 && steps(&last).ends_with(&["applied: pin PB1=SPI1_SCK"]), "{cuts} {last:#}");
     // without the mode in the plan, or with a second pin that can have it, the pin comes first as before
     chip.pins[1].2.push("SPI1_SCK".into());
     assert!(!one_place(&chip, &step("pin PB1=SPI1_SCK")));
@@ -2860,6 +2879,11 @@ fn a_dma_request_out_of_view_is_scrolled_to_and_never_added_twice() {
     assert_eq!(r.set_dma("REQ18", "Priority", "High").ok(), Some(DONE));
     assert_eq!((r.w.priority("REQ18").as_str(), r.w.priority("REQ0").as_str(), r.w.side), ("High", "Low", true));
     assert_eq!(r.set_dma("REQ2", "Mode", "Circular").ok(), Some(DONE));
+    // a setting that the form was scrolled past has its place over the table
+    r.w.more = vec![El { states: vec!["enabled".into(), "hidden".into()], ..el("combo box", "Direction", "Normal", [350, 210, 100, 20]) }];
+    r.seen.clear();
+    assert_eq!(r.set_dma("REQ2", "Direction", "Normal").ok(), Some(SAME));
+    r.w.more.clear();
     // now the form is in view, and the Add button is not
     assert_eq!(r.add_dma("TIM2", "NEW").ok(), Some(DONE));
     assert_eq!((r.w.pins.len(), r.w.pins[20]), (21, "NEW"));
@@ -2880,6 +2904,9 @@ fn a_hidden_control_is_none_of_the_mode_pane() {
     let mut r = Runner::new(&mut w, Session::default());
     r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
     assert!(r.in_mode().is_ok_and(|all| all.iter().filter(|e| e.name == "Mode").count() == 1));
+    // a click by hand would hit what is there now
+    assert!(crate::target(&mut *r.w, &Session::default(), "Far").is_err_and(|e| e.contains("Nothing on screen")));
     // one to the right of its pane is brought back
     assert!(r.reveal("combo box", None, &mut |_, e| Ok(e.name == "Far")).is_ok_and(|e| e.is_some_and(|e| e.rect.x == 600)));
+    assert!(crate::target(&mut *r.w, &Session::default(), "Far").is_ok());
 }

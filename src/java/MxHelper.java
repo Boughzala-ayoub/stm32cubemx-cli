@@ -770,7 +770,7 @@ public final class MxHelper {
 
     /**
      * The trees that this point belongs to, whether that part of them is in view or not. A long one reaches under what
-     * comes after it, so those with a part in view go first.
+     * comes after it, so those with a part in view go first. Only rows of the Mode pane are asked for, and that is one tree.
      */
     private static List<Component> treesAt(Component c, int px, int py) {
         List<Component> all = showing(c, x -> x instanceof JTree && screenBounds(x) != null && screenBounds(x).contains(px, py));

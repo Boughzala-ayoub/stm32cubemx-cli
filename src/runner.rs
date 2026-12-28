@@ -140,8 +140,6 @@ pub struct Runner<'a, W: World> {
     target: String,
     round: Round,
     defer_mode: bool,
-    /// The pages with a mode that this run has changed, in capitals.
-    modes_set: BTreeSet<String>,
     main: Win,
     nvic: String,
     widened: bool,
@@ -187,7 +185,6 @@ impl<'a, W: World> Runner<'a, W> {
             target: String::new(),
             round: Round::First,
             defer_mode: false,
-            modes_set: BTreeSet::new(),
             main: Win::default(),
             nvic: String::new(),
             widened: false,
@@ -1306,7 +1303,7 @@ impl<'a, W: World> Runner<'a, W> {
         let done = self.change_mode(e, key, val)?;
         if done == DONE {
             let page = self.page()?.to_uppercase();
-            self.modes_set.insert(page);
+            self.s.modes_set.insert(page);
         }
         Ok(done)
     }
@@ -1419,7 +1416,7 @@ impl<'a, W: World> Runner<'a, W> {
                     self.show(show)?;
                     continue;
                 }
-                let inside: Vec<&El> = all.iter().filter(|e| e.rect.y > high && conf.x <= e.rect.x && e.rect.x < conf.right() && e.rect.bottom() <= low).collect();
+                let inside: Vec<&El> = all.iter().filter(|e| !e.is("hidden") && e.rect.y > high && conf.x <= e.rect.x && e.rect.x < conf.right() && e.rect.bottom() <= low).collect();
                 let now: Vec<(String, i32)> = inside.iter().map(|e| (e.name.clone(), e.rect.y)).collect();
                 if now == before && !now.is_empty() {
                     break;
@@ -1932,7 +1929,7 @@ impl<'a, W: World> Runner<'a, W> {
                     return r.pin_menu(&pin, &func);
                 }
                 // by the mode in this very plan, or was it there before?
-                Ok(if r.modes_set.iter().any(|ip| check::is_of(&func.to_uppercase(), ip)) { DONE } else { SAME })
+                Ok(if r.s.modes_set.iter().any(|ip| check::is_of(&func.to_uppercase(), ip)) { DONE } else { SAME })
             })?;
             if self.first_failed(step) {
                 return Ok(());
@@ -2199,10 +2196,11 @@ impl<'a, W: World> Runner<'a, W> {
         self.select_row(&row)?;
         let conf = self.panes()?.1;
         let cells = self.dma_cells(req)?;
-        let below = self.all("", |e| e.role == "combo box" && e.rect.y > row.rect.bottom())?;
+        // a form that was scrolled down has its first settings over the table
+        let below = self.all("", |e| e.role == "combo box" && (e.rect.y > row.rect.bottom() || e.is("hidden") && e.name != "FindPeripheralComboBox"))?;
         let column = cells.iter().find(|c| norm(&c.col_header) == norm(key));
         let hit = if let Some(c) = column {
-            self.reveal("table cell", column, &mut |_, e| Ok(e.role == "table cell" && e.row == c.row && e.col_header == c.col_header))?
+            self.reveal("table cell", column, &mut |_, e| Ok(e.role == "table cell" && e.col == c.col && norm(&e.row_label) == norm(req)))?
         } else if below.iter().any(|e| norm(&e.name) == norm(key)) {
             self.reveal("combo box", None, &mut |_, e| Ok(e.role == "combo box" && norm(&e.name) == norm(key)))?
         } else {
@@ -3257,6 +3255,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn fresh_project(&mut self) {
         (self.widened, self.chip, self.chip_box, self.late_pin) = (false, None, None, false);
         self.s.pages.clear();
+        self.s.modes_set.clear();
         self.s.seen.clear();
         self.s.failed.clear();
         self.s.learned.clear();
@@ -3921,6 +3920,7 @@ impl<'a, W: World> Runner<'a, W> {
             steps.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         }
         self.s.refused.clear();
+        self.s.modes_set.clear();
         if practice == Some(true) {
             if self.target.is_empty() || steps.first().is_some_and(|s| s.kind == "open") || self.main.title.contains('*') {
                 self.same_project()?;

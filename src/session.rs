@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     hash::{Hash, Hasher},
     path::Path,
@@ -88,6 +89,8 @@ pub struct Session {
     pub seen: Vec<Step>,
     /// Peripherals set in the open project.
     pub pages: Vec<String>,
+    /// Those with a mode that the plan at work has changed, in capitals.
+    pub modes_set: BTreeSet<String>,
     pub failed: Vec<Failed>,
     pub reopened: bool,
     pub restarts: u32,
