@@ -1756,7 +1756,9 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// An open list swallows the first click, and it hides pins by which the place of the chip is measured.
     fn close_pin_list(&mut self) -> R {
-        self.seen.clear();
+        if self.late_pin {
+            self.seen.clear();
+        }
         if self.pin_lists()?.is_some() {
             let ([x0, y0, ..], w) = (self.canvas()?, self.main.rect);
             self.click_at(x0 + w.x + 30, y0 + w.y + 12, 1)?; // an empty spot closes it; Escape does not
@@ -1884,6 +1886,7 @@ impl<'a, W: World> Runner<'a, W> {
             Ok((at.x..=at.right()).any(|x| (at.y..=at.bottom()).any(|y| in_use(img.at(x - w.x, y - w.y)))))
         };
         if norm(choice) != "resetstate" && !self.until(1.5, taken)? {
+            self.seen.clear();
             self.close_pin_list()?;
             return fail(format!("{pin} did not take {choice}."));
         }
