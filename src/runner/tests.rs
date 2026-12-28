@@ -47,6 +47,10 @@ const SETTINGS: &[Setting] = &[
     ("TSC", "Width", Spin(&["Disable", "8 bits", "24 bits"]), "Disable", None),
     ("TSC", "Timing", Param, "0x10", Some(("SPI1", "Mode"))),
     ("TSC", "Timing Time (ns)", Param, "5", None),
+    ("USBX", "FS > HID > MOUSE", Tick, "false", None),
+    ("USBX", "FS > HID > KEYBOARD", Tick, "false", None),
+    ("USBX", "HS > HID > MOUSE", Tick, "false", None),
+    ("USBX", "HS > HID > KEYBOARD", Tick, "false", None),
     ("FMC", "Bank 1 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
     ("FMC", "Bank 1 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
     ("FMC", "Bank 1 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
@@ -80,7 +84,7 @@ const SETTINGS: &[Setting] = &[
     ("GPDMA1", "CH1 > Source Address Increment After Transfer", Param, "Disabled", None),
 ];
 const CHANNEL: Kind = List(&["Disable", "Standard Request Mode"]);
-const PAGES: [&str; 12] = ["ADC1", "FMC", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SAI1", "SPI1", "SYS", "TIM2", "TSC"];
+const PAGES: [&str; 13] = ["ADC1", "FMC", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SAI1", "SPI1", "SYS", "TIM2", "TSC", "USBX"];
 
 #[derive(Default)]
 struct Fake {
@@ -252,7 +256,7 @@ impl Fake {
     fn mode_rows(&self) -> Vec<El> {
         let (mut out, mut group): (Vec<El>, &str) = (vec![], "");
         for (_, key, kind, ..) in SETTINGS.iter().filter(|s| s.0 == self.page && s.2 != Param && !self.lost_track) {
-            let (above, name) = key.split_once(" > ").unwrap_or(("", key));
+            let (above, name) = key.rsplit_once(" > ").unwrap_or(("", key));
             if above != group {
                 group = above;
                 out.extend((!above.is_empty()).then(|| el("tree item", above, "", [480, 0, 300, 20])));
@@ -999,7 +1003,9 @@ impl World for Fake {
             <Mode Name="F" UserName="Filter"><Mode Name="F_on" UserName="Activated"/></Mode><Mode Name="A" UserName="Address"><Mode Name="A8" UserName="8 bits"/></Mode>
             <Mode Name="N" UserName="NSS Management"><Mode Name="N_soft" UserName="Software NSS"/><Mode Name="N_hard" UserName="Hardware NSS"/></Mode>
             <Mode Name="SA" UserName="SAI A"><Mode Name="AM" UserName="Mode"><Mode Name="A1" UserName="Master"/><Mode Name="A2" UserName="Slave"/></Mode><Mode Name="AP" UserName="I2S/PCM Protocol"><Mode Name="AB" UserName="Basic"/></Mode></Mode>
-            <Mode Name="SB" UserName="SAI B"><Mode Name="BM" UserName="Mode"><Mode Name="B1" UserName="Master"/><Mode Name="B2" UserName="Slave"/></Mode><Mode Name="BP" UserName="I2S/PCM Protocol"><Mode Name="BB" UserName="Basic"/></Mode></Mode>"#,
+            <Mode Name="SB" UserName="SAI B"><Mode Name="BM" UserName="Mode"><Mode Name="B1" UserName="Master"/><Mode Name="B2" UserName="Slave"/></Mode><Mode Name="BP" UserName="I2S/PCM Protocol"><Mode Name="BB" UserName="Basic"/></Mode></Mode>
+            <Mode Name="F1" UserName="FS"><Mode Name="F2" UserName="HID"><Mode Name="F3" UserName="MOUSE"><Mode Name="F3"/></Mode><Mode Name="F4" UserName="KEYBOARD"><Mode Name="F4"/></Mode></Mode></Mode>
+            <Mode Name="H1" UserName="HS"><Mode Name="H2" UserName="HID"><Mode Name="H3" UserName="MOUSE"><Mode Name="H3"/></Mode><Mode Name="H4" UserName="KEYBOARD"><Mode Name="H4"/></Mode></Mode></Mode>"#,
         )))
     }
     fn compile(&mut self, _: &Path) -> Result<Built, String> {
@@ -1545,6 +1551,7 @@ fn a_list_is_found_by_what_is_new_in_the_picture() {
     let (before, now) = (paint(0, 0), paint(30, 130));
     assert_eq!(new_row(&before, &now, [10, 5, 200, 50], 96), Some((30, 130, 20)));
     assert_eq!(new_row(&before, &paint(30, 60), [10, 5, 200, 50], 96), None);
+    assert_eq!(new_row(&before, &paint(0, 60), [10, 5, 200, 50], 24), Some((10, 60, 20))); // half of it is behind the edge
 }
 
 /// Two pins of a chip that has a GPDMA.
@@ -2380,6 +2387,17 @@ fn a_line_without_its_bank_harms_no_other_bank() {
     // nor does a list with a twin hold back what is there only once
     let v = send(&mut w, &mut s, "TSC: Group 1 > Sampling=G1_IO2; Group 4 > Sampling=G4_IO1\nTSC: Sampling=Disable\nTSC: Filter=off");
     assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1) && w.get("TSC", "Group 1 > Sampling") == "G1_IO2" && w.get("TSC", "Filter") == "false", "{v:#}");
+    // a heading that stands there twice names no group, and a parameter waits as well when a retry was unclear
+    for (page, plan, untouched) in [
+        ("USBX", "FS > HID > MOUSE=on; HS > HID > MOUSE=on\nUSBX: HID > MOUSE=off\nUSBX: HID > KEYBOARD=on", ["FS > HID > KEYBOARD", "HS > HID > KEYBOARD"]),
+        ("FMC", "Data=16 bits; Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Bank 1 > Wait", "Bank 2 > Data"]),
+    ] {
+        let chip = Some(Chip { ips: vec![(page.into(), "x".into())], ..Default::default() });
+        let (mut w, mut s) = (Fake { chip, divider: 480, ..Fake::new() }, Session::default());
+        let v = send(&mut w, &mut s, &format!("{page}: {plan}"));
+        assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| n["why"].to_string().contains(UNCLEAR))), "{v:#}");
+        assert!(untouched.iter().all(|k| ["false", "Disable"].contains(&w.get(page, k).as_str())), "{v:#}");
+    }
 }
 
 /// The same when the plan is cut in pieces, and when CubeMX has to open the saved project and every line is read again.

@@ -1364,7 +1364,7 @@ impl<'a, W: World> Runner<'a, W> {
         let known = self.s.twins.took.get(&id).cloned();
         let twin = known.is_some() || how.is_some();
         // with the value that another line has put there it means another group, or it would not be in the plan
-        let second = known.is_none() && self.fit == Fit::There && holds(&e, val);
+        let second = self.fit == Fit::There && holds(&e, val);
         if self.s.twins.set.get(&at).is_some_and(|v| second || twin && !holds(&e, val) && *v != norm(val)) {
             return fail(format!("{} {UNCLEAR}, and this plan has set {} already. For another one write 'Group > Name=...'.", q(key), q(&place)));
         }
@@ -1845,18 +1845,8 @@ impl<'a, W: World> Runner<'a, W> {
         let Some(drawn) = drawn else { return fail("The chip drawing was not recognised, or it is not on screen.") };
         self.chip_box = Some((chip.part.clone(), area, balls, drawn));
         let drawn = drawn.map(f64::from);
-        if pin_pitch(&chip, drawn).is_some_and(|(_, pitch)| pitch < 4.5)
-            && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
-        {
-            // too small to hit: the pane beside it gives its room, and `panes` takes it back when it is needed
-            let y = if mode != conf { conf.y - 40 } else { conf.y + 100 };
-            self.act(Act::Drag { x: conf.right() + 4, y, x2: conf.x + 360, y2: y })?;
-            self.widened = false;
-            self.chip_box = None;
-            self.settle(0.3)?;
-            if self.heads()?.is_some_and(|(_, now)| now.width < conf.width) {
-                return self.pin_spot_inner(pin, true, allow_fit);
-            }
+        if pin_pitch(&chip, drawn).is_some_and(|(_, pitch)| pitch < 4.5) && self.widen_drawing()? {
+            return self.pin_spot_inner(pin, true, allow_fit); // it was too small to hit
         }
         let at = pin_place(&chip, &place, drawn)?;
         Ok((Rect { x: at.x + self.main.rect.x, y: at.y + self.main.rect.y, ..at }, img))
@@ -1880,6 +1870,17 @@ impl<'a, W: World> Runner<'a, W> {
             self.until(1.5, |r| Ok(r.pin_lists()?.is_none()))?;
         }
         Ok(())
+    }
+
+    /// The pane beside the drawing gives its room, and `panes` takes it back when it is needed.
+    fn widen_drawing(&mut self) -> R<bool> {
+        let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400) else { return Ok(false) };
+        let y = if mode != conf { conf.y - 40 } else { conf.y + 100 };
+        self.act(Act::Drag { x: conf.right() + 4, y, x2: conf.x + 360, y2: y })?;
+        self.widened = false;
+        self.chip_box = None;
+        self.settle(0.3)?;
+        Ok(self.heads()?.is_some_and(|(_, now)| now.width < conf.width))
     }
 
     /// The place of the pin, its list, and the picture without the list.
@@ -1945,8 +1946,13 @@ impl<'a, W: World> Runner<'a, W> {
             let right = self.main.rect.width;
             let crop = Rect { x: x0.max(0), y: y0.max(0), width: right - x0.max(0), height: y1 - y0.max(0) };
             let img = self.picture_in(Some(crop))?;
-            let Some((lx, rx, top)) = new_row(&before, &img, [x0, y0, right, y1], (min_w - 4).clamp(24, 90)) else {
+            // of a list that flipped to the left only a strip can be in view
+            let Some((lx, rx, top)) = [(min_w - 4).clamp(24, 90), 24].into_iter().find_map(|run| new_row(&before, &img, [x0, y0, right, y1], run)) else {
                 self.close_pin_list()?;
+                if !narrowed && self.widen_drawing()? {
+                    narrowed = true;
+                    continue;
+                }
                 return fail(format!("The list of {pin} was not recognised in the picture."));
             };
             // Anchor from the intact edge: left unless flipped left behind x0 while right edge is still inside the window.
@@ -1960,14 +1966,7 @@ impl<'a, W: World> Runner<'a, W> {
             let (vis_l, vis_r) = (x.max(x0 + 2), (x + item_w).min(right - 2));
             if vis_r - vis_l < 24 {
                 self.close_pin_list()?;
-                if !narrowed
-                    && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
-                {
-                    let dy = if mode != conf { conf.y - 40 } else { conf.y + 100 };
-                    self.act(Act::Drag { x: conf.right() + 4, y: dy, x2: conf.x + 360, y2: dy })?;
-                    self.widened = false;
-                    self.chip_box = None;
-                    self.settle(0.3)?;
+                if !narrowed && self.widen_drawing()? {
                     narrowed = true;
                     continue;
                 }
