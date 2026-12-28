@@ -1463,6 +1463,13 @@ fn a_dialog_goes_to_the_user_and_practice_solves_the_supply_warning() {
     assert!(w.get("PWR", "Power Regulator") == "SMPS" && w.pressed.contains(&"Warning: Power: No".into()) && v["not_done"].to_string().contains("was not generated"), "{v:#}");
     let log = std::fs::read_to_string(own.0.join("practice/a/.stm32cubemx_decisions.json")).unwrap();
     assert!(log.contains("ai_practice") && !log.contains("relayed"));
+
+    // refused outside a practice folder, and `run continue` does not do the lines of that plan all the same
+    let (mut w, mut s) = (Fake::new(), Session::default());
+    let v = send(&mut w, &mut s, &format!("practice on\nnew STM32F429ZIT6\nTSC: Width=24 bits\nsave {}", file("work2")));
+    assert!(v["error"].to_string().contains("only works for a project saved inside"), "{v:#}");
+    send(&mut w, &mut s, "continue");
+    assert_eq!((w.get("TSC", "Width").as_str(), w.title.as_str()), ("Disable", "STM32CubeMX Untitled"));
 }
 
 #[test]
@@ -2376,6 +2383,55 @@ fn a_group_and_a_tab_can_have_the_same_name() {
     let v = send(&mut w, &mut s, "FMC: Chip Select=NE1; Bank 1 > Lines=4 bits; Bank 1 > Late=9");
     assert!(v["status"] == "applied" && w.get("FMC", "Bank 1 > Lines") == "4 bits" && w.get("FMC", "Late") == "9", "{v:#}");
     assert!(w.channel == "Bank 1"); // that is where 'Late' was looked for
+    // a tick box has the name of a choice
+    let chip = Some(Chip { ips: vec![("SAI1".into(), "x".into())], ..Default::default() });
+    let tab = El { states: vec!["enabled".into(), "showing".into()], ..el("page tab", "SAI A", "", [600, 505, 90, 20]) };
+    let (mut w, mut s) = (Fake { more: vec![tab], chip, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "SAI1: SAI A > Basic=on");
+    assert!(v["status"] == "applied" && w.get("SAI1", "SAI A > Basic") == "true", "{v:#}");
+}
+
+/// The file differs from a line of an earlier plan with the same words. That is not a line that worked later on.
+#[test]
+fn a_line_that_failed_is_in_the_answer_also_when_an_earlier_one_had_its_words() {
+    let own = own_folder();
+    let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
+    let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
+    assert!(send(&mut w, &mut s, "new STM32F429ZIT6\nFMC: Data=16 bits")["status"] == "not_applied"); // no bank is on
+    let plan = format!("FMC: Bank 1 > Chip Select=NE1; Dat=8 bits\nFMC: Bank 2 > Chip Select=NE2\nFMC: Data=16 bits\nsave {}", own.0.join("d/d.ioc").display());
+    let v = send(&mut w, &mut s, &plan);
+    assert!(v["steps"].to_string().contains("differs: FMC: Data=16 bits (") && v["not_done"][0]["step"] == "FMC: Data=16 bits", "{v:#}");
+    // a name that was cut short is whole in the plan
+    assert!(s.all.iter().flat_map(|s| &s.opts).any(|(k, _)| k == "Bank 1 > Data"), "{:?}", s.all);
+}
+
+/// Before any bank is on, `Wait=Disable` has nothing to do. When the project is opened again, it does not switch off or
+/// complain about what a later line has switched on.
+#[test]
+fn a_line_that_had_nothing_to_do_is_not_done_again() {
+    let own = own_folder();
+    let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
+    let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
+    let plan = format!("new STM32F429ZIT6\nFMC: Wait=Disable\nFMC: Data=8 bits\nFMC: Bank 2 > Chip Select=NE2\nFMC: Bank 2 > Wait=Asynchronous\nSPI1: Data Size=16\nsave {}", own.0.join("n/n.ioc").display());
+    let (mut text, mut calls, mut said) = (plan.as_str(), 0, String::new());
+    let v = loop {
+        let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+        let end = r.run(text, 0.01);
+        let v = r.answer(end, 1.0);
+        s = r.s;
+        said += &v["steps"].to_string();
+        if v["status"] != "not_finished" {
+            break v;
+        }
+        (text, calls) = ("continue", calls + 1);
+        assert!(calls < 50, "{v:#}");
+        if !s.reopened && s.rest.as_ref().is_some_and(|(rest, _)| rest.len() == 2) {
+            (w.lost_track, w.page) = (true, "SYS".into()); // the FMC is done
+        }
+    };
+    assert!(v["status"] == "applied" && s.reopened && w.get("FMC", "Bank 2 > Wait") == "Asynchronous", "{v:#}");
+    // that one had no bank before; which one it got is said
+    assert!(w.get("FMC", "Bank 2 > Data") == "8 bits" && said.contains("only one in use was taken: 'Bank 2'"), "{said}");
 }
 
 /// Plans for an FMC that do not say everywhere which bank is meant. No bank gets what may be meant for another one.
