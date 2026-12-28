@@ -2468,10 +2468,11 @@ fn the_group_that_a_line_took_outlives_a_crash_and_the_save() {
     w.resets = Some(("SAI B > Basic", "SAI A > Mode"));
     let v = send(&mut w, &mut s, &format!("SAI1: Mode=Master\nSAI1: SAI B > Basic=on\nsave {file}"));
     assert!(v["status"] == "applied" && w.get("SAI1", "SAI A > Mode") == "Master", "{v:#}");
-    // an unclear line does not hold back the repair of the saved file
+    // an unclear line does not hold back the repair of the saved file, and is still said after it: the second one here
+    send(&mut w, &mut s, "SAI1: SAI B > Mode=Disable");
     (w.resets, w.forgets) = (None, 1);
-    let v = send(&mut w, &mut s, &format!("SAI1: Data Size=16\nSAI1: Mode=Slave\nsave {file}"));
-    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["step"] == "SAI1: Mode=Slave"), "{v:#}");
+    let v = send(&mut w, &mut s, &format!("SAI1: Data Size=16\nSAI1: Mode=Master\nSAI1: Mode=Master\nsave {file}"));
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["step"] == "SAI1: Mode=Master"), "{v:#}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("SAI1.Data Size=16"), "{v:#}");
     // refused, it is reported once, also when the file is checked
     send(&mut w, &mut s, "SAI1: SAI A > Mode=Disable; SAI B > Mode=Disable");
@@ -2974,9 +2975,9 @@ fn shared_leg_left_clipped_pin_menu_hits_pb7_without_zooming() {
     // Case 3: Unclipped right-opening 4-list popup still hits PB7 cleanly.
     let mut w = Fake {
         title: "STM32CubeMX Untitled: STM32G031J6Mx".into(),
-        chip: Some(chip),
+        chip: Some(chip.clone()),
         chip_rect: Some([1344, 528, 1591, 705]),
-        popup_lists,
+        popup_lists: popup_lists.clone(),
         popup_pos: (1361, 550),
         pane_width: 612,
         ..Fake::new()
@@ -2986,6 +2987,23 @@ fn shared_leg_left_clipped_pin_menu_hits_pb7_without_zooming() {
     assert_eq!(r.pin_menu("PB7", "GPIO_Output").ok(), Some(DONE));
     assert_eq!(w.taken_pin.as_deref(), Some("PB7"));
     assert_eq!(w.scrolls, 0);
+
+    // Case 4: no more room can be made. A strip of 60 will do, one of 28 could be no more than the bar to scroll the list.
+    for (strip, done) in [(60, Some(DONE)), (28, None)] {
+        let mut w = Fake {
+            title: "STM32CubeMX Untitled: STM32G031J6Mx".into(),
+            chip: Some(chip.clone()),
+            chip_rect: Some([1165, 533, 1399, 700]),
+            popup_lists: popup_lists[1..2].to_vec(),
+            popup_pos: (812 + strip - 101, 553),
+            pane_width: 400,
+            ..Fake::new()
+        };
+        let mut r = Runner::new(&mut w, Session::default());
+        assert!(r.refresh().is_ok());
+        assert_eq!(r.pin_menu("PB7", "GPIO_Output").ok(), done, "{strip}");
+        assert_eq!(w.taken_pin.is_some(), done.is_some());
+    }
 }
 
 /// Under heavy load CubeMX can take longer than 0.8s to open a pin list (sv-e925). open_pin_list must wait longer
