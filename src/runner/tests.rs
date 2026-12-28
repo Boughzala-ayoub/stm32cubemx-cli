@@ -2905,7 +2905,7 @@ fn a_hidden_control_is_none_of_the_mode_pane() {
     r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
     assert!(r.in_mode().is_ok_and(|all| all.iter().filter(|e| e.name == "Mode").count() == 1));
     // a click by hand would hit what is there now
-    assert!(crate::target(&mut *r.w, &Session::default(), "Far").is_err_and(|e| e.contains("Nothing on screen")));
+    assert!(crate::target(&mut *r.w, &Session::default(), "Far").is_err_and(|e| e.contains("not in view")));
     // one to the right of its pane is brought back
     assert!(r.reveal("combo box", None, &mut |_, e| Ok(e.name == "Far")).is_ok_and(|e| e.is_some_and(|e| e.rect.x == 600)));
     assert!(crate::target(&mut *r.w, &Session::default(), "Far").is_ok());
@@ -2920,6 +2920,7 @@ fn of_two_buttons_with_one_name_the_right_one_is_clicked_or_none() {
     let s = Session { elements: w.more.clone(), ..Default::default() };
     assert!(crate::target(&mut w, &s, "1").is_ok_and(|e| e.rect.y == 700));
     assert!(crate::target(&mut w, &s, "2").is_err_and(|e| e.contains("not in view")));
+    assert!(crate::target(&mut w, &s, "Add").is_err_and(|e| e.contains("2 times")));
     let mut r = Runner::new(&mut w, Session::default());
     r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
     // the click on Add is made, once it is in view; there is no dialog in this small CubeMX

@@ -310,17 +310,17 @@ fn look(w: &mut Real, mut s: Session, mut args: Vec<String>) -> Out {
 
 /// The element that a number of the last `look`, or a text, stands for: as it is on screen now.
 fn target(w: &mut dyn World, s: &Session, what: &str) -> Result<El, String> {
-    let mut now = w.snap("", false).ok_or("CubeMX does not react at the moment.")?.elements;
+    let now = w.snap("", false).ok_or("CubeMX does not react at the moment.")?.elements;
     if let Some(old) = what.parse::<usize>().ok().and_then(|i| s.elements.get(i.wrapping_sub(1))) {
         let same = now.iter().filter(|e| (&e.role, &e.name, &e.row_label) == (&old.role, &old.name, &old.row_label));
         let near = same.min_by_key(|e| (e.rect.cx() - old.rect.cx()).abs() + (e.rect.cy() - old.rect.cy()).abs());
         // at the place of a hidden one is something else
         return near.filter(|e| !e.is("hidden")).cloned().ok_or(format!("Number {what} is not in view now: stm32mx look"));
     }
-    now.retain(|e| !e.is("hidden"));
     let hits: Vec<&El> = now.iter().filter(|e| norm(&e.name) == norm(what)).collect();
     match hits[..] {
-        [one] => Ok(one.clone()),
+        [one] if !one.is("hidden") => Ok(one.clone()),
+        [_] => Err(format!("'{what}' is not in view now: stm32mx look")),
         [] => Err(format!("Nothing on screen is called '{what}': stm32mx look")),
         _ => Err(format!("'{what}' is there {} times. Run stm32mx look \"{what}\" and click its number.", hits.len())),
     }
