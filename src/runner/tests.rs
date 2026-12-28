@@ -150,6 +150,8 @@ struct Fake {
     crossed: Option<&'static str>,
     user_until: f64,
     lost_track: bool,
+    /// CubeMX loses track at this action.
+    lose_at: usize,
     lost_for_good: bool,
     closed_page: &'static str,
     /// The dialog in front closes when it is read; this one follows a second later.
@@ -832,6 +834,9 @@ impl World for Fake {
             return Err("user".into());
         }
         self.acts += 1;
+        if self.acts == self.lose_at {
+            (self.lost_track, self.page) = (true, "SYS".into());
+        }
         if self.crash_at.first() == Some(&self.acts) {
             self.crash_at.remove(0);
             self.health = Some(if self.closed_by_user { Health::Closed } else { Health::Gone });
@@ -2339,7 +2344,7 @@ fn a_line_keeps_to_the_group_that_it_took() {
     // the second bank is not named: nothing of its lines goes to the first one
     let plan = "FMC: Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits; Wait=Asynchronous\nFMC: Data=8 bits";
     let v = send(&mut w, &mut s, plan);
-    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 3) && all(&v).matches("Not tried: another line for FMC matches several controls").count() == 2, "{v:#}");
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 4) && all(&v).matches("Not tried: another line for FMC matches several controls").count() == 3, "{v:#}");
     assert_eq!([of(&w, 1), of(&w, 2)], [["NE1", "16 bits", "Disable"], ["Disable"; 3]]);
     // a later plan may change the only bank that is on
     assert!(send(&mut w, &mut s, "FMC: Data=8 bits")["status"] == "applied" && of(&w, 1)[1] == "8 bits");
@@ -2381,6 +2386,13 @@ fn a_line_without_its_bank_harms_no_other_bank() {
         (&["Bank 1 > Chip Select=NE1; Data=16 bits; Bank 2 > Chip Select=NE2; Bank 2 > Data=16 bits; Data=16 bits"], ["NE1", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
         // the old value of a bank that is off is no answer
         (&["Bank 1 > Chip Select=NE1; Bank 1 > Data=16 bits", "Bank 1 > Chip Select=Disable", "Data=16 bits; Bank 2 > Chip Select=NE2"], ["Disable", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
+        // the value is there only because another line has put it there, and the bank that is meant comes later
+        (&["Bank 1 > Chip Select=NE1; Bank 1 > Data=16 bits\nFMC: Data=16 bits\nFMC: Bank 2 > Chip Select=NE2"], ["NE1", "16 bits", "Disable"], ["NE2", "Disable", "Disable"], 1),
+        (&["Data=16 bits\nFMC: Bank 1 > Chip Select=NE1; Bank 1 > Data=16 bits\nFMC: Bank 2 > Chip Select=NE2"], ["NE1", "16 bits", "Disable"], ["NE2", "Disable", "Disable"], 1),
+        // the same words before and after the line of the first bank
+        (&["Data=16 bits\nFMC: Bank 1 > Chip Select=NE1\nFMC: Bank 1 > Data=8 bits\nFMC: Data=16 bits"], ["NE1", "8 bits", "Disable"], off, 1),
+        // on and off again, so it is free
+        (&["Bank 1 > Chip Select=NE1\nFMC: Bank 1 > Chip Select=Disable\nFMC: Chip Select=NE2"], ["NE2", "Disable", "Disable"], off, 0),
         // off first, then on
         (&["Chip Select=Disable\nFMC: Chip Select=NE1"], ["NE1", "Disable", "Disable"], off, 0),
         (&["Chip Select=NE1", "Chip Select=Disable\nFMC: Chip Select=NE2"], ["NE2", "Disable", "Disable"], off, 0),
@@ -2413,6 +2425,45 @@ fn a_line_without_its_bank_harms_no_other_bank() {
     }
 }
 
+/// The same where ST's files name the groups: a setting that is not shown for a bank that is off, and a box with the name of a value.
+#[test]
+fn a_line_does_not_count_as_done_by_the_group_of_another_line() {
+    let own = own_folder();
+    for (page, plan, bad, key, val) in [
+        ("FMC", "Bank 1 > Chip Select=NE1; Bank 1 > Lines=4 bits\nFMC: Lines=4 bits\nFMC: Bank 2 > Chip Select=NE2", "FMC: Lines=4 bits", "Bank 2 > Lines", "Disable"),
+        ("SAI1", "Mode=Master; I2S/PCM Protocol=Basic\nSAI1: SAI B > Mode=Slave; I2S/PCM Protocol=Basic", "SAI1: I2S/PCM Protocol=Basic", "SAI B > Basic", "false"),
+        ("SAI1", "Mode=Master; I2S/PCM Protocol=Basic\nSAI1: Basic=off", "SAI1: Basic=off", "SAI A > Basic", "true"),
+        // a wrong value is no unclear line, so the next one goes on
+        ("USBX", "FS > HID > MOUSE=on\nUSBX: HID > MOUSE=Disable_Mouse\nUSBX: HID > KEYBOARD=on", "USBX: HID > MOUSE=Disable_Mouse", "FS > HID > KEYBOARD", "true"),
+    ] {
+        let chip = Some(Chip { ips: vec![(page.into(), "x".into())], ..Default::default() });
+        let (mut w, mut s) = (Fake { chip, divider: 480, ..Fake::new() }, Session::default());
+        let v = send(&mut w, &mut s, &format!("{page}: {plan}"));
+        assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["step"] == bad) && w.get(page, key) == val, "{v:#}");
+    }
+    // all was off, so the first line had nothing to do: the check of the saved file does not switch off what a later one has set
+    let chip = Some(Chip { ips: vec![("SAI1".into(), "x".into())], ..Default::default() });
+    let mut w = Fake { chip, ..Fake::new() };
+    let v = send(&mut w, &mut Session::default(), &format!("SAI1: Mode=Disable\nSAI1: SAI B > Mode=Slave\nsave {}", own.0.join("s/s.ioc").display()));
+    assert!(v["status"] == "applied" && w.get("SAI1", "SAI B > Mode") == "Slave" && !v["steps"].to_string().contains("again"), "{v:#}");
+    // every bank is off and has the old value: it is set in the bank that is switched on after it
+    let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
+    let (mut w, mut s) = (Fake { chip, divider: 480, ..Fake::new() }, Session::default());
+    for val in ["NE1", "Disable"] {
+        send(&mut w, &mut s, &[1, 2, 3].map(|n| format!("FMC: Bank {n} > Chip Select={val}; Bank {n} > Data=16 bits")).join("\n"));
+    }
+    w.resets = Some(("Bank 2 > Chip Select", "Bank 2 > Data"));
+    let v = send(&mut w, &mut s, "FMC: Data=16 bits; Bank 2 > Chip Select=NE2");
+    assert!(v["status"] == "applied" && w.get("FMC", "Bank 2 > Data") == "16 bits", "{v:#}");
+    // with the group in its name a box is found in the saved file as well
+    let ioc = Ioc::parse("Mcu.IP0=SAI1\nSAI1.VirtualMode=AB\n");
+    w.chip = Some(Chip { ips: vec![("SAI1".into(), "x".into())], ..Default::default() });
+    for (line, saved) in [("Basic=on", true), ("SAI A > Basic=on", true), ("SAI B > Basic=on", false)] {
+        let of = check::by_chip(Some(&w), &ioc, |irqs, names| check::compare(&ioc, &parse_plan(&format!("SAI1: {line}")).unwrap(), irqs, names));
+        assert_eq!(of[0].1 == Verdict::Saved, saved, "{line}: {:?}", of[0].1);
+    }
+}
+
 /// The same when the plan is cut in pieces, and when CubeMX has to open the saved project and every line is read again.
 #[test]
 fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
@@ -2422,7 +2473,7 @@ fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
         let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
         let file = own.0.join(format!("{lost}/{lost}.ioc"));
         send(&mut w, &mut s, &format!("{PLAN}\nsave {}", file.display()));
-        let plan = format!("FMC: Chip Select=Disable\nFMC: Chip Select=NE2\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits; Lines=4 bits\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
+        let plan = format!("FMC: Chip Select=Disable\nFMC: Chip Select=NE2\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits; Lines=4 bits; Late=9\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
         let (mut text, mut cuts) = (plan.as_str(), 0);
         let v = loop {
             let mut r = Runner::new(&mut w, std::mem::take(&mut s));
@@ -2449,20 +2500,21 @@ fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
 #[test]
 fn the_group_that_a_line_took_outlives_a_crash_and_the_save() {
     let own = own_folder();
-    let chip = || Some(Chip { ips: vec![("SAI1".into(), "x".into()), ("USBX".into(), "x".into())], ..Default::default() });
-    // CubeMX is gone before the second plan begins, or at one of its clicks. The first plan is not saved
+    let chip = || Some(Chip { ips: ["FMC", "SAI1", "USBX"].map(|ip| (ip.into(), "x".into())).to_vec(), ..Default::default() });
+    // CubeMX is gone before the second plan begins, or at one of its clicks. The first plan is not saved, and has an unclear line
     let run = |at: usize| {
         let file = own.0.join(format!("g{at}/g{at}.ioc"));
         let (mut w, mut s) = (Fake { divider: 330, chip: chip(), ..Fake::new() }, Session::default());
-        send(&mut w, &mut s, "new STM32F429ZIT6\nFMC: Chip Select=NE1; Data=16 bits\nSAI1: Mode=Master");
+        send(&mut w, &mut s, "new STM32F429ZIT6\nFMC: Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2\nSAI1: Mode=Master; Data Size=16");
         let begun = w.acts;
         w.health = (at == 0).then_some(Health::Gone);
         w.crash_at = vec![begun + at];
-        let v = send(&mut w, &mut s, &format!("FMC: Data=8 bits\nFMC: Bank 2 > Chip Select=NE2; Bank 2 > Data=16 bits\nFMC: Chip Select=NE2\nFMC: Wait=Asynchronous\nSAI1: SAI B > Mode=Slave\nsave {}", file.display()));
+        let v = send(&mut w, &mut s, &format!("FMC: Data=8 bits\nFMC: Bank 2 > Chip Select=NE2; Bank 2 > Data=16 bits\nFMC: Late=9\nFMC: Chip Select=NE2\nFMC: Wait=Asynchronous\nSAI1: SAI B > Mode=Slave\nSAI1: Mode=Slave\nsave {}", file.display()));
         let banks = [1, 2].map(|n| ["Chip Select", "Data", "Wait"].map(|k| w.get("FMC", &format!("Bank {n} > {k}"))));
         assert_eq!(banks, [["NE1", "8 bits", "Disable"], ["NE2", "16 bits", "Disable"]], "crash at {at}: {v:#}");
-        assert_eq!(["SAI A > Mode", "SAI B > Mode"].map(|k| w.get("SAI1", k)), ["Master", "Slave"], "crash at {at}: {v:#}");
-        assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 2 && a[0]["step"] == "FMC: Chip Select=NE2" && a[1]["step"] == "FMC: Wait=Asynchronous"), "crash at {at}: {v:#}");
+        assert_eq!([w.get("SAI1", "SAI A > Mode"), w.get("SAI1", "SAI B > Mode"), w.get("SAI1", "Data Size"), w.get("FMC", "Late")], ["Master", "Slave", "16", "9"], "crash at {at}: {v:#}");
+        let left: Vec<&str> = v["not_done"].as_array().unwrap().iter().filter_map(|n| n["step"].as_str()).collect();
+        assert_eq!(left, ["FMC: Chip Select=NE2", "FMC: Wait=Asynchronous", "SAI1: Mode=Slave"], "crash at {at}: {v:#}");
         (w.acts - begun, w.starts)
     };
     let (all, starts) = run(usize::MAX / 2); // no crash
@@ -2470,6 +2522,12 @@ fn the_group_that_a_line_took_outlives_a_crash_and_the_save() {
     for at in 0..=all {
         assert_eq!(run(at).1, 2, "crash at {at}");
     }
+    // a line that failed in the plan before is not taken for the one with the same words
+    let (mut w, mut s) = (Fake { divider: 330, chip: chip(), ..Fake::new() }, Session::default());
+    send(&mut w, &mut s, "new STM32F429ZIT6\nFMC: Data=16 bits");
+    w.health = Some(Health::Gone);
+    let v = send(&mut w, &mut s, "FMC: Bank 1 > Chip Select=NE1\nFMC: Data=16 bits\nFMC: Data=8 bits");
+    assert!(v["not_done"].to_string().contains("FMC: Data=8 bits") && w.get("FMC", "Bank 1 > Data") == "16 bits", "{v:#}");
     // both halves had it, and a later line takes it from one of them
     let file = own.0.join("h/h.ioc").display().to_string();
     let (mut w, mut s) = (Fake { chip: chip(), ..Fake::new() }, Session::default());
@@ -3229,4 +3287,72 @@ fn of_two_buttons_with_one_name_the_right_one_is_clicked_or_none() {
     let queue = parse_plan("queue rx; size=4").unwrap().remove(0);
     assert!(matches!(r.rtos_item(1, "Queue Name", &queue), Err(Stop::Fail(why)) if why == "The Queue dialog did not open."));
     assert_eq!(r.w.pins, ["Select"]);
+}
+
+/// Plans made at random from lines with and without a group. What a line with a group puts somewhere stays there or is said
+/// to be not done, also when the project has to be opened again. A crash changes neither the project nor the answer.
+/// More of them: `PLANS=300 SEED=1000 cargo test --release random_plans`.
+#[test]
+fn random_plans_lose_nothing_and_end_the_same_after_a_crash() {
+    let own = own_folder();
+    let number = |name: &str, new: u64| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(new);
+    let fmc: &[(&str, &[&str])] = &[("Chip Select", &["NE1", "NE2", "Disable"]), ("Chip Select", &["NE1", "NE2"]), ("Data", &["8 bits", "16 bits"]), ("Data", &["16 bits"]), ("Wait", &["Asynchronous", "Disable"]), ("Lines", &["4 bits", "5 bits"]), ("Late", &["9", "7"])];
+    let sai: &[(&str, &[&str])] = &[("Mode", &["Master", "Slave", "Disable"]), ("Mode", &["Master", "Slave"]), ("Basic", &["on", "off"]), ("Basic", &["on"]), ("Data Size", &["16", "8"])];
+    let mut wrong = vec![];
+    for seed in number("SEED", 0)..number("SEED", 0) + number("PLANS", 10) {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
+        let mut dice = |n: usize| {
+            for (left, by) in [(true, 13), (false, 7), (true, 17)] {
+                x ^= if left { x << by } else { x >> by };
+            }
+            (x >> 33) as usize % n
+        };
+        let (page, settings, groups) = if seed % 3 == 2 { ("SAI1", sai, ["", "", "SAI A > ", "SAI B > "]) } else { ("FMC", fmc, ["", "", "Bank 1 > ", "Bank 2 > "]) };
+        let mut lines = |n: usize| {
+            let mut one = || {
+                let (key, vals) = settings[dice(settings.len())];
+                format!("{}{key}={}", if ["Late", "Data Size"].contains(&key) { "" } else { groups[dice(4)] }, vals[dice(vals.len())])
+            };
+            (0..n).map(|i| format!("{page}: {}{}\n", one(), if i % 3 == 1 { format!("; {}", one()) } else { String::new() })).collect::<String>()
+        };
+        let (first, second) = (format!("new STM32F429ZIT6\n{}", lines(seed as usize % 4)), lines(2 + seed as usize % 5));
+        // as it is, with a crash at an action (0: before the plan begins), or CubeMX loses track there
+        let run = |crash: Option<usize>, lost: Option<usize>| {
+            let _ = std::fs::remove_dir_all(&own.0); // what one run has learned must not reach the next one
+            std::fs::create_dir_all(&own.0).unwrap();
+            let chip = Some(Chip { ips: vec![(page.into(), "x".into())], ..Default::default() });
+            let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
+            let clean = send(&mut w, &mut s, &first)["status"] == "applied";
+            let begun = w.acts;
+            w.crash_at = crash.map(|at| begun + at).into_iter().collect();
+            w.lose_at = lost.map_or(0, |at| begun + at);
+            w.health = (crash == Some(0)).then_some(Health::Gone);
+            let plan = format!("{second}SPI1: Data Size=16\nsave {}", own.0.join("a/a.ioc").display());
+            let v = send(&mut w, &mut s, &plan);
+            let state: BTreeSet<String> = SETTINGS.iter().filter(|s| s.0 == page).map(|s| format!("{}={}", s.1, w.get(page, s.1))).collect();
+            let left: BTreeSet<String> = v["not_done"].as_array().into_iter().flatten().filter_map(|n| n["step"].as_str()).map(String::from).collect();
+            (clean, w.acts - begun, state, left, v)
+        };
+        let (clean, acts, state, left, v) = run(None, None);
+        let mut last = BTreeMap::new();
+        for (key, val) in second.lines().flat_map(|l| l.split_once(": ").unwrap().1.split("; ")).filter(|o| o.contains('>')).filter_map(|o| o.split_once('=')) {
+            last.insert(key, (format!("{key}={}", if val == "on" { "true" } else { val }), format!("{page}: {key}={val}")));
+        }
+        let mut note = |what: String, more: &Value| wrong.push(format!("seed {seed}: {what}\n{first}--\n{second}--\n{state:?}\n{left:?}\n{v:#}\n{more:#}"));
+        let gone = |state: &BTreeSet<String>, left: &BTreeSet<String>| last.values().find(|(wanted, line)| !is_off(line.rsplit_once('=').unwrap().1) && !state.contains(wanted) && !left.contains(line)).cloned();
+        if let Some((line, _)) = gone(&state, &left) {
+            note(format!("{line} is lost"), &Value::Null);
+        }
+        let (_, _, state2, left2, v2) = run(None, Some(1 + dice(acts)));
+        if let Some((line, _)) = gone(&state2, &left2) {
+            note(format!("{line} is lost when the project is opened again: {state2:?} {left2:?}"), &v2);
+        }
+        for crash in [0, 1 + dice(acts), 1 + dice(acts)] {
+            let (_, _, state2, left2, v2) = run(Some(crash), None);
+            if clean && (&state2, &left2) != (&state, &left) {
+                note(format!("other after a crash at {crash}: {state2:?} {left2:?}"), &v2);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.iter().take(6).cloned().collect::<Vec<_>>().join("\n=====\n"));
 }

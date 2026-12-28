@@ -182,8 +182,13 @@ impl Names {
     /// The lists and boxes of the Mode pane with this name; `Group 4 > Sampling` is the one in that group.
     fn fields(&self, key: &str) -> Vec<&Field> {
         let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
-        let inside = |f: &&Field| above.split('>').map(norm).filter(|a| !a.is_empty()).all(|a| f.under.iter().any(|u| norm(u) == a));
-        self.fields.iter().filter(inside).filter(|f| norm(&f.label) == norm(name)).collect()
+        self.inside(above).filter(|f| norm(&f.label) == norm(name)).collect()
+    }
+
+    /// Those below all of these headings.
+    fn inside(&self, above: &str) -> impl Iterator<Item = &Field> {
+        let above: Vec<String> = above.split('>').map(norm).filter(|a| !a.is_empty()).collect();
+        self.fields.iter().filter(move |f| above.iter().all(|a| f.under.iter().any(|u| norm(u) == *a)))
     }
 
     /// Has the Mode pane something with just this name?
@@ -360,18 +365,16 @@ fn meant<'a>(choices: &[&'a (String, String)], wanted: &str) -> Option<BTreeSet<
 
 /// Something of the Mode pane. None when it has nothing with this name.
 fn of_mode(ioc: &Ioc, names: &Names, ip: &str, key: &str, val: &str) -> Option<Verdict> {
-    let k = norm(key);
+    let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
+    let k = norm(name);
     let find = |test: &dyn Fn(&str) -> bool| -> Vec<Vec<&(String, String)>> {
-        let all: Vec<_> = names.fields.iter().filter(|f| test(&f.label)).map(|f| f.choices.iter().collect()).collect();
+        let all: Vec<_> = names.inside(above).filter(|f| test(&f.label)).map(|f| f.choices.iter().collect()).collect();
         // a tick box can show the name of its only choice
-        if all.is_empty() && (is_on(val) || is_off(val)) { names.fields.iter().map(|f| f.choices.iter().filter(|(l, _)| test(l)).collect()).filter(|c: &Vec<_>| !c.is_empty()).collect() } else { all }
+        if all.is_empty() && (is_on(val) || is_off(val)) { names.inside(above).map(|f| f.choices.iter().filter(|(l, _)| test(l)).collect()).filter(|c: &Vec<_>| !c.is_empty()).collect() } else { all }
     };
-    let mut fields: Vec<Vec<&(String, String)>> = names.fields(key).iter().map(|f| f.choices.iter().collect()).collect();
-    if fields.is_empty() && !key.contains('>') {
-        fields = find(&|t| norm(t) == k);
-        if fields.is_empty() {
-            fields = find(&|t| norm(t).starts_with(&k) && whole_numbers(t, key));
-        }
+    let mut fields = find(&|t| norm(t) == k);
+    if fields.is_empty() && above.is_empty() {
+        fields = find(&|t| norm(t).starts_with(&k) && whole_numbers(t, key));
     }
     if fields.is_empty() {
         return None;
@@ -814,7 +817,8 @@ pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
     let same = |a: &Step, b: &Step| a.kind == b.kind && norm(&about(a)) == norm(&about(b)) && !(a.kind == "set" && names.apart(a, b));
     for s in steps.iter().filter(|s| ["new", "pin", "set", "irq", "dma", "task", "queue", "clock", "toolchain"].contains(&s.kind.as_str())) {
         let gpio = s.func().is_empty() || ["gpio", "input", "output", "analog", "exti"].iter().any(|f| norm(s.func()).starts_with(f));
-        let own = |(k, v): &(String, String)| Step {
+        let own = |(i, (k, v)): (usize, &(String, String))| Step {
+            id: s.id + i as u64,
             line: if s.kind == "set" { format!("{}: {k}={v}", s.target) } else { format!("pin {}; {k}={v}", s.name()) },
             target: if s.kind == "set" { s.target.clone() } else { s.name().into() },
             opts: vec![(k.clone(), v.clone())],
@@ -822,9 +826,9 @@ pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
             ..s.clone()
         };
         let mut lines: Vec<Step> = match s.kind.as_str() {
-            "set" => s.opts.iter().map(own).collect(),
+            "set" => s.opts.iter().enumerate().map(own).collect(),
             // the pin of a peripheral has the context of the peripheral
-            "pin" => s.opts.iter().filter(|(k, _)| gpio || norm(k) != "context").map(own).collect(),
+            "pin" => s.opts.iter().enumerate().filter(|(_, (k, _))| gpio || norm(k) != "context").map(own).collect(),
             _ => vec![s.clone()],
         };
         if s.kind == "pin" && !s.func().is_empty() {

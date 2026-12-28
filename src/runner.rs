@@ -145,6 +145,8 @@ pub struct Runner<'a, W: World> {
     round: Round,
     defer_mode: bool,
     fit: Fit, // of the control that mode_control found last
+    at: u64, // the number of the setting at work
+    all_done: bool, // the lines had their turn, and the saved file is compared with them
     named: Option<(String, &'static str)>, // `Group > Name` of a setting that has a twin, and why that one
     main: Win,
     nvic: String,
@@ -192,6 +194,8 @@ impl<'a, W: World> Runner<'a, W> {
             round: Round::First,
             defer_mode: false,
             fit: Fit::Sure,
+            at: 0,
+            all_done: false,
             named: None,
             main: Win::default(),
             nvic: String::new(),
@@ -1043,7 +1047,12 @@ impl<'a, W: World> Runner<'a, W> {
                 "irq" => self.op_irq(step),
                 "clock" => self.op_clock(step),
                 "toolchain" => self.todo(&format!("toolchain {}", step.target), Some(step), &mut |r| r.set_toolchain(&step.target)),
-                "save" => self.op_save(step),
+                "save" => {
+                    self.all_done = true;
+                    let end = self.op_save(step);
+                    self.all_done = false;
+                    end
+                }
                 // the AI has to send these lines again anyway, and after a failed save it could be another project
                 "generate" | "build" if self.still_bad().iter().any(|r| r.step != "generate") => {
                     self.receipts.push(Receipt { step: step.kind.clone(), status: "skipped", message: String::new() });
@@ -1082,32 +1091,36 @@ impl<'a, W: World> Runner<'a, W> {
         // channel only, and with all of them on it is clear that the line does not say which
         let st = self.names_of(&target)?;
         let is_value = |k: &str| bare(k) == k && st.as_ref().is_some_and(|n| !n.has_field(k) && n.has_param(k.rsplit('>').next().unwrap_or(k)));
-        step.opts.sort_by_key(|(k, _)| (norm(k) != "context", is_value(k)));
+        let mut opts: Vec<(u64, &(String, String))> = (step.id..).zip(&step.opts).collect();
+        opts.sort_by_key(|(_, (k, _))| (norm(k) != "context", is_value(k)));
         let mut modes = self.round == Round::First;
-        for (idx, (key, val)) in step.opts.iter().enumerate() {
+        for (idx, (n, (key, val))) in opts.iter().enumerate() {
             if modes && is_value(key) {
                 modes = false;
                 self.modes_again(&target)?;
-            }
-            let line = format!("{target}: {key}={val}");
-            let unclear = |r: &&Receipt| r.status == BAD && r.message.contains(UNCLEAR);
-            if self.receipts.iter().filter(unclear).any(|r| r.step == line) {
-                continue; // said already, before the project was opened again
             }
             // which group the lines after an unclear one mean is not clear either
             let no_group = match st.as_ref().map_or(0, |n| n.groups(bare(key))) {
                 0 => !bare(key).contains('>'),
                 groups => groups > 1,
             };
-            if no_group && self.receipts.iter().filter(unclear).any(|r| r.step.split_once(": ").is_some_and(|(page, _)| norm(page) == norm(&target))) {
-                let message = format!("Not tried: another line for {target} {UNCLEAR}, so it is not clear where this one belongs.");
-                self.receipts.push(Receipt { step: line, status: BAD, message });
-                continue;
+            let unclear = |r: &Receipt| r.status == BAD && r.message.contains(UNCLEAR) && r.step.split_once(": ").is_some_and(|(page, _)| norm(page) == norm(&target));
+            let why = match self.s.judged.get(n) {
+                Some(why) if !why.is_empty() || self.round == Round::First => why.clone(),
+                _ if no_group && self.receipts.iter().any(unclear) => format!("Not tried: another line for {target} {UNCLEAR}, so it is not clear where this one belongs."),
+                _ => String::new(),
+            };
+            self.s.judged.insert(*n, why.clone());
+            if !why.is_empty() {
+                if *n >= self.s.first {
+                    self.receipts.push(Receipt { step: format!("{target}: {key}={val}"), status: BAD, message: why });
+                }
+                continue; // that of an earlier plan was in the answer to that plan
             }
             let rule = step.learned.iter().find(|l| l.key == *key && l.val == *val).cloned();
-            let more_modes = modes && !is_value(key) && step.opts[idx + 1..].iter().any(|(k, _)| !is_value(k));
+            let more_modes = modes && !is_value(key) && opts[idx + 1..].iter().any(|(_, (k, _))| !is_value(k));
             self.defer_mode = more_modes;
-            let res = self.one_line(&target, key, val, if rule.is_some() { " (learned)" } else { "" });
+            let res = self.one_line(*n, &target, key, val, if rule.is_some() { " (learned)" } else { "" });
             self.defer_mode = false;
             res?;
             if let Some(l) = rule
@@ -1117,8 +1130,11 @@ impl<'a, W: World> Runner<'a, W> {
                 if (&l.was_key, &l.was_val) != (key, val) {
                     self.receipts.pop();
                     self.s.failed.pop();
-                    self.one_line(&target, &l.was_key, &l.was_val, "")?;
+                    self.one_line(*n, &target, &l.was_key, &l.was_val, "")?;
                 }
+            }
+            if let Some(r) = self.receipts.last().filter(|r| r.status == BAD && r.message.contains(UNCLEAR)) {
+                self.s.judged.insert(*n, r.message.clone());
             }
         }
         if modes && step.opts.len() > 1 {
@@ -1137,19 +1153,17 @@ impl<'a, W: World> Runner<'a, W> {
         done.map(|_| ())
     }
 
-    fn one_line(&mut self, target: &str, key: &str, val: &str, note: &str) -> R {
-        let redo = Step { id: self.s.id(), kind: "set".into(), line: format!("{target}: {key}={val}"), target: target.into(), opts: vec![(key.into(), val.into())], rank: 3.0, learned: vec![] };
+    fn one_line(&mut self, n: u64, target: &str, key: &str, val: &str, note: &str) -> R {
+        let redo = Step { id: n, kind: "set".into(), line: format!("{target}: {key}={val}"), target: target.into(), opts: vec![(key.into(), val.into())], rank: 3.0, learned: vec![] };
         self.named = None;
         let done = self.todo(&format!("{}{note}", redo.line), Some(&redo), &mut |r| {
             r.open_page(target)?;
+            r.at = n;
             let named = r.named.as_ref().map(|(name, _)| name.clone()); // it keeps to the group that it took
             r.one_setting(named.as_deref().unwrap_or(key), val)
         });
         let Some((name, why)) = self.named.take() else { return done };
-        for f in self.s.failed.iter_mut().filter(|f| f.redo.id == redo.id) {
-            f.redo.opts[0].0 = name.clone();
-        }
-        self.name_group(target, key, val, &name);
+        self.name_group(n, &name);
         if !why.is_empty() && self.receipts.last().is_some_and(|r| r.status != BAD) {
             let step = format!("{target}: the name is there more than once, so the {why}: {}. For another one write 'Group > Name=...'", q(name.rsplit_once(" > ").map_or("", |(group, _)| group)));
             if !self.receipts.iter().any(|r| r.step == step) {
@@ -1161,24 +1175,24 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// A line without its group has found one. From now on the plan names it, so that the retry, the second pass, the start
     /// after a crash and the check of the saved file all mean the same one.
-    fn name_group(&mut self, target: &str, key: &str, val: &str, name: &str) {
-        let Some(step) = self.s.all.iter_mut().find(|s| s.kind == "set" && norm(&s.target) == norm(target) && s.opts.iter().any(|(k, v)| (k.as_str(), v.as_str()) == (key, val))) else { return };
-        if let Some((k, _)) = step.opts.iter_mut().find(|(k, v)| (k.as_str(), v.as_str()) == (key, val)) {
-            *k = name.into();
-        }
-        let step = step.clone();
-        for s in self.s.rest.iter_mut().flat_map(|(steps, _)| steps).chain(&mut self.steps).filter(|s| s.id == step.id) {
-            s.opts = step.opts.clone();
+    fn name_group(&mut self, n: u64, name: &str) {
+        let s = &mut self.s;
+        let plans = s.all.iter_mut().chain(&mut s.seen).chain(s.rest.iter_mut().flat_map(|(steps, _)| steps)).chain(&mut self.steps);
+        for step in plans.chain(s.failed.iter_mut().map(|f| &mut f.redo)).filter(|s| s.kind == "set" && s.id <= n) {
+            if let Some((key, _)) = step.opts.get_mut((n - step.id) as usize) {
+                *key = name.into();
+            }
         }
     }
 
-    /// Does another line of this plan name this control and put something there? In a retry the later lines count too.
-    fn claimed(&self, page: &str, e: &El, key: &str, val: &str) -> bool {
-        let mine = self.s.all.iter().filter(|s| s.kind == "set" && s.id >= self.s.first && norm(&s.target) == norm(page)).flat_map(|s| &s.opts);
-        mine.take_while(|(k, v)| self.round != Round::First || (bare(k), v.as_str()) != (key, val)).any(|(k, v)| {
-            let Some((above, name)) = bare(k).rsplit_once('>') else { return false };
-            !is_off(v) && norm(name) == norm(label(e)) && below(e, above)
-        })
+    /// Does another line of this plan name this control and put something there? In a retry and in the check of the saved
+    /// file the later lines count too.
+    fn claimed(&self, page: &str, e: &El) -> bool {
+        let mine = self.s.all.iter().filter(|s| s.kind == "set" && s.id >= self.s.first && norm(&s.target) == norm(page)).flat_map(|s| (s.id..).zip(&s.opts));
+        let others = mine.filter(|(n, _)| if self.round == Round::First && !self.all_done { *n < self.at } else { *n != self.at });
+        // a box can have the name of the value: 'I2S/PCM Protocol=Basic' is the box 'Basic'
+        let here = |(k, v): &(String, String)| bare(k).rsplit_once('>').is_some_and(|(above, name)| [name, v].iter().any(|t| norm(t) == norm(label(e))) && below(e, above));
+        others.filter(|(_, o)| here(o)).last().is_some_and(|(_, (_, v))| !is_off(v))
     }
 
     fn one_setting(&mut self, key: &str, val: &str) -> R<Status> {
@@ -1377,6 +1391,9 @@ impl<'a, W: World> Runner<'a, W> {
     fn set_found(&mut self, e: El, key: &str, val: &str) -> R<Status> {
         // CubeMX does not even show some settings of a bank that is off, so the one on the screen can have a twin as well
         let twin = self.names()?.is_some_and(|n| n.groups(bare(key)) > 1);
+        if (twin || self.fit == Fit::No) && !e.is("enabled") && !is_off(val) {
+            return self.greyed(&in_group(&e.col_header, key)); // an old value there is no answer
+        }
         let why = match self.fit {
             Fit::Only | Fit::All => "",
             Fit::Sure if twin => "",
@@ -1385,9 +1402,12 @@ impl<'a, W: World> Runner<'a, W> {
             Fit::Sure | Fit::No => return self.set_mode(e, key, val),
         };
         if !e.col_header.is_empty() {
+            if !has_list(&e) && !self.names()?.is_some_and(|n| n.is_choice(key, val)) {
+                tick(key, val)?;
+            }
             let (page, name) = (self.page()?, in_group(&e.col_header, key));
             // a value that another line has put there: this one means another group, or it would not be in the plan
-            if (self.fit == Fit::There || !holds(&e, val)) && self.claimed(&page, &e, key, val) {
+            if self.fit != Fit::All && self.claimed(&page, &e) {
                 return fail(format!("{} {UNCLEAR}, and this plan names {} already. For another one write 'Group > Name=...'.", q(key), q(&name)));
             }
             self.named = Some((name, why));
@@ -2176,7 +2196,8 @@ impl<'a, W: World> Runner<'a, W> {
     fn op_gpdma(&mut self, step: &Step) -> R {
         let (req, context) = (step.target.clone(), step.opt("context").map(String::from));
         if let Some(c) = &context {
-            self.one_line("GPDMA1", "Context", c, "")?;
+            let n = self.s.id();
+            self.one_line(n, "GPDMA1", "Context", c, "")?;
         }
         let mut n = 0;
         self.todo(&format!("dma {req}"), Some(step), &mut |r| {
@@ -3518,7 +3539,7 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// All lines are done again. Only a project of the wrong kind stays one.
     fn forget_failed(&mut self) {
-        self.receipts.retain(|r| r.status != BAD || r.message.contains(MADE) || r.message.contains(UNCLEAR));
+        self.receipts.retain(|r| r.status != BAD || r.message.contains(MADE));
     }
 
     /// What failed and did not work later on.
@@ -3542,8 +3563,10 @@ impl<'a, W: World> Runner<'a, W> {
         let known = |s: &Step| failed.iter().any(|f| f.strip_prefix(&check::about(s).to_lowercase()).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
         let single = |steps: &[Step]| -> R<Vec<Step>> { Ok(check::by_chip(Some(&*self.w), &Ioc::read(Path::new(&target))?, |_, names| check::single(steps, names))) };
         let mut latest = single(&self.s.all)?; // also what an earlier command did of this plan
-        let earlier: Vec<Step> = single(&self.s.seen)?.into_iter().filter(|s| !latest.iter().any(|l| l.kind == s.kind && norm(&check::about(l)) == norm(&check::about(s)))).collect();
-        latest.retain(|s| !known(s));
+        let mut earlier: Vec<Step> = single(&self.s.seen)?.into_iter().filter(|s| !latest.iter().any(|l| l.kind == s.kind && norm(&check::about(l)) == norm(&check::about(s)))).collect();
+        let refused = |r: &Self, s: &Step| r.s.judged.get(&s.id).is_some_and(|why| !why.is_empty());
+        latest.retain(|s| !known(s) && !refused(self, s));
+        earlier.retain(|s| !refused(self, s));
         let judge = |r: &Self, among: &[Step]| -> R<Vec<(Step, Verdict)>> {
             let ioc = Ioc::read(Path::new(&target))?;
             Ok(check::by_chip(Some(&*r.w), &ioc, |irqs, names| check::compare(&ioc, among, irqs, names)))
@@ -3555,12 +3578,17 @@ impl<'a, W: World> Runner<'a, W> {
         let reset = self.read_again(open.into_iter().map(|(s, _)| s))?;
         if reset || !missing.is_empty() {
             // a click can be lost although the screen shows it; the file has the last word
-            // these were done once, so an unclear line does not hold them back
-            let (unclear, others): (Vec<Receipt>, Vec<Receipt>) = std::mem::take(&mut self.receipts).into_iter().partition(|r| r.status == BAD && r.message.contains(UNCLEAR));
-            self.receipts = others;
-            let done = missing.iter().try_for_each(|(s, _)| self.mend(s));
-            self.receipts.extend(unclear);
-            done?;
+            for (s, _) in &missing {
+                if s.kind == "irq" {
+                    // the box is ticked on screen, so tick it afresh
+                    let context = s.opts.iter().filter(|(k, _)| norm(k) == "context").cloned().collect();
+                    self.op_irq(&Step { target: format!("{}=off", s.name()), opts: context, ..s.clone() })?;
+                }
+                if let Err(stop) = self.op(s) {
+                    let Stop::Fail(message) = stop else { return Err(stop) };
+                    self.receipts.push(Receipt { step: s.line.clone(), status: BAD, message }); // the save itself is done
+                }
+            }
             let good: Vec<String> = self.receipts.iter().filter(|r| r.status != BAD).map(|r| r.step.clone()).collect();
             self.receipts.retain(|r| r.status != BAD || !good.contains(&r.step) || r.message.contains(UNCLEAR));
             self.s.failed.retain(|f| !good.contains(&f.step));
@@ -3594,20 +3622,6 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(())
     }
 
-    /// A line that is done on the screen and not in the saved file.
-    fn mend(&mut self, s: &Step) -> R {
-        if s.kind == "irq" {
-            // the box is ticked on screen, so tick it afresh
-            let context = s.opts.iter().filter(|(k, _)| norm(k) == "context").cloned().collect();
-            self.op_irq(&Step { target: format!("{}=off", s.name()), opts: context, ..s.clone() })?;
-        }
-        if let Err(stop) = self.op(s) {
-            let Stop::Fail(message) = stop else { return Err(stop) };
-            self.receipts.push(Receipt { step: s.line.clone(), status: BAD, message }); // the save itself is done
-        }
-        Ok(())
-    }
-
     /// The file leaves a default out, and a later line can bring one back: a new transfer mode of the DMA2D resets the
     /// colours. So what the file does not tell is read on the screen, now that all is set. True when one had to be set anew.
     fn read_again(&mut self, open: impl Iterator<Item = Step>) -> R<bool> {
@@ -3618,6 +3632,7 @@ impl<'a, W: World> Runner<'a, W> {
                 continue; // without ST's files that would be the whole plan again
             }
             self.sign(&s.line, 15);
+            self.at = s.id;
             match self.open_page(&s.target).and_then(|_| self.one_setting(key, val)) {
                 Ok(DONE) => {
                     reset = true;
@@ -4011,11 +4026,9 @@ impl<'a, W: World> Runner<'a, W> {
         };
         let mut steps: Vec<Step> = steps.into_iter().filter(|s| s.kind != "practice").collect();
         self.target = steps.iter().find(|s| s.kind == "save").map_or(String::new(), |s| full(&s.target));
+        let before = (self.s.rest.clone(), self.s.all.clone(), self.s.first);
         self.s.first = self.s.ids + 1;
-        for s in &mut steps {
-            s.id = self.s.id();
-        }
-        let before = (self.s.rest.clone(), self.s.all.clone());
+        self.number(&mut steps);
         self.keep_plan(&steps); // before the first look: CubeMX may hang right now
         if self.other_project()? {
             // the user has opened it: nothing that is remembered holds for it
@@ -4034,7 +4047,7 @@ impl<'a, W: World> Runner<'a, W> {
             // sent once more all the same: the AI may know better than ST's files
             if !lines.iter().all(|l| self.s.refused.contains(l)) {
                 (self.s.refused, self.refused, self.receipts) = (lines, true, wrong);
-                (self.s.rest, self.s.all) = before;
+                (self.s.rest, self.s.all, self.s.first) = before;
                 return Ok(false);
             }
             let modes: Vec<String> = steps.iter().filter(|s| s.kind == "set").map(|s| s.name().to_uppercase()).collect();
@@ -4059,13 +4072,19 @@ impl<'a, W: World> Runner<'a, W> {
             f.old = true; // the AI decides about those; a second try belongs to its own plan
         }
         let mut steps = learn::apply(steps, &chip, &learn::rules());
-        for s in &mut steps {
-            s.id = self.s.id(); // a line that a rule has split is two steps
-        }
+        self.number(&mut steps); // a line that a rule has split is two steps
         self.keep_plan(&steps);
         (self.s.reopened, self.s.restarts) = (false, 0);
         self.s.answers.clear();
         Ok(true)
+    }
+
+    /// A number for every line, and one for each of its settings.
+    fn number(&mut self, steps: &mut [Step]) {
+        for s in steps {
+            s.id = self.s.id();
+            self.s.ids += s.opts.len() as u64;
+        }
     }
 
     fn keep_plan(&mut self, steps: &[Step]) {
@@ -4461,8 +4480,8 @@ fn one_of(rows: &[El], key: &str, val: &str, hits: Vec<usize>) -> R<Option<(usiz
         ([], ..) => return Ok(None),
         ([i], ..) => (*i, Fit::Sure),
         (_, [i], _) => (*i, Fit::Only),
-        (_, [i, ..], _) if free.iter().all(|i| holds(&rows[*i], val)) => (*i, Fit::All),
         (_, [i, ..], _) if on.is_empty() => (*free.iter().find(|i| !holds(&rows[**i], val)).unwrap_or(i), Fit::No),
+        (_, [i, ..], _) if free.iter().all(|i| holds(&rows[*i], val)) => (*i, Fit::All),
         (.., Some(i)) => (*i, Fit::There),
         (_, [i, ..], _) if used.is_empty() => (*i, Fit::Guess),
         _ => return unclear(rows, key, free),

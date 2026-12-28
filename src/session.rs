@@ -9,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     hash::{Hash, Hasher},
     path::Path,
@@ -84,10 +84,13 @@ pub struct Session {
     pub ours: bool,
     /// What `run continue` still has to do, and where the plan saves.
     pub rest: Option<(Vec<Step>, String)>,
-    /// Every line of the plan at work, and those of earlier plans since the last save. The lines of the plan at work have
-    /// a number from `first` on.
+    /// Every line of the plan at work, and those of earlier plans since the last save. Each setting of a line has a number:
+    /// that of the line and its place in it. The plan at work has those from `first` on.
     pub all: Vec<Step>,
     pub first: u64,
+    /// The settings that had their turn, by number: why it was refused as unclear, or nothing. When the lines are done again
+    /// after a crash, each of them has the same answer.
+    pub judged: BTreeMap<u64, String>,
     pub seen: Vec<Step>,
     /// Peripherals set in the open project.
     pub pages: Vec<String>,
