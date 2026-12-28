@@ -148,6 +148,17 @@ struct Fake {
     keep_old_on_new: bool,
     /// When true, Pinout view shows TrustZone context radio button.
     tz_on: bool,
+    /// Shared-leg pin popup simulation: (title, canvas_x, width, items) for each side-by-side list.
+    popup_lists: Vec<(String, i32, i32, Vec<String>)>,
+    /// Screen (left, top) of the whole popup group when open (left < area[0] simulates left-flip clipping).
+    popup_pos: (i32, i32),
+    popup_open: bool,
+    /// Pin marked green after clicking its GPIO_Output row (name of list clicked).
+    taken_pin: Option<String>,
+    /// Number of mouse-wheel scrolls sent.
+    scrolls: usize,
+    /// Optional override for Configuration/Mode pane width (default 640).
+    pane_width: i32,
 }
 
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
@@ -327,12 +338,21 @@ impl Fake {
         out.push(El { items, ..el("combo box", "FindPeripheralComboBox", &self.search, [34, 180, 360, 20]) });
         let hits = PAGES.iter().filter(|p| self.focus == "search" && !self.search.is_empty() && p.starts_with(&self.search));
         out.extend(hits.enumerate().map(|(i, p)| El { row: i as i32, ..el("list item", p, "", [34, 200 + 20 * i as i32, 150, 20]) }));
-        out.push(el("label", &format!("{} Mode and Configuration", self.page), "", [400, 180, 640, 20]));
-        out.push(el("label", "Mode", "", [400, 200, 640, 20]));
-        out.push(el("label", "Configuration", "", [400, self.divider, 640, 20]));
+        let pw = if self.pane_width > 0 { self.pane_width } else { 640 };
+        out.push(el("label", &format!("{} Mode and Configuration", self.page), "", [400, 180, pw, 20]));
+        out.push(el("label", "Mode", "", [400, 200, pw, 20]));
+        out.push(el("label", "Configuration", "", [400, self.divider, pw, 20]));
         if self.chip_rect.is_some() {
             out.push(el("toggle button", "Pinout view", "", [1387, 183, 129, 28]));
-            out.push(el("push button", "Best fit", "", [1209, 1013, 64, 40]));
+            out.push(el("push button", "Best fit", "", [(400 + pw + 84).max(800), 1013, 64, 40]));
+        }
+        if self.popup_open {
+            for (title, cx, cw, items) in &self.popup_lists {
+                out.push(el("label", title, "", [*cx + *cw / 2, -8376, 25, 18]));
+                for (i, item) in items.iter().enumerate() {
+                    out.push(el("list item", item, "", [*cx, -8358 + 18 * i as i32, *cw, 18]));
+                }
+            }
         }
         if self.tz_on {
             out.push(el("radio button", "PA5 [Cortex-M33 non secure]", "", [20, 220, 140, 20]));
@@ -408,6 +428,38 @@ impl Fake {
             self.crossed = None;
             self.dialogs.extend([("Parameter Error", "The old value is wrong", &["OK"][..]); 2]);
             return;
+        }
+        if !self.popup_lists.is_empty() {
+            let pw = if self.pane_width > 0 { self.pane_width } else { 640 };
+            let area0 = (400 + pw + 10).max((400 + pw + 84).max(800) - 74);
+            if self.popup_open {
+                let first_x = self.popup_lists.iter().map(|l| l.1).min().unwrap_or(0);
+                // Check if click landed inside a visible list's GPIO_Output row
+                for (title, cx, cw, items) in &self.popup_lists {
+                    let sx = self.popup_pos.0 + 2 + (*cx - first_x);
+                    let sy = self.popup_pos.1 + 20;
+                    if x >= sx.max(area0) && x < sx + *cw && y >= sy && y < sy + 18 * items.len() as i32 {
+                        let idx = ((y - sy) / 18) as usize;
+                        if items.get(idx).is_some_and(|s| s == "GPIO_Output") {
+                            self.taken_pin = Some(title.clone());
+                        }
+                        self.popup_open = false;
+                        return;
+                    }
+                }
+                if x < area0 + 60 && y < 260 {
+                    self.popup_open = false;
+                    return;
+                }
+                return;
+            }
+            if let Some([l, t, r, b]) = self.chip_rect
+                && (l..r).contains(&x)
+                && (t..b).contains(&y)
+            {
+                self.popup_open = true;
+                return;
+            }
         }
         let all: Vec<El> = self.elements().into_iter().filter(|e| inside(e, x, y)).collect();
         let (list, was) = (std::mem::take(&mut self.list), std::mem::take(&mut self.focus));
@@ -629,8 +681,23 @@ impl World for Fake {
         }
         match act {
             Act::Click { x, y, .. } => self.click(*x, *y),
-            Act::Drag { y2, .. } => self.divider = *y2,
-            Act::Scroll { .. } | Act::Show { tree: false, .. } => {}
+            Act::Drag { x, x2, y2, .. } => {
+                if *x2 < *x {
+                    self.pane_width = (*x2 - 400).max(300);
+                    // Narrowing the pane moves the chip left so the popup fits unclipped to the right
+                    self.popup_pos.0 = 1180;
+                    self.chip_rect = Some([1165, 533, 1399, 700]);
+                } else {
+                    self.divider = *y2;
+                }
+            }
+            Act::Scroll { .. } => {
+                self.scrolls += 1;
+                if let Some([l, t, r, b]) = self.chip_rect {
+                    self.chip_rect = Some([l + 20, t + 15, r - 20, b - 15]);
+                }
+            }
+            Act::Show { tree: false, .. } => {}
             Act::Show { rect, .. } => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
             Act::Unfold { .. } => self.groups_open = true,
             Act::Refresh(on) => self.no_refresh = !on,
@@ -676,12 +743,63 @@ impl World for Fake {
             }
         }
         if let Some([l, t, r, b]) = self.chip_rect {
+            let pin_c = if self.taken_pin.is_some() { [0, 204, 68] } else { PIN_COLOURS[0] };
             for y in t.max(0)..b.min(1080) {
                 for x in l.max(0)..r.min(1920) {
-                    if y == t || y == b - 1 || x == l || x == r - 1 {
+                    if self.taken_pin.is_some() || y == t || y == b - 1 || x == l || x == r - 1 {
                         let at = ((y * 1920 + x) * 3) as usize;
-                        rgb[at..at + 3].copy_from_slice(&PIN_COLOURS[0]);
+                        rgb[at..at + 3].copy_from_slice(&pin_c);
                     }
+                }
+            }
+        }
+        if self.popup_open && !self.popup_lists.is_empty() {
+            let pw = if self.pane_width > 0 { self.pane_width } else { 640 };
+            let area0 = (400 + pw + 10).max((400 + pw + 84).max(800) - 74);
+            let first_x = self.popup_lists.iter().map(|l| l.1).min().unwrap_or(0);
+            let last_r = self.popup_lists.iter().map(|l| l.1 + l.2).max().unwrap_or(0);
+            let total_w = last_r - first_x + 4;
+            let (px, py) = self.popup_pos;
+            let mut put = |x: i32, y: i32, c: [u8; 3]| {
+                if (area0..1920).contains(&x) && (217..1009).contains(&y) {
+                    let at = ((y * 1920 + x) * 3) as usize;
+                    rgb[at..at + 3].copy_from_slice(&c);
+                }
+            };
+            // Top border (2px) and title bar (18px) across the whole multi-list popup
+            for x in px..px + total_w {
+                for y in py..py + 2 {
+                    put(x, y, [79, 82, 81]);
+                }
+                for y in py + 2..py + 20 {
+                    put(x, y, [238, 238, 238]);
+                }
+            }
+            for (_, cx, cw, items) in &self.popup_lists {
+                let lx = px + 2 + (*cx - first_x);
+                let h = 18 * items.len() as i32;
+                // Side borders and white interior + dark text strokes inside each row + dark bottom border
+                for y in py + 20..py + 20 + h {
+                    put(lx - 2, y, [79, 82, 81]);
+                    put(lx - 1, y, [79, 82, 81]);
+                    put(lx + *cw, y, [79, 82, 81]);
+                    put(lx + *cw + 1, y, [79, 82, 81]);
+                    for x in lx..lx + *cw {
+                        put(x, y, [255, 255, 255]);
+                    }
+                }
+                // Paint dark text glyphs (starting at lx + 16, leaving white margin at lx..lx+15 and row top padding)
+                for row in 0..items.len() as i32 {
+                    let ry = py + 20 + 18 * row;
+                    for dy in 5..14 {
+                        for dx in (16..(*cw - 6)).step_by(3) {
+                            put(lx + dx, ry + dy, [51, 51, 51]);
+                        }
+                    }
+                }
+                for x in lx - 2..lx + *cw + 2 {
+                    put(x, py + 20 + h, [79, 82, 81]);
+                    put(x, py + 20 + h + 1, [79, 82, 81]);
                 }
             }
         }
@@ -1249,7 +1367,7 @@ fn balls_and_the_legs_of_small_chips_are_found_too() {
 fn a_list_is_found_by_what_is_new_in_the_picture() {
     let paint = |from: i32, to: i32| Picture { ox: 0, oy: 0, w: 200, h: 50, rgb: (0..50).flat_map(|y| (0..200).flat_map(move |x| if y >= 20 && (from..to).contains(&x) { [200, 210, 220] } else { [255, 255, 255] })).collect() };
     let (before, now) = (paint(0, 0), paint(30, 130));
-    assert_eq!(new_row(&before, &now, [10, 5, 200, 50], 96), Some((30, 20)));
+    assert_eq!(new_row(&before, &now, [10, 5, 200, 50], 96), Some((30, 130, 20)));
     assert_eq!(new_row(&before, &paint(30, 60), [10, 5, 200, 50], 96), None);
 }
 
@@ -2346,4 +2464,76 @@ fn qfn_chip_box_finds_blended_pins_and_ignores_outside_labels() {
     for pkg in ["LQFP144", "TFBGA240", "SO8N", "WLCSP64"] {
         assert!(!is_qfn(pkg), "{pkg}");
     }
+}
+
+/// Reproduces e918 on STM32G031J6M6 (SO8N): leg 1 opens 4 lists side by side (PC14, PB7, PB8, PB9). When the middle
+/// pane is wide, CubeMX flips the 4 lists left so PC14 and the left edge of PB7 are clipped behind area[0].
+/// pin_menu must anchor from the visible right edge, measure view from the real bottom border without scrolling the
+/// canvas, and click PB7's GPIO_Output row.
+#[test]
+fn shared_leg_left_clipped_pin_menu_hits_pb7_without_zooming() {
+    let chip = Chip {
+        part: "STM32G031J6Mx".into(),
+        package: "SO8N".into(),
+        pins: vec![
+            ("PC14-OSC32_IN (PC14)".into(), "1".into(), vec!["Reset_State".into(), "GPIO_Output".into()]),
+            ("PB7".into(), "1".into(), vec!["Reset_State".into(), "ADC1_IN11".into(), "I2C1_SDA".into(), "LPTIM1_IN2".into(), "SPI2_MOSI".into(), "SYS_PVD_IN".into(), "TIM17_CH1N".into(), "USART1_RX".into(), "GPIO_Input".into(), "GPIO_Output".into(), "GPIO_Analog".into(), "EVENTOUT".into(), "GPIO_EXTI7".into()]),
+            ("PB8".into(), "1".into(), vec!["Reset_State".into(), "GPIO_Output".into()]),
+            ("PB9".into(), "1".into(), vec!["Reset_State".into(), "GPIO_Output".into()]),
+        ],
+        ..Default::default()
+    };
+    let popup_lists = vec![
+        ("PC14-OSC32_IN (PC14)".into(), 1260, 114, vec!["Reset_State".into(), "RCC_OSC32_IN".into(), "GPIO_Input".into(), "GPIO_Output".into(), "GPIO_Analog".into(), "GPIO_EXTI14".into(), "EVENTOUT".into(), "TIM1_BK2".into()]),
+        ("PB7".into(), 1462, 99, vec!["Reset_State".into(), "ADC1_IN11".into(), "I2C1_SDA".into(), "LPTIM1_IN2".into(), "SPI2_MOSI".into(), "SYS_PVD_IN".into(), "TIM17_CH1N".into(), "USART1_RX".into(), "GPIO_Input".into(), "GPIO_Output".into(), "GPIO_Analog".into(), "EVENTOUT".into(), "GPIO_EXTI7".into()]),
+        ("PB8".into(), 1565, 98, vec!["Reset_State".into(); 9]),
+        ("PB9".into(), 1667, 98, vec!["Reset_State".into(); 10]),
+    ];
+    // Case 1: Popup flipped left (x = 902..1411), clipped at area[0] = 1134; PB7 is partially visible [1134..1205].
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32G031J6Mx".into(),
+        chip: Some(chip.clone()),
+        chip_rect: Some([1395, 533, 1629, 700]),
+        popup_lists: popup_lists.clone(),
+        popup_pos: (902, 553),
+        pane_width: 700,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert_eq!(r.pin_menu("PB7", "GPIO_Output").ok(), Some(DONE));
+    assert_eq!(w.taken_pin.as_deref(), Some("PB7"));
+    assert_eq!(w.scrolls, 0, "must not scroll/zoom the chip when the list fits");
+
+    // Case 2: PC14 is completely behind the left splitter at area[0] = 1134; pin_menu narrows the pane and succeeds.
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32G031J6Mx".into(),
+        chip: Some(chip.clone()),
+        chip_rect: Some([1395, 533, 1629, 700]),
+        popup_lists: popup_lists.clone(),
+        popup_pos: (902, 553),
+        pane_width: 700,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert_eq!(r.pin_menu("PC14", "GPIO_Output").ok(), Some(DONE));
+    assert_eq!(w.taken_pin.as_deref(), Some("PC14-OSC32_IN (PC14)"));
+    assert_eq!(w.scrolls, 0);
+
+    // Case 3: Unclipped right-opening 4-list popup still hits PB7 cleanly.
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32G031J6Mx".into(),
+        chip: Some(chip),
+        chip_rect: Some([1344, 528, 1591, 705]),
+        popup_lists,
+        popup_pos: (1361, 550),
+        pane_width: 612,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert_eq!(r.pin_menu("PB7", "GPIO_Output").ok(), Some(DONE));
+    assert_eq!(w.taken_pin.as_deref(), Some("PB7"));
+    assert_eq!(w.scrolls, 0);
 }

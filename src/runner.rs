@@ -1780,43 +1780,75 @@ impl<'a, W: World> Runner<'a, W> {
     /// Click the pin and choose from the list that CubeMX draws inside the picture.
     fn pin_menu(&mut self, pin: &str, choice: &str) -> R<Status> {
         self.tab("Pinout & Configuration")?;
-        let (at, items, before) = self.open_pin_list(pin)?;
-        let index = match pin_function(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), choice) {
-            Ok(i) => i as i32,
-            Err(why) => {
+        let mut narrowed = false;
+        let (at, items, index, img, x0, y0, y1, x, y, vis_l, vis_r) = loop {
+            let (at, items, before) = self.open_pin_list(pin)?;
+            let index = match pin_function(&items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), choice) {
+                Ok(i) => i as i32,
+                Err(why) => {
+                    self.close_pin_list()?;
+                    return fail(why);
+                }
+            };
+            let [x0, y0, _, y1] = self.canvas()?;
+            // The list's own coordinates are canvas units, not screen points. In the picture it is what is new since the click;
+            // it may lie over the edge of the drawing, and side-by-side lists of a shared leg can flip left behind the pane edge.
+            let all = self.els(&["list item"])?;
+            let titles = self.pin_lists()?.unwrap_or_default();
+            let first_x = all.iter().map(|e| e.rect.x).min().unwrap_or(0);
+            let last_right = all.iter().chain(&titles).map(|e| e.rect.right()).max().unwrap_or(0);
+            let min_w = all.iter().map(|e| e.rect.width).min().unwrap_or(40);
+            let right = self.main.rect.width;
+            let crop = Rect { x: x0.max(0), y: y0.max(0), width: right - x0.max(0), height: y1 - y0.max(0) };
+            let img = self.picture_in(Some(crop))?;
+            let Some((lx, rx, top)) = new_row(&before, &img, [x0, y0, right, y1], (min_w - 4).clamp(24, 90)) else {
                 self.close_pin_list()?;
-                return fail(why);
+                return fail(format!("The list of {pin} was not recognised in the picture."));
+            };
+            // Anchor from the intact edge: left unless flipped left behind x0 while right edge is still inside the window.
+            let x = if lx > x0 + 2 || rx >= right - 2 {
+                lx + 2 + items[0].rect.x - first_x
+            } else {
+                rx - 2 - (last_right - items[0].rect.x)
+            };
+            let y = top + 20;
+            let item_w = titles.iter().find(|t| pin_of(&t.name) == pin).map_or(items[0].rect.width, |t| items[0].rect.width.max(t.rect.right() - items[0].rect.x));
+            let (vis_l, vis_r) = (x.max(x0 + 2), (x + item_w).min(right - 2));
+            if vis_r - vis_l < 24 {
+                self.close_pin_list()?;
+                if !narrowed
+                    && let Some((mode, conf)) = self.heads()?.filter(|(_, conf)| conf.width > 400)
+                {
+                    let dy = if mode != conf { conf.y - 40 } else { conf.y + 100 };
+                    self.act(Act::Drag { x: conf.right() + 4, y: dy, x2: conf.x + 360, y2: dy })?;
+                    self.widened = false;
+                    self.chip_box = None;
+                    self.settle(0.3)?;
+                    narrowed = true;
+                    continue;
+                }
+                return fail(format!("The list of {pin} is cut off by the edge of the window."));
             }
+            break (at, items, index, img, x0, y0, y1, x, y, vis_l, vis_r);
         };
-        let [x0, y0, _, y1] = self.canvas()?;
-        // The list's own coordinates are canvas units, not screen points. In the picture it is what is new since the click;
-        // it may lie over the edge of the drawing.
-        let all = self.els(&["list item"])?;
-        let first = all.iter().map(|e| (e.rect.x, e.rect.width)).min().unwrap_or_default(); // of several lists
-        let right = self.main.rect.width;
-        let crop = Rect { x: x0.max(0), y: y0.max(0), width: right - x0.max(0), height: y1 - y0.max(0) };
-        let img = self.picture_in(Some(crop))?;
-        let Some((x, y)) = new_row(&before, &img, [x0, y0, right, y1], first.1 - 4) else {
-            self.close_pin_list()?;
-            return fail(format!("The list of {pin} was not recognised in the picture."));
-        };
-        // inside its edge of two pixels, and below its title
-        let (x, y) = (x + 2 + items[0].rect.x - first.0, y + 20);
-        let view = (y..y1).find(|y| img.at(x + 6, *y).iter().all(|c| *c < 130)).unwrap_or(y1) - y;
+        let (b0, b1) = (vis_l + 2, (vis_l + 20).min(vis_r - 2));
+        let view = (y..y1).find(|yy| b0 < b1 && (b0..b1).all(|xx| img.at(xx, *yy).iter().all(|c| *c < 130))).unwrap_or(y1) - y;
         let (ticks, row) = list_row(index, items.len() as i32, view);
         let y = y + row;
+        let click_x = if x >= x0 + 2 { (x + 40).min(vis_r - 4) } else { (vis_l + vis_r) / 2 };
+        let (sample_x, sample_y) = if x >= x0 + 2 { (x + 6, y) } else { (click_x, (y - 7).max(y0)) };
         let img = if ticks > 0 {
-            self.scroll(x + 40 + self.main.rect.x, y + self.main.rect.y, ticks)?;
+            self.scroll(click_x + self.main.rect.x, y + self.main.rect.y, ticks)?;
             self.settle(0.1)?;
-            self.picture_in(Some(Rect { x: (x + 2).max(0), y: (y - 2).max(0), width: 12, height: 6 }))?
+            self.picture_in(Some(Rect { x: (sample_x - 2).max(0), y: (sample_y - 2).max(0), width: 6, height: 6 }))?
         } else {
             img
         };
-        if img.at(x + 6, y).iter().any(|c| *c < 225) {
+        if img.at(sample_x, sample_y).iter().any(|c| *c < 225) {
             self.close_pin_list()?; // the current function is shaded
             return Ok(SAME);
         }
-        self.click_at(x + 40 + self.main.rect.x, y + self.main.rect.y, 1)?;
+        self.click_at(click_x + self.main.rect.x, y + self.main.rect.y, 1)?;
         self.guard(&[])?;
         let taken = |r: &mut Self| -> R<bool> {
             let w = r.main.rect;
@@ -1825,6 +1857,7 @@ impl<'a, W: World> Runner<'a, W> {
             Ok((at.x..=at.right()).any(|x| (at.y..=at.bottom()).any(|y| in_use(img.at(x - w.x, y - w.y)))))
         };
         if norm(choice) != "resetstate" && !self.until(1.5, taken)? {
+            self.close_pin_list()?;
             return fail(format!("{pin} did not take {choice}."));
         }
         Ok(DONE)
@@ -4298,15 +4331,25 @@ fn ball(place: &str) -> Option<((usize, &str), f64)> {
     Some(((at, &place[..at]), place[at..].parse().ok()?))
 }
 
-/// The first row that has so many new pixels side by side, and where they begin.
-fn new_row(before: &Picture, now: &Picture, [x0, y0, x1, y1]: [i32; 4], run: i32) -> Option<(i32, i32)> {
+/// The first row that has so many new pixels side by side, returning its full changed horizontal span `[lx..rx)` across
+/// the top 3 rows (border + title bar) and its `y`.
+fn new_row(before: &Picture, now: &Picture, [x0, y0, x1, y1]: [i32; 4], run: i32) -> Option<(i32, i32, i32)> {
     (y0..y1).find_map(|y| {
         let mut long = 0;
-        let end = (x0..x1).find(|x| {
+        let hit = (x0..x1).find(|x| {
             long = if before.at(*x, y) == now.at(*x, y) { 0 } else { long + 1 };
             long >= run
         })?;
-        Some((end - run + 1, y))
+        let changed = |x| (y..(y + 3).min(y1)).any(|yy| before.at(x, yy) != now.at(x, yy));
+        let mut lx = hit;
+        while lx > x0 && changed(lx - 1) {
+            lx -= 1;
+        }
+        let mut rx = hit + 1;
+        while rx < x1 && changed(rx) {
+            rx += 1;
+        }
+        Some((lx, rx, y))
     })
 }
 
