@@ -2472,6 +2472,14 @@ fn the_group_that_a_line_took_outlives_a_crash_and_the_save() {
     let v = send(&mut w, &mut s, &format!("SAI1: Data Size=16\nSAI1: Mode=Slave\nsave {file}"));
     assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["step"] == "SAI1: Mode=Slave"), "{v:#}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("SAI1.Data Size=16"), "{v:#}");
+    // refused, it is reported once, also when the file is checked
+    send(&mut w, &mut s, "SAI1: SAI A > Mode=Disable; SAI B > Mode=Disable");
+    for (page, set, val, old, why) in [("SAI1", "SAI A > Mode", "Slave", "Master", "CubeMX refused 'Slave'"), ("USBX", "FS > HID > KEYBOARD", "on", "false", "did not change")] {
+        w.revert_on_ok = Some((page, set, old));
+        let v = send(&mut w, &mut s, &format!("{page}: {}={val}\nsave {file}", set.split_once(" > ").unwrap().1));
+        assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["why"].to_string().contains(why)), "{v:#}");
+    }
+    w.revert_on_ok = None;
     // both boxes are ticked, and no value of a box is wrong because of that
     send(&mut w, &mut s, "USBX: FS > HID > MOUSE=on; HS > HID > MOUSE=on");
     let v = send(&mut w, &mut s, "USBX: HID > MOUSE=Disable_Mouse");

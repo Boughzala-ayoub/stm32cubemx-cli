@@ -3535,7 +3535,9 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(());
         }
         self.saved = true;
-        let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.to_lowercase()).collect(); // already reported
+        // already reported, perhaps without the group that the plan names by now
+        let named = self.s.failed.iter().filter(|f| !f.old).map(|f| check::about(&f.redo));
+        let failed: Vec<String> = self.receipts.iter().filter(|r| r.status == BAD).map(|r| r.step.clone()).chain(named).map(|s| s.to_lowercase()).collect();
         let known = |s: &Step| failed.iter().any(|f| f.strip_prefix(&check::about(s).to_lowercase()).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
         let single = |steps: &[Step]| -> R<Vec<Step>> { Ok(check::by_chip(Some(&*self.w), &Ioc::read(Path::new(&target))?, |_, names| check::single(steps, names))) };
         let mut latest = single(&self.s.all)?; // also what an earlier command did of this plan
