@@ -30,6 +30,8 @@ public class HangTest {
         quiet &= !dialog.isAutoRequestFocus(); // before the first click of the AI
         sign("");
         System.out.println("no hierarchy listener: " + harmless + ", windows are quiet: " + quiet + ", and normal afterwards: " + normal);
+        boolean rows = rowsInView();
+        System.out.println("what is out of view is known: " + rows);
         PlainDocument text = new PlainDocument();
         int[] steps = {0};
         text.addDocumentListener(new DocumentListener() {
@@ -65,15 +67,59 @@ public class HangTest {
         boolean[] alive = {false};
         SwingUtilities.invokeLater(() -> alive[0] = true);
         pause(1000);
-        boolean ok = harmless && quiet && normal && !worker.isAlive() && alive[0] && steps[0] == 20;
+        boolean ok = harmless && quiet && normal && rows && !worker.isAlive() && alive[0] && steps[0] == 20;
         System.out.println((ok ? "ok" : "WRONG") + ": " + steps[0] + " of 20 steps, " + took + " ms");
         Runtime.getRuntime().halt(ok ? 0 : 1);
     }
 
     static void sign(String text) throws Exception {
-        var ask = HttpRequest.newBuilder(URI.create("http://127.0.0.1:47811/sign?seconds=20&text=" + text)).header("X-Token", "x").build();
-        HttpClient.newHttpClient().send(ask, HttpResponse.BodyHandlers.discarding());
+        ask("sign?seconds=20&text=" + text);
         SwingUtilities.invokeAndWait(() -> {}); // what the helper has put in the queue is done
+    }
+
+    static String ask(String what) throws Exception {
+        var ask = HttpRequest.newBuilder(URI.create("http://127.0.0.1:47811/" + what)).header("X-Token", "x").build();
+        return HttpClient.newHttpClient().send(ask, HttpResponse.BodyHandlers.ofString()).body();
+    }
+
+    /** Fifty rows in a pane for two and a bit: a row whose middle is hidden is not there, and the table ends with its pane. */
+    static boolean rowsInView() throws Exception {
+        JTable table = new JTable(50, 1);
+        JFrame f = new JFrame("Rows");
+        SwingUtilities.invokeAndWait(() -> {
+            table.setRowHeight(20);
+            for (int i = 0; i < 50; i++) table.setValueAt("row" + i, i, 0);
+            table.setPreferredScrollableViewportSize(new java.awt.Dimension(200, 48));
+            f.add(new JScrollPane(table));
+            f.pack();
+            f.setVisible(true);
+        });
+        pause(500);
+        String seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
+        boolean ok = seen.contains("\"row1\"") && !seen.contains("\"row2\"") && seen.matches("(?s).*\"role\":\"table\"[^}]*\"height\":48}.*");
+        // the same with a form in a pane in a pane: what is out of view is hidden, until it is asked for
+        JButton far = new JButton("far");
+        SwingUtilities.invokeAndWait(() -> {
+            JPanel form = new JPanel(null), around = new JPanel(null);
+            form.setPreferredSize(new java.awt.Dimension(150, 900));
+            far.setBounds(20, 700, 90, 20);
+            form.add(far);
+            JScrollPane inner = new JScrollPane(form);
+            inner.setBounds(0, 300, 180, 200);
+            around.setPreferredSize(new java.awt.Dimension(180, 600));
+            around.add(inner);
+            f.setContentPane(new JScrollPane(around));
+            f.revalidate();
+        });
+        pause(500);
+        String hidden = "(?s).*\"far\"[^]]*\"hidden\".*";
+        ok &= far.isShowing() && ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").matches(hidden);
+        java.awt.Point p = far.getLocationOnScreen();
+        ask("show?exact=1&x=" + p.x + "&y=" + p.y + "&width=90&height=20");
+        SwingUtilities.invokeAndWait(() -> {});
+        ok &= !ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").matches(hidden);
+        SwingUtilities.invokeAndWait(f::dispose);
+        return ok;
     }
 
     static void pause(int ms) {

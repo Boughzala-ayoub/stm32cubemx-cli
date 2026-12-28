@@ -168,6 +168,15 @@ struct Fake {
     best_fit_clicks: usize,
     /// Optional override for Configuration/Mode pane width (default 640).
     pane_width: i32,
+    /// The pins in the GPIO list, twelve of them in view, and the selected one. The form of that pin is right under them.
+    pins: Vec<&'static str>,
+    pin: &'static str,
+    pins_up: i32,
+    /// The list is one of DMA requests. Their form is out of view until it is asked for.
+    dma: bool,
+    form_in_view: bool,
+    /// The list cannot be scrolled.
+    stuck: bool,
 }
 
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
@@ -272,6 +281,34 @@ impl Fake {
         out
     }
 
+    fn list_head(&self) -> &'static str {
+        if self.dma { "DMA Request" } else { "Pin Name" }
+    }
+
+    /// The GPIO list as the helper gives it: a row is there when its middle is in view.
+    fn pin_list(&self) -> Vec<El> {
+        let (top, foot) = (self.divider + 60, self.divider + 300);
+        let mut out = vec![el("table", "", "", [400, top, 600, foot - top])];
+        for (i, pin) in self.pins.iter().enumerate() {
+            let mut e = El { col_header: self.list_head().into(), row_label: pin.to_string(), row: i as i32, col: 0, ..el("table cell", pin, "", [400, top + 20 * i as i32 - self.pins_up, 300, 20]) };
+            e.states.extend((self.pin == *pin).then(|| "selected".into()));
+            out.extend((top..foot).contains(&e.rect.cy()).then_some(e));
+        }
+        if self.dma && !self.pin.is_empty() {
+            let val = Some(self.get(&self.page, self.pin)).filter(|v| !v.is_empty()).unwrap_or("Normal".into());
+            let mut e = El { col_header: self.pin.into(), items: vec!["Normal".into(), "Circular".into()], ..el("combo box", "Mode", &val, [600, if self.form_in_view { foot + 20 } else { 1200 }, 100, 20]) };
+            e.states.extend((!self.form_in_view).then(|| "hidden".into()));
+            if self.list == self.pin {
+                out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
+            }
+            out.push(e);
+        } else if !self.pin.is_empty() {
+            let label = if self.focus == "User Label" { self.typed.clone() } else { self.get("GPIO", self.pin) };
+            out.extend([el("label", "User Label", "", [420, foot + 20, 100, 20]), el("text", "User Label", &label, [600, foot + 20, 300, 20])]);
+        }
+        out
+    }
+
     fn elements(&self) -> Vec<El> {
         let mut out = vec![];
         if let Some((title, text, buttons)) = self.dialog() {
@@ -372,6 +409,7 @@ impl Fake {
             }
             out.push(e);
         }
+        out.extend(if self.pins.is_empty() { vec![] } else { self.pin_list() });
         let on = |n: &&&str| self.page == "GPDMA1" && (**n == "All Channels" || self.get("GPDMA1", &format!("Channel {} - 2 Words Internal FIFO", &n[2..])).starts_with("Standard"));
         for (i, name) in ["All Channels", "CH1", "CH0"].iter().filter(on).enumerate() {
             let mut tab = el("page tab", name, "", [400 + 100 * i as i32, self.divider + 25, 90, 20]);
@@ -552,6 +590,7 @@ impl Fake {
                 }
                 self.search = String::new();
             }
+            "table cell" if e.col_header == self.list_head() => self.pin = self.pins[e.row as usize],
             "table cell" if self.folded.contains(&e.name.as_str()) => {
                 let i = self.folded.iter().position(|f| *f == e.name).unwrap();
                 self.folded.remove(i);
@@ -593,6 +632,10 @@ impl Fake {
                 } else {
                     self.dialogs.push_back(("Clock Wizard", "No solution found using the current selected sources", &["Ok", "Cancel"]));
                 }
+                self.focus = String::new();
+            }
+            None if self.focus == "User Label" => {
+                self.set.insert(format!("GPIO.{}", self.pin), typed);
                 self.focus = String::new();
             }
             None if ["HSE", "LSE"].contains(&self.focus.as_str()) => {
@@ -673,6 +716,11 @@ impl World for Fake {
                 let cell = |head: &str, text: &str| Cell { col_header: head.into(), name: text.into(), screen_y: self.divider + 70, ..Default::default() };
                 s.tables.push(Table { headers: vec!["Pin Name".into()], rows: vec![vec![cell("Pin Name", "PB1"), cell("Signal on Pin", "SPI1_SCK")]], ..s.tables[0].clone() });
             }
+            if !self.pins.is_empty() {
+                let cell = |i: usize, head: &str, text: String| Cell { col_header: head.into(), name: text, selected: self.pin == self.pins[i], screen_y: self.divider + 70 + 20 * i as i32 - self.pins_up, ..Default::default() };
+                let rows = (0..self.pins.len()).map(|i| vec![cell(i, self.list_head(), self.pins[i].into()), cell(i, "User Label", self.get("GPIO", self.pins[i]))]).collect();
+                s.tables = vec![Table { headers: vec![self.list_head().into(), "User Label".into()], rows, ..s.tables[0].clone() }];
+            }
         }
         Some(s)
     }
@@ -726,8 +774,14 @@ impl World for Fake {
                     self.chip_rect = Some([l + 20, t + 15, r - 20, b - 15]);
                 }
             }
-            Act::Show { tree: false, .. } => {}
+            Act::Show { tree: false, rect } => {
+                let (top, foot) = (self.divider + 60, self.divider + 300);
+                self.pins_up += if self.pins.is_empty() || self.stuck { 0 } else { (rect.bottom() - foot).max(0) + (rect.y - top).min(0) };
+                self.pins_up = self.pins_up.max(0);
+            }
             Act::Show { rect, .. } => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
+            Act::Bring(r) if self.dma && r.y == 1200 => self.form_in_view = true,
+            Act::Bring(_) => return Err("nothing to scroll at this point".into()),
             Act::Unfold { .. } => self.groups_open = true,
             Act::Refresh(on) => self.no_refresh = !on,
             Act::Type(text) => {
@@ -2699,4 +2753,39 @@ fn fully_visible_bga_near_right_edge_does_not_click_best_fit() {
     assert!(r.refresh().is_ok());
     assert!(r.pin_spot("PA0", false).is_ok());
     assert_eq!(w.best_fit_clicks, 1, "genuinely right-clipped chip past 1888 must trigger Best fit");
+}
+
+#[test]
+fn a_label_never_goes_to_the_pin_that_was_selected_before() {
+    let mut w = Fake { page: "GPIO".into(), pin: "PA3", ..Fake::new() };
+    w.pins = (0..40).map(|i| -> &'static str { format!("P{}{}", ["A", "B", "C"][i / 16], i % 16).leak() }).collect();
+    w.set.insert("GPIO.PA3".into(), "KEEP".into());
+    w.lose = vec!["PB12"];
+    let mut r = Runner::new(&mut w, Session::default());
+    r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+    // the first click does not select the row, so nothing may be typed
+    let Err(Stop::Fail(why)) = r.set_gpio("PB12", "label", "NEW") else { panic!() };
+    assert!(why == "PB12 could not be selected in its table.", "{why}");
+    assert_eq!((r.w.get("GPIO", "PA3").as_str(), r.w.get("GPIO", "PB12").as_str()), ("KEEP", ""));
+    // out of view at both ends of the list
+    for pin in ["PB12", "PC7", "PA0"] {
+        assert_eq!(r.set_gpio(pin, "label", "NEW").ok(), Some(DONE), "{pin}");
+        assert_eq!((r.w.get("GPIO", "PA3").as_str(), r.w.get("GPIO", pin).as_str()), ("KEEP", "NEW"));
+    }
+}
+
+#[test]
+fn a_dma_request_out_of_view_is_scrolled_to_and_never_added_twice() {
+    let mut w = Fake { page: "TIM2".into(), dma: true, pin: "REQ0", ..Fake::new() };
+    w.pins = (0..20).map(|i| -> &'static str { format!("REQ{i}").leak() }).collect();
+    let mut r = Runner::new(&mut w, Session::default());
+    r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+    // the row and its form are both out of view
+    assert_eq!(r.set_dma("REQ18", "Mode", "Circular").ok(), Some(DONE));
+    assert_eq!((r.w.get("TIM2", "REQ0").as_str(), r.w.get("TIM2", "REQ18").as_str()), ("", "Circular"));
+    assert!(matches!(r.dma_row("REQ99"), Ok(None)));
+    // "there is no such row" would press Add again
+    (r.w.stuck, r.w.pins_up) = (true, 0);
+    r.seen.clear();
+    assert!(matches!(r.dma_row("REQ18"), Err(Stop::Fail(why)) if why.contains("could not be scrolled into view")));
 }

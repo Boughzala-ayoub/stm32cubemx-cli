@@ -19,7 +19,7 @@ use std::{
 
 const HELPER: &[u8] = include_bytes!("java/helper.jar");
 /// Changes whenever the program and the helper could misunderstand each other. The same text is in MxHelper.java.
-const VERSION: &str = "3.11";
+const VERSION: &str = "3.12";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +79,7 @@ pub struct Cell {
     pub text: String,
     pub checked_state: String,
     pub editable: bool,
+    pub selected: bool,
     pub screen_y: i32,
 }
 
@@ -166,6 +167,8 @@ pub enum Act {
     Scroll { x: i32, y: i32, ticks: i32 },
     /// Scroll a tree or table until this part of it is in view.
     Show { rect: Rect, tree: bool },
+    /// Scroll until the control with this place is in view.
+    Bring(Rect),
     /// Open all groups of the tree at this point.
     Unfold { x: i32, y: i32 },
     /// May CubeMX download its catalogue when the list of chips opens?
@@ -497,6 +500,7 @@ impl World for Real {
             Act::Click { x, y, clicks, right } => format!("/click?x={x}&y={y}&clicks={clicks}&right={}", *right as u8),
             Act::Drag { x, y, x2, y2 } => format!("/drag?x={x}&y={y}&x2={x2}&y2={y2}"),
             Act::Scroll { x, y, ticks } => format!("/scroll?x={x}&y={y}&ticks={ticks}"),
+            Act::Bring(r) => format!("/show?x={}&y={}&width={}&height={}&exact=1", r.x, r.y, r.width, r.height),
             Act::Show { rect: r, tree } => format!("/show?x={}&y={}&width={}&height={}&tree={}", r.x, r.y, r.width, r.height, *tree as u8),
             Act::Unfold { x, y } => format!("/unfold?x={x}&y={y}"),
             Act::Refresh(on) => format!("/refresh?on={}", *on as u8),

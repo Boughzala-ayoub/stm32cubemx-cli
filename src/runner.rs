@@ -1369,7 +1369,8 @@ impl<'a, W: World> Runner<'a, W> {
         let conf = self.panes()?.1;
         let form = over == "combo box"; // the pin form scrolls in a small box of its own under the table
         let foot = self.main.rect.bottom() - 24;
-        let mut at = at.map(|y| Rect { x: conf.x + 40, y: y - 50, width: 10, height: 100 }); // with its neighbours
+        let mut at = at.map(|y| Act::Show { rect: Rect { x: conf.x + 40, y: y - 50, width: 10, height: 100 }, tree: false }); // with its neighbours
+        let mut asked = !form;
         for way in [3, -3, 3] {
             let mut before: Vec<(String, i32)> = vec![];
             for _ in 0..40 {
@@ -1378,13 +1379,22 @@ impl<'a, W: World> Runner<'a, W> {
                 // the help box of the selected row lies over the last rows; what is above the form is hidden by the table
                 let low = all.iter().filter(|e| e.role == "text" && e.value.starts_with("<html") && in_pane(e) && e.rect.y > conf.bottom() + 100).map(|e| e.rect.y).min().unwrap_or(foot).min(foot);
                 let high = if form { all.iter().filter(|e| e.role == "table" && in_pane(e)).map(|e| e.rect.bottom()).max().unwrap_or(conf.bottom()) } else { conf.bottom() };
-                for e in all.iter().filter(|e| high <= e.rect.y + if form { 4 } else { 0 } && e.rect.cy() <= low - 4) {
+                for e in all.iter().filter(|e| !e.is("hidden") && high <= e.rect.y + if form { 4 } else { 0 } && e.rect.cy() <= low - 4) {
                     if want(self, e)? {
                         return Ok(Some(e.clone()));
                     }
                 }
-                if let Some(rect) = at.take() {
-                    match self.act(Act::Show { rect, tree: false }) {
+                if !std::mem::replace(&mut asked, true) {
+                    // the wheel does not move the form of a DMA request
+                    for e in all.iter().filter(|e| in_pane(e)) {
+                        if want(self, e)? {
+                            at = Some(Act::Bring(e.rect));
+                            break;
+                        }
+                    }
+                }
+                if let Some(show) = at.take() {
+                    match self.act(show) {
                         Ok(()) | Err(Stop::Fail(_)) => {}
                         stop => stop?,
                     }
@@ -1962,10 +1972,7 @@ impl<'a, W: World> Runner<'a, W> {
         let y = self.row_y(&|c| c.col_header == "Pin Name" && pin_of(c.label()) == pin)?;
         let hit = self.reveal("table cell", y, &mut |_, e| Ok(e.role == "table cell" && e.col_header == "Pin Name" && pin_of(&e.name) == pin))?;
         let Some(at) = hit else { return fail(format!("{pin} could not be scrolled into view.")) };
-        if !at.is("selected") {
-            self.click(&at)?;
-        }
-        // the form of this pin, not of the one before
+        self.select_row(&at)?;
         self.until(1.0, |r| Ok(!r.named("combo box", "GPIO mode")?.is_empty() || !r.named("label", "User Label")?.is_empty()))?;
         if col == "User Label" {
             self.type_label(&val)?;
@@ -1984,6 +1991,18 @@ impl<'a, W: World> Runner<'a, W> {
             return fail(format!("{pin} {col} shows {} after entering {}.", q(&shown), q(&val)));
         }
         Ok(DONE)
+    }
+
+    /// Select this row of a table, by its first cell, and no other one: then the form under the table is that of this row.
+    fn select_row(&mut self, at: &El) -> R {
+        let alone = |r: &mut Self| -> R<bool> { Ok(r.table_rows(&at.col_header)?.iter().filter(|c| c[0].selected).map(|c| c[0].title()).eq([at.name.as_str()])) };
+        if !alone(self)? {
+            self.click(at)?;
+            if !self.until(1.0, alone)? {
+                return fail(format!("{} could not be selected in its table.", at.name));
+            }
+        }
+        Ok(())
     }
 
     /// The label field rebuilds the table on every key; replace the whole text in one edit, falling back to letter by letter.
@@ -2112,8 +2131,14 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(())
     }
 
+    /// The row of this request, scrolled into view.
     fn dma_row(&mut self, req: &str) -> R<Option<El>> {
-        Ok(self.all("", |e| e.role == "table cell" && e.col_header == "DMA Request" && norm(&e.name) == norm(req))?.into_iter().next())
+        let is = |col: &str, name: &str| col == "DMA Request" && norm(name) == norm(req);
+        let Some(y) = self.row_y(&|c| is(&c.col_header, c.title()))? else { return Ok(None) };
+        match self.reveal("table cell", Some(y), &mut |_, e| Ok(e.role == "table cell" && is(&e.col_header, &e.name)))? {
+            None => fail(format!("{req} could not be scrolled into view.")),
+            row => Ok(row),
+        }
     }
 
     fn add_dma(&mut self, ip: &str, req: &str) -> R<Status> {
@@ -2126,7 +2151,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         let mut cell = self.dma_row("Select")?; // left by a try that stopped
         if cell.is_none() {
-            let Some(add) = self.named("push button", "Add")?.into_iter().next() else { return fail("The DMA Add button is not on screen.") };
+            let Some(add) = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "push button" && e.name == "Add"))? else { return fail("The DMA Add button is not on screen.") };
             self.click(&add)?;
             cell = self.wait(1.0, |r| r.dma_row("Select"))?;
         }
@@ -2141,19 +2166,21 @@ impl<'a, W: World> Runner<'a, W> {
 
     fn set_dma(&mut self, req: &str, key: &str, val: &str) -> R<Status> {
         let Some(row) = self.dma_row(req)? else { return fail(format!("There is no DMA row for {req}.")) };
-        if !row.is("selected") {
-            self.click(&row)?;
-        }
+        self.select_row(&row)?;
+        let conf = self.panes()?.1;
         let cells = self.all("", |e| e.role == "table cell" && e.row_label == row.row_label && (e.rect.y - row.rect.y).abs() < 4)?;
         let below = self.all("", |e| e.role == "combo box" && e.rect.y > row.rect.bottom())?;
-        let named = |e: &&El| norm(&e.name) == norm(key);
-        let Some(cell) = cells.iter().find(|e| norm(&e.col_header) == norm(key)).or_else(|| below.iter().find(named)).cloned() else {
+        let mut cell = cells.iter().find(|e| norm(&e.col_header) == norm(key)).cloned();
+        if cell.is_none() && below.iter().any(|e| norm(&e.name) == norm(key)) {
+            cell = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "combo box" && norm(&e.name) == norm(key)))?;
+        }
+        let Some(cell) = cell else {
             let has: Vec<&str> = cells.iter().map(|e| e.col_header.as_str()).chain(below.iter().map(|e| e.name.as_str())).collect();
             return fail(format!("DMA has no {}. It has: {}", q(key), list(&has)));
         };
         let shown = |r: &mut Self| -> R<String> {
             if cell.role == "combo box" {
-                return Ok(r.all("", |e| e.role == "combo box" && e.rect.y > row.rect.bottom() && norm(&e.name) == norm(key))?.first().map_or(String::new(), |e| e.value.clone()));
+                return Ok(r.all("", |e| e.role == "combo box" && e.rect.y > conf.bottom() && norm(&e.name) == norm(key))?.first().map_or(String::new(), |e| e.value.clone()));
             }
             Ok(r.all("", |e| e.role == "table cell" && e.row_label == row.row_label && norm(&e.col_header) == norm(key))?.first().map_or(String::new(), |e| e.name.clone()))
         };
