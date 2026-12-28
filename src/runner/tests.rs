@@ -54,12 +54,15 @@ const SETTINGS: &[Setting] = &[
     ("FMC", "Bank 1 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
     ("FMC", "Bank 1 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
     ("FMC", "Bank 1 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
+    ("FMC", "Bank 1 > Lines", List(&["Disable", "4 bits", "5 bits"]), "Disable", None),
     ("FMC", "Bank 2 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
     ("FMC", "Bank 2 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
     ("FMC", "Bank 2 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
+    ("FMC", "Bank 2 > Lines", List(&["Disable", "4 bits", "5 bits"]), "Disable", None),
     ("FMC", "Bank 3 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
     ("FMC", "Bank 3 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
     ("FMC", "Bank 3 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
+    ("FMC", "Bank 3 > Lines", List(&["Disable", "4 bits", "5 bits"]), "Disable", None),
     ("FMC", "Late", Param, "8", None),
     ("SAI1", "SAI A > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
     ("SAI1", "SAI A > Basic", Tick, "false", None),
@@ -272,6 +275,9 @@ impl Fake {
             let mut e = El { col_header: above.into(), ..e };
             if self.page == "FMC" && name != "Chip Select" && self.get("FMC", &format!("{above} > Chip Select")) == "Disable" {
                 e.states.clear();
+                if name == "Lines" {
+                    continue; // this one is not even there
+                }
             }
             out.extend((above.is_empty() || self.groups_open).then_some(e));
         }
@@ -500,7 +506,7 @@ impl Fake {
         self.forgets = self.forgets.saturating_sub(1);
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
         let clock = if self.old_clock > 0 { "RCC.HCLKFreq_Value=160000000\nRCC.APB1Freq_Value=80000000\n" } else { "" };
-        std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nMcu.IP2=SAI1\nPA13.Signal=SWDIO\n{own}")).unwrap();
+        std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nMcu.IP2=SAI1\nMcu.IP3=FMC\nPA13.Signal=SWDIO\n{own}")).unwrap();
         // two saves within one tick of the real clock would have the same time
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs_f64(self.t);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
@@ -1006,6 +1012,7 @@ impl World for Fake {
             <Mode Name="N" UserName="NSS Management"><Mode Name="N_soft" UserName="Software NSS"/><Mode Name="N_hard" UserName="Hardware NSS"/></Mode>
             <Mode Name="SA" UserName="SAI A"><Mode Name="AM" UserName="Mode"><Mode Name="A1" UserName="Master"/><Mode Name="A2" UserName="Slave"/></Mode><Mode Name="AP" UserName="I2S/PCM Protocol"><Mode Name="AB" UserName="Basic"/></Mode></Mode>
             <Mode Name="SB" UserName="SAI B"><Mode Name="BM" UserName="Mode"><Mode Name="B1" UserName="Master"/><Mode Name="B2" UserName="Slave"/></Mode><Mode Name="BP" UserName="I2S/PCM Protocol"><Mode Name="BB" UserName="Basic"/></Mode></Mode>
+            <Mode Name="L1" UserName="Bank 1"><Mode Name="L4" UserName="Lines"><Mode Name="L5" UserName="4 bits"/></Mode></Mode><Mode Name="L2" UserName="Bank 2"><Mode Name="L6" UserName="Lines"><Mode Name="L7" UserName="4 bits"/></Mode></Mode>
             <Mode Name="F1" UserName="FS"><Mode Name="F2" UserName="HID"><Mode Name="F3" UserName="MOUSE"><Mode Name="F3"/></Mode><Mode Name="F4" UserName="KEYBOARD"><Mode Name="F4"/></Mode></Mode></Mode>
             <Mode Name="H1" UserName="HS"><Mode Name="H2" UserName="HID"><Mode Name="H3" UserName="MOUSE"><Mode Name="H3"/></Mode><Mode Name="H4" UserName="KEYBOARD"><Mode Name="H4"/></Mode></Mode></Mode>"#,
         )))
@@ -1823,13 +1830,14 @@ fn a_file_with_the_same_name_in_another_folder_is_not_ours() {
     w.load(&ours);
     s = Session::default();
     w = Fake { disk: w.disk, ..Fake::new() };
-    let again = plan(&ours.replace("test", "third"));
-    send(&mut w, &mut s, &again);
+    let again = plan(&ours.replace("/test/", "/third/"));
+    let v = send(&mut w, &mut s, &again);
+    assert_eq!(v["status"], "applied", "{v:#}");
     w.set.insert("SPI1.Data Size".into(), "7".into());
     w.t += 5.0;
     w.save();
     let v = send(&mut w, &mut s, &again);
-    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && copies(&ours.replace("test", "third")) == 1, "{v:#}");
+    assert!(v["status"] == "applied" && w.get("SPI1", "Data Size") == "16" && copies(&ours.replace("/test/", "/third/")) == 1, "{v:#}");
 }
 
 #[test]
@@ -2410,10 +2418,11 @@ fn a_line_without_its_bank_harms_no_other_bank() {
 fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
     let own = own_folder();
     for lost in [false, true] {
-        let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
+        let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
+        let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
         let file = own.0.join(format!("{lost}/{lost}.ioc"));
         send(&mut w, &mut s, &format!("{PLAN}\nsave {}", file.display()));
-        let plan = format!("FMC: Chip Select=Disable\nFMC: Chip Select=NE2\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
+        let plan = format!("FMC: Chip Select=Disable\nFMC: Chip Select=NE2\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits; Lines=4 bits\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
         let (mut text, mut cuts) = (plan.as_str(), 0);
         let v = loop {
             let mut r = Runner::new(&mut w, std::mem::take(&mut s));

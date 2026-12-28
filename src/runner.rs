@@ -1375,8 +1375,11 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Set what `mode_control` found for a line of the plan, and say which one that was when it has a twin.
     fn set_found(&mut self, e: El, key: &str, val: &str) -> R<Status> {
+        // CubeMX does not even show some settings of a bank that is off, so the one on the screen can have a twin as well
+        let twin = self.names()?.is_some_and(|n| n.groups(bare(key)) > 1);
         let why = match self.fit {
             Fit::Only | Fit::All => "",
+            Fit::Sure if twin => "",
             Fit::There => "one in use was taken",
             Fit::Guess => "first free place was used",
             Fit::Sure | Fit::No => return self.set_mode(e, key, val),
