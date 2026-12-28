@@ -1416,6 +1416,19 @@ fn the_mode_part_gets_its_room_back_after_the_pins() {
 }
 
 #[test]
+fn on_a_small_screen_the_parameters_get_room_for_their_help_box() {
+    for (height, before, after) in [(1080, 638, 638), (860, 532, 460), (728, 467, 330)] {
+        let mut w = Fake { page: "SPI1".into(), divider: before, ..Fake::new() };
+        let mut r = Runner::new(&mut w, Session::default());
+        r.main.rect = Rect { x: 0, y: 0, width: 1366, height };
+        for _ in 0..2 {
+            assert!(r.share_room().is_ok()); // the second time it stays where it is
+            assert_eq!(r.w.divider, after, "{height}");
+        }
+    }
+}
+
+#[test]
 fn pink_is_the_error_colour_only() {
     let img = |c: [u8; 3]| Picture { ox: 0, oy: 0, w: 10, h: 10, rgb: c.repeat(100) };
     let sees = |c| pink(&img(c), Rect::default(), [0, 0, 10, 10]);

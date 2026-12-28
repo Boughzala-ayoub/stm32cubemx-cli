@@ -867,15 +867,17 @@ impl<'a, W: World> Runner<'a, W> {
     }
 
     /// The divider between Mode and Configuration is the same for all pages. On a small screen the pin form has no
-    /// room under the pin table, so the Mode part of GPIO, which is empty, gives its own; other pages get it back.
+    /// room under the pin table, so the Mode part of GPIO, which is empty, gives its own; other pages get it back, as far
+    /// as there is room: under 340 the help box of a parameter covers the whole table.
     fn share_room(&mut self) -> R {
         let (mode, conf) = self.panes()?;
         let gpio = norm(&self.page()?) == "gpio";
         let has = conf.y - mode.bottom();
-        let give = if gpio && has > 120 && self.main.rect.bottom() - conf.y < 640 {
+        let foot = self.main.rect.bottom();
+        let give = if gpio && has > 120 && foot - conf.y < 640 {
             20
-        } else if !gpio && mode != conf && has < 100 {
-            self.main.rect.height * 3 / 10
+        } else if !gpio && mode != conf && (has < 100 || has > 120 && foot - conf.y < 340) {
+            (self.main.rect.height * 3 / 10).min(foot - mode.bottom() - 400).max(110)
         } else {
             return Ok(());
         };
