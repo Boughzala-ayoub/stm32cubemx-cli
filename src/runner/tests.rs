@@ -153,6 +153,13 @@ struct Fake {
     /// Screen (left, top) of the whole popup group when open (left < area[0] simulates left-flip clipping).
     popup_pos: (i32, i32),
     popup_open: bool,
+    /// Delay (seconds) before a pin click opens popup_lists; popup_open_at tracks when it becomes visible.
+    popup_delay: f64,
+    popup_open_at: Option<f64>,
+    /// Delay to use only on the first pin click (subsequent clicks use popup_delay).
+    popup_first_delay: f64,
+    popup_clicks: usize,
+    popup_closes: usize,
     /// Pin marked green after clicking its GPIO_Output row (name of list clicked).
     taken_pin: Option<String>,
     /// Number of mouse-wheel scrolls sent.
@@ -449,15 +456,26 @@ impl Fake {
                 }
                 if x < area0 + 60 && y < 260 {
                     self.popup_open = false;
+                    self.popup_open_at = None;
+                    self.popup_closes += 1;
                     return;
                 }
+                // Clicking a pin while a popup is already open closes it (as CubeMX does)
+                self.popup_open = false;
+                self.popup_open_at = None;
                 return;
             }
             if let Some([l, t, r, b]) = self.chip_rect
                 && (l..r).contains(&x)
                 && (t..b).contains(&y)
             {
-                self.popup_open = true;
+                self.popup_clicks += 1;
+                let delay = if self.popup_clicks == 1 && self.popup_first_delay > 0.0 { self.popup_first_delay } else { self.popup_delay };
+                if delay > 0.0 {
+                    self.popup_open_at = Some(self.t + delay);
+                } else {
+                    self.popup_open = true;
+                }
                 return;
             }
         }
@@ -603,6 +621,12 @@ impl World for Fake {
     fn snap(&mut self, title: &str, tables: bool) -> Option<Snap> {
         self.snaps += 1;
         self.t += 0.01;
+        if let Some(at) = self.popup_open_at
+            && self.t >= at
+        {
+            self.popup_open = true;
+            self.popup_open_at = None;
+        }
         match self.fleeting {
             Some((0.0, next)) if title.starts_with("Generating") => {
                 self.dialogs.pop_front();
@@ -2536,4 +2560,72 @@ fn shared_leg_left_clipped_pin_menu_hits_pb7_without_zooming() {
     assert_eq!(r.pin_menu("PB7", "GPIO_Output").ok(), Some(DONE));
     assert_eq!(w.taken_pin.as_deref(), Some("PB7"));
     assert_eq!(w.scrolls, 0);
+}
+
+/// Under heavy load CubeMX can take longer than 0.8s to open a pin list (sv-e925). open_pin_list must wait longer
+/// without penalising fast PCs, and a list that opens after a timeout must be closed before the next click rather
+/// than being mistaken for the next click's list or corrupting `before`.
+#[test]
+fn late_pin_list_waits_longer_and_clears_stale_late_popup() {
+    let chip = Chip {
+        part: "STM32H7S7L8Hx".into(),
+        package: "TFBGA225".into(),
+        pins: vec![("PA0".into(), "A1".into(), vec!["Reset_State".into(), "GPIO_Output".into()])],
+        ..Default::default()
+    };
+    let popup_lists = vec![("PA0".into(), 1200, 110, vec!["Reset_State".into(), "GPIO_Output".into()])];
+
+    // Case 1: Pin list opens at 1.4s (> old 0.8s timeout). Must succeed on the first click without retrying.
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32H7S7L8Hx".into(),
+        chip: Some(chip.clone()),
+        chip_rect: Some([1215, 283, 1853, 921]),
+        popup_lists: popup_lists.clone(),
+        popup_pos: (1250, 350),
+        popup_delay: 1.4,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert_eq!(r.pin_menu("PA0", "GPIO_Output").ok(), Some(DONE));
+    assert_eq!(w.taken_pin.as_deref(), Some("PA0"));
+    assert_eq!(w.popup_clicks, 1, "should succeed on the first click after waiting 1.4s");
+
+    // Case 2: Attempt 0's list opens late at 3.05s (after the 3.0s timeout). Attempt 1 must close that late list
+    // before clicking again (not treat it as attempt 1's list or leave it painted in `before`).
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32H7S7L8Hx".into(),
+        chip: Some(chip.clone()),
+        chip_rect: Some([1215, 283, 1853, 921]),
+        popup_lists: popup_lists.clone(),
+        popup_pos: (1250, 350),
+        popup_first_delay: 3.05,
+        popup_delay: 0.05,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert_eq!(r.pin_menu("PA0", "GPIO_Output").ok(), Some(DONE));
+    assert_eq!(w.taken_pin.as_deref(), Some("PA0"));
+    assert_eq!(w.popup_clicks, 2, "must close late list from attempt 0 and click fresh on attempt 1");
+    assert!(w.popup_closes >= 1, "must explicitly close the late-opening popup before attempt 1 clicks");
+
+    // Case 3: Attempt 0's list opens even later (during attempt 1's pin_spot / Best fit, after close_pin_list ran).
+    // The pre-click check must still catch and close it and recapture a clean `before` before clicking again.
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32H7S7L8Hx".into(),
+        chip: Some(chip),
+        chip_rect: Some([1215, 283, 1853, 921]),
+        popup_lists,
+        popup_pos: (1250, 350),
+        popup_first_delay: 3.22,
+        popup_delay: 0.05,
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    assert_eq!(r.pin_menu("PA0", "GPIO_Output").ok(), Some(DONE));
+    assert_eq!(w.taken_pin.as_deref(), Some("PA0"));
+    assert_eq!(w.popup_clicks, 2);
+    assert!(w.popup_closes >= 1);
 }

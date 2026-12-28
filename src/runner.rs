@@ -146,6 +146,8 @@ pub struct Runner<'a, W: World> {
     seen: Vec<(String, bool, f64, Rc<Snap>)>,
     chip: Option<Chip>,
     chip_box: Option<(String, [i32; 4], bool, [i32; 4])>,
+    /// True after a pin click timed out without opening its list, so a late list is checked and closed before the next click.
+    late_pin: bool,
     mark: f64,
     /// Until when this command may take.
     end: f64,
@@ -189,6 +191,7 @@ impl<'a, W: World> Runner<'a, W> {
             seen: vec![],
             chip: None,
             chip_box: None,
+            late_pin: false,
             mark: 0.0,
             end: 0.0,
             saved: false,
@@ -1749,10 +1752,11 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// An open list swallows the first click, and it hides pins by which the place of the chip is measured.
     fn close_pin_list(&mut self) -> R {
+        self.seen.clear();
         if self.pin_lists()?.is_some() {
             let ([x0, y0, ..], w) = (self.canvas()?, self.main.rect);
             self.click_at(x0 + w.x + 30, y0 + w.y + 12, 1)?; // an empty spot closes it; Escape does not
-            self.until(1.0, |r| Ok(r.pin_lists()?.is_none()))?;
+            self.until(1.5, |r| Ok(r.pin_lists()?.is_none()))?;
         }
         Ok(())
     }
@@ -1762,19 +1766,38 @@ impl<'a, W: World> Runner<'a, W> {
         let mut open = None;
         for attempt in 0..2 {
             self.close_pin_list()?;
-            let (at, before) = self.pin_spot(pin, attempt > 0)?;
-            self.click_at(at.cx(), at.cy(), 1)?;
-            open = self.wait(0.8, |r| r.pin_lists())?;
-            if let Some(title) = open.iter().flatten().find(|e| pin_of(&e.name) == pin) {
-                let mut items = self.els(&["list item"])?;
-                items.retain(|e| e.rect.x <= title.rect.x && title.rect.x <= e.rect.right()); // x of a title is the middle of its list
-                if !items.is_empty() {
-                    return Ok((at, items, before));
+            let (mut at, mut before) = self.pin_spot(pin, attempt > 0)?;
+            if self.late_pin || attempt > 0 {
+                // A list that opened late after an earlier timeout must be closed before clicking again
+                // and must not be left in `before` or taken for the next click's list.
+                self.seen.clear();
+                if self.pin_lists()?.is_some() {
+                    self.close_pin_list()?;
+                    self.chip_box = None;
+                    (at, before) = self.pin_spot(pin, false)?;
                 }
+            }
+            self.click_at(at.cx(), at.cy(), 1)?;
+            open = self.wait(3.0, |r| {
+                let Some(lists) = r.pin_lists()? else { return Ok(None) };
+                if let Some(title) = lists.iter().find(|e| pin_of(&e.name) == pin) {
+                    let mut items = r.els(&["list item"])?;
+                    items.retain(|e| e.rect.x <= title.rect.x && title.rect.x <= e.rect.right()); // x of a title is the middle of its list
+                    return Ok((!items.is_empty()).then_some((lists, Some(items))));
+                }
+                Ok(Some((lists, None)))
+            })?;
+            if let Some((_, Some(items))) = open {
+                self.late_pin = false;
+                return Ok((at, items, before));
+            }
+            if open.is_none() {
+                self.late_pin = true;
+                self.settle(0.15)?;
             }
         }
         self.close_pin_list()?;
-        fail(open.map_or(format!("Clicking {pin} did not open its list."), |other| format!("The click on {pin} opened the list of {}, so nothing was chosen.", other[0].name)))
+        fail(open.map_or(format!("Clicking {pin} did not open its list."), |(other, _)| format!("The click on {pin} opened the list of {}, so nothing was chosen.", other[0].name)))
     }
 
     /// Click the pin and choose from the list that CubeMX draws inside the picture.
@@ -3127,10 +3150,8 @@ impl<'a, W: World> Runner<'a, W> {
             return fail(format!("The open project is {}, not a new {part} project.", q(&self.main.title)));
         }
         if !self.trustzone_matches(step)? {
-            let want = step.opt("trustzone").is_some_and(is_on);
-            let (is_, not_) = if want { ("off", "on") } else { ("on", "off") };
             self.s.untitled.clear();
-            return fail(format!("The open project has TrustZone {is_}, not {not_}; CubeMX did not create a new {part} project."));
+            return fail(format!("The open project has TrustZone on, not off; CubeMX did not create a new {part} project."));
         }
         self.begin(step);
         Ok(DONE)
@@ -3163,7 +3184,7 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// Nothing of the last project holds for this one.
     fn fresh_project(&mut self) {
-        (self.widened, self.chip, self.chip_box) = (false, None, None);
+        (self.widened, self.chip, self.chip_box, self.late_pin) = (false, None, None, false);
         self.s.pages.clear();
         self.s.seen.clear();
         self.s.failed.clear();
