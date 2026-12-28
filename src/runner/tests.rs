@@ -60,6 +60,7 @@ const SETTINGS: &[Setting] = &[
     ("FMC", "Bank 3 > Chip Select", List(&["Disable", "NE1", "NE2"]), "Disable", None),
     ("FMC", "Bank 3 > Data", List(&["Disable", "8 bits", "16 bits"]), "Disable", None),
     ("FMC", "Bank 3 > Wait", List(&["Disable", "Asynchronous"]), "Disable", None),
+    ("FMC", "Late", Param, "8", None),
     ("SAI1", "SAI A > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
     ("SAI1", "SAI A > Basic", Tick, "false", None),
     ("SAI1", "SAI B > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
@@ -2393,14 +2394,14 @@ fn a_line_without_its_bank_harms_no_other_bank() {
     // a heading that stands there twice names no group, and a parameter waits as well when a retry was unclear
     for (page, plan, untouched) in [
         ("USBX", "FS > HID > MOUSE=on; HS > HID > MOUSE=on\nUSBX: HID > MOUSE=off\nUSBX: HID > KEYBOARD=on", ["FS > HID > KEYBOARD", "HS > HID > KEYBOARD"]),
-        ("FMC", "Data=16 bits; Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Bank 1 > Wait", "Bank 2 > Data"]),
-        ("FMC", "Data=16 bits\nfmc: Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Bank 1 > Wait", "Bank 2 > Data"]),
+        ("FMC", "Data=16 bits; Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Late", "Bank 2 > Data"]),
+        ("FMC", "Data=16 bits\nfmc: Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Late", "Bank 2 > Data"]),
     ] {
         let chip = Some(Chip { ips: vec![(page.into(), "x".into())], ..Default::default() });
         let (mut w, mut s) = (Fake { chip, divider: 480, ..Fake::new() }, Session::default());
         let v = send(&mut w, &mut s, &format!("{page}: {plan}"));
         assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| n["why"].to_string().contains(UNCLEAR))), "{v:#}");
-        assert!(untouched.iter().all(|k| ["false", "Disable"].contains(&w.get(page, k).as_str())), "{v:#}");
+        assert!(untouched.iter().all(|k| ["false", "Disable", "8"].contains(&w.get(page, k).as_str())), "{v:#}");
     }
 }
 

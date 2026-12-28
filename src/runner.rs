@@ -1214,9 +1214,7 @@ impl<'a, W: World> Runner<'a, W> {
             _ => None,
         };
         if let (Ok(_) | Err(Stop::Fail(_)), Some((switch, on))) = (&seen, switch) {
-            let done = self.one_setting(switch, on);
-            self.named = None;
-            match done {
+            match self.one_setting(switch, on) {
                 Ok(DONE) => {
                     self.receipts.push(Receipt { step: format!("{}: {switch}={on} (needed for {key})", page.to_uppercase()), status: DONE, message: String::new() });
                     self.until(1.0, |r| r.find_param_tab(key).or_else(|e| if let Stop::Fail(_) = e { Ok(false) } else { Err(e) }))?;
