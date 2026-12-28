@@ -374,6 +374,14 @@ impl<'a, W: World> Runner<'a, W> {
         self.act(Act::Scroll { x, y, ticks })
     }
 
+    /// Scroll straight to a place. When the helper finds nothing there, the wheel is left.
+    fn show(&mut self, act: Act) -> R {
+        match self.act(act) {
+            Err(Stop::Fail(_)) => Ok(()),
+            other => other,
+        }
+    }
+
     fn type_into(&mut self, e: &El, text: &str) -> R {
         self.click(e)?;
         self.overwrite(text)?;
@@ -510,7 +518,7 @@ impl<'a, W: World> Runner<'a, W> {
                 if wanted.is_empty() && title == NO_DRIVE && flat.contains("project location path is invalid") {
                     wanted = "ok".into();
                 }
-                if wanted.is_empty() && is_notice(&whole, &els, &names) {
+                if wanted.is_empty() && !text.trim().is_empty() && is_notice(&whole, &els, &names) {
                     wanted = names[0].clone();
                     self.receipts.push(Receipt { step: format!("CubeMX said: {}", whole.chars().take(300).collect::<String>()), status: "ok", message: String::new() });
                 }
@@ -1250,7 +1258,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn in_mode(&mut self) -> R<Vec<El>> {
         let (mode, conf) = self.panes()?;
         let roles = ["combo box", "spin box", "check box", "radio button", "tree item"];
-        self.all("", |e| roles.contains(&e.role.as_str()) && mode.bottom() <= e.rect.cy() && e.rect.cy() < conf.y && mode.x <= e.rect.cx() && e.rect.cx() <= mode.right())
+        self.all("", |e| roles.contains(&e.role.as_str()) && !e.is("hidden") && mode.bottom() <= e.rect.cy() && e.rect.cy() < conf.y && mode.x <= e.rect.cx() && e.rect.cx() <= mode.right())
     }
 
     /// All rows of the Mode pane, also those of folded groups and those out of view.
@@ -1360,7 +1368,8 @@ impl<'a, W: World> Runner<'a, W> {
         let snap = self.look("", true)?;
         let mine = snap.tables.iter().filter(|t| {
             let r = t.table_rect;
-            r.x >= conf.x - 5 && r.right() <= conf.right() + 40 && r.right() > conf.x + 100 && (header.is_empty() || t.headers.iter().any(|h| h == header))
+            // its middle: the pane of the DMA requests can be scrolled to the side
+            r.cx() > conf.x && r.right() <= conf.right() + 40 && r.right() > conf.x + 100 && (header.is_empty() || t.headers.iter().any(|h| h == header))
         });
         Ok(mine.flat_map(|t| t.rows.iter().filter(|r| !r.is_empty()).cloned()).collect())
     }
@@ -1370,7 +1379,7 @@ impl<'a, W: World> Runner<'a, W> {
     fn reveal(&mut self, over: &str, at: Option<i32>, want: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
         let conf = self.panes()?.1;
         let form = over == "combo box"; // the pin form scrolls in a small box of its own under the table
-        let foot = self.main.rect.bottom() - 24;
+        let foot = self.main.rect.bottom();
         let mut at = at.map(|y| Act::Show { rect: Rect { x: conf.x + 40, y: y - 50, width: 10, height: 100 }, tree: false }); // with its neighbours
         let mut asked = !form;
         for way in [3, -3, 3] {
@@ -1387,8 +1396,8 @@ impl<'a, W: World> Runner<'a, W> {
                     }
                 }
                 if !std::mem::replace(&mut asked, true) {
-                    // the wheel does not move the form of a DMA request
-                    for e in all.iter().filter(|e| in_pane(e)) {
+                    // the wheel does not move the form of a DMA request; what is scrolled away has its place over or beside the pane
+                    for e in all.iter().filter(|e| in_pane(e) || e.is("hidden") && e.rect.x < conf.right()) {
                         if want(self, e)? {
                             at = Some(Act::Bring(e.rect));
                             break;
@@ -1396,10 +1405,7 @@ impl<'a, W: World> Runner<'a, W> {
                     }
                 }
                 if let Some(show) = at.take() {
-                    match self.act(show) {
-                        Ok(()) | Err(Stop::Fail(_)) => {}
-                        stop => stop?,
-                    }
+                    self.show(show)?;
                     continue;
                 }
                 let inside: Vec<&El> = all.iter().filter(|e| e.rect.y > high && conf.x <= e.rect.x && e.rect.x < conf.right() && e.rect.bottom() <= low).collect();
@@ -1910,7 +1916,13 @@ impl<'a, W: World> Runner<'a, W> {
         if !func.is_empty() {
             let redo = Step { id: self.s.id(), ..step.clone() };
             let placed = step.rank == PLACED;
-            self.todo(&format!("pin {pin}={func}"), Some(&redo), &mut |r| if placed && r.is_placed(&pin, &func)? { Ok(DONE) } else { r.pin_menu(&pin, &func) })?;
+            self.todo(&format!("pin {pin}={func}"), Some(&redo), &mut |r| {
+                if !(placed && r.is_placed(&pin, &func)?) {
+                    return r.pin_menu(&pin, &func);
+                }
+                // by the mode in this very plan, or was it there before?
+                Ok(if r.receipts.iter().any(|x| x.status == DONE && check::is_of(&func, x.step.split(':').next().unwrap_or(""))) { DONE } else { SAME })
+            })?;
             if self.first_failed(step) {
                 return Ok(());
             }
@@ -2133,14 +2145,16 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(())
     }
 
+    /// Where the row of this request is, also out of view.
+    fn dma_y(&mut self, req: &str) -> R<Option<i32>> {
+        self.row_y(&|c| c.col_header == "DMA Request" && norm(c.title()) == norm(req))
+    }
+
     /// The row of this request, scrolled into view.
-    fn dma_row(&mut self, req: &str) -> R<Option<El>> {
-        let is = |col: &str, name: &str| col == "DMA Request" && norm(name) == norm(req);
-        let Some(y) = self.row_y(&|c| is(&c.col_header, c.title()))? else { return Ok(None) };
-        match self.reveal("table cell", Some(y), &mut |_, e| Ok(e.role == "table cell" && is(&e.col_header, &e.name)))? {
-            None => fail(format!("{req} could not be scrolled into view.")),
-            row => Ok(row),
-        }
+    fn dma_row(&mut self, req: &str) -> R<El> {
+        let Some(y) = self.dma_y(req)? else { return fail(format!("There is no DMA row for {req}.")) };
+        let hit = self.reveal("table cell", Some(y), &mut |_, e| Ok(e.role == "table cell" && e.col_header == "DMA Request" && norm(&e.name) == norm(req)))?;
+        hit.map_or_else(|| fail(format!("{req} could not be scrolled into view.")), Ok)
     }
 
     fn add_dma(&mut self, ip: &str, req: &str) -> R<Status> {
@@ -2148,26 +2162,28 @@ impl<'a, W: World> Runner<'a, W> {
         if !self.tab("DMA Settings")? {
             return fail(format!("{ip} has no DMA Settings tab."));
         }
-        if self.dma_row(req)?.is_some() {
+        if self.dma_y(req)?.is_some() {
             return Ok(SAME);
         }
-        let mut cell = self.dma_row("Select")?; // left by a try that stopped
-        if cell.is_none() {
+        // the row may be there, left by a try that stopped
+        if self.dma_y("Select")?.is_none() {
             let Some(add) = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "push button" && e.name == "Add"))? else { return fail("The DMA Add button is not on screen.") };
             self.click(&add)?;
-            cell = self.wait(1.0, |r| r.dma_row("Select"))?;
+            if !self.until(1.0, |r| Ok(r.dma_y("Select")?.is_some()))? {
+                return fail("Add did not create a DMA row.");
+            }
         }
-        let Some(cell) = cell else { return fail("Add did not create a DMA row.") };
+        let cell = self.dma_row("Select")?;
         self.pick(&cell, req, false)?;
         self.guard(&[])?;
-        if !self.until(1.0, |r| Ok(r.dma_row(req)?.is_some()))? {
+        if !self.until(1.0, |r| Ok(r.dma_y(req)?.is_some()))? {
             return fail(format!("The DMA request did not become {}.", q(req)));
         }
         Ok(DONE)
     }
 
     fn set_dma(&mut self, req: &str, key: &str, val: &str) -> R<Status> {
-        let Some(row) = self.dma_row(req)? else { return fail(format!("There is no DMA row for {req}.")) };
+        let row = self.dma_row(req)?;
         self.select_row(&row)?;
         let conf = self.panes()?.1;
         let cells = self.all("", |e| e.role == "table cell" && e.row_label == row.row_label && (e.rect.y - row.rect.y).abs() < 4)?;
@@ -2556,7 +2572,12 @@ impl<'a, W: World> Runner<'a, W> {
         if !at.is("enabled") {
             return fail(format!("{source} is greyed out in {}; switch its peripheral or oscillator on first.", head.name));
         }
-        // peripheral muxes sit further down the clock tree; scroll into view before clicking
+        // peripheral muxes sit further down the clock tree, and in a small window to the right; scroll into view before clicking
+        if at.is("hidden") {
+            self.show(Act::Bring(at.rect))?;
+            head = self.mux(names)?.unwrap_or(head);
+            at = self.mux_radio(&head, source)?.unwrap_or(at);
+        }
         let (top_y, bot_y) = (self.main.rect.y + 180, self.main.rect.bottom() - 40);
         for _ in 0..24 {
             let cy = at.rect.cy();
@@ -4211,9 +4232,11 @@ fn plain(text: &str) -> String {
     words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Something that CubeMX only says: one button, nothing to choose from, and no word of trouble. The answer passes it on.
+/// Something that CubeMX only says: one button, also counting those that are greyed out, nothing to choose from or to
+/// fill in, and no word of trouble. The answer passes it on.
 fn is_notice(text: &str, els: &[El], buttons: &[String]) -> bool {
-    let choice = els.iter().any(|e| ["radio button", "check box", "combo box"].contains(&e.role.as_str()));
+    let choice = els.iter().any(|e| ["radio button", "check box", "combo box"].contains(&e.role.as_str()) || e.role == "text" && e.is("editable"))
+        || els.iter().filter(|e| e.role == "push button" && !e.name.is_empty()).count() > 1;
     let trouble = re!(r"(?i)error|fail|problem|invalid|conflict|wrong|missing|lost|remov|reset|unable|cannot|can.t|could not|not (?:found|possible|allowed|supported|available)");
     matches!(buttons, [one] if ["ok", "close"].contains(&norm(one).as_str())) && !choice && !session::must_ask_user(text) && !trouble.is_match(text)
 }

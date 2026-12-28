@@ -177,6 +177,10 @@ struct Fake {
     form_in_view: bool,
     /// The list cannot be scrolled.
     stuck: bool,
+    /// The right part of the clock page is out of view.
+    clock_cut: bool,
+    /// More controls on the page.
+    more: Vec<El>,
 }
 
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
@@ -298,7 +302,14 @@ impl Fake {
             let val = Some(self.get(&self.page, self.pin)).filter(|v| !v.is_empty()).unwrap_or("Normal".into());
             let mut e = El { col_header: self.pin.into(), items: vec!["Normal".into(), "Circular".into()], ..el("combo box", "Mode", &val, [600, if self.form_in_view { foot + 20 } else { 1200 }, 100, 20]) };
             e.states.extend((!self.form_in_view).then(|| "hidden".into()));
-            if self.list == self.pin {
+            let mut add = el("push button", "Add", "", [420, if self.form_in_view { 300 } else { foot + 5 }, 60, 20]);
+            add.states.extend(self.form_in_view.then(|| "hidden".into()));
+            let mut tab = el("page tab", "DMA Settings", "", [400, self.divider + 25, 190, 20]);
+            tab.states.push("selected".into());
+            out.extend([add, tab]);
+            if self.list == "Select" {
+                out.push(el("list item", "NEW", "", [1100, 300, 200, 20]));
+            } else if self.list == self.pin {
                 out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
             }
             out.push(e);
@@ -360,6 +371,7 @@ impl Fake {
                 let y = 585 + 25 * i as i32;
                 let on = clock("lptim1_mux", "MSIK") == *src;
                 out.extend([el("label", src, "", [1380, y, 40, 16]), El { checked_state: on.to_string(), ..el("radio button", "", "", [1425, y + 4, 16, 16]) }]);
+                out.last_mut().unwrap().states.extend(self.clock_cut.then(|| "hidden".into()));
             }
             for (i, (name, role, value)) in [("SYSCLK (MHz)", "text", clock("hz", "16")), ("AHB Prescaler", "combo box", "/ 1".into()), ("HCLK (MHz)", "text", clock("hz", "16"))].into_iter().enumerate() {
                 let x = 800 + 100 * i as i32;
@@ -410,6 +422,7 @@ impl Fake {
             out.push(e);
         }
         out.extend(if self.pins.is_empty() { vec![] } else { self.pin_list() });
+        out.extend(self.more.clone());
         let on = |n: &&&str| self.page == "GPDMA1" && (**n == "All Channels" || self.get("GPDMA1", &format!("Channel {} - 2 Words Internal FIFO", &n[2..])).starts_with("Standard"));
         for (i, name) in ["All Channels", "CH1", "CH0"].iter().filter(on).enumerate() {
             let mut tab = el("page tab", name, "", [400 + 100 * i as i32, self.divider + 25, 90, 20]);
@@ -534,6 +547,10 @@ impl Fake {
                 "Stuck" => {}
                 _ => self.tab = "Hidden".into(),
             },
+            "push button" if e.name == "Add" => {
+                assert!(!e.is("hidden"), "a click on nothing");
+                self.pins.push("Select");
+            }
             "push button" if e.name == "Best fit" => {
                 self.best_fit_clicks += 1;
                 self.chip_rect = Some([1231, 333, 1799, 901]);
@@ -557,6 +574,7 @@ impl Fake {
             "spin box" => (self.focus, self.typed) = (e.col_header, e.value),
             "radio button" if self.dialog().is_some() => self.typed = e.name,
             "radio button" => {
+                assert!(!e.is("hidden"), "a click on nothing");
                 if e.rect.x > 1000 {
                     let src = if e.rect.y < 600 { "MSIK" } else { "LSE" };
                     self.set.insert("lptim1_mux".into(), src.into());
@@ -576,6 +594,11 @@ impl Fake {
                     self.dialogs.push_back(("Notice", "Reverted by CubeMX", &["OK"]));
                 }
             }
+            "list item" if list == "Select" => {
+                self.pins.retain(|p| *p != "Select");
+                self.pins.push("NEW");
+                self.pin = "NEW";
+            }
             "list item" if !list.is_empty() => {
                 let page = self.page.clone();
                 self.put(&page, &list, &e.name);
@@ -590,7 +613,10 @@ impl Fake {
                 }
                 self.search = String::new();
             }
-            "table cell" if e.col_header == self.list_head() => self.pin = self.pins[e.row as usize],
+            "table cell" if e.col_header == self.list_head() => {
+                self.pin = self.pins[e.row as usize];
+                self.list = if self.pin == "Select" { "Select".into() } else { String::new() };
+            }
             "table cell" if self.folded.contains(&e.name.as_str()) => {
                 let i = self.folded.iter().position(|f| *f == e.name).unwrap();
                 self.folded.remove(i);
@@ -719,7 +745,9 @@ impl World for Fake {
             if !self.pins.is_empty() {
                 let cell = |i: usize, head: &str, text: String| Cell { col_header: head.into(), name: text, selected: self.pin == self.pins[i], screen_y: self.divider + 70 + 20 * i as i32 - self.pins_up, ..Default::default() };
                 let rows = (0..self.pins.len()).map(|i| vec![cell(i, self.list_head(), self.pins[i].into()), cell(i, "User Label", self.get("GPIO", self.pins[i]))]).collect();
-                s.tables = vec![Table { headers: vec![self.list_head().into(), "User Label".into()], rows, ..s.tables[0].clone() }];
+                let mut rect = s.tables[0].table_rect;
+                rect.x -= if self.form_in_view { 100 } else { 0 }; // its pane was scrolled to the side too
+                s.tables = vec![Table { headers: vec![self.list_head().into(), "User Label".into()], rows, table_rect: rect }];
             }
         }
         Some(s)
@@ -781,6 +809,8 @@ impl World for Fake {
             }
             Act::Show { rect, .. } => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
             Act::Bring(r) if self.dma && r.y == 1200 => self.form_in_view = true,
+            Act::Bring(r) if self.clock_cut && r.x == 1425 => self.clock_cut = false,
+            Act::Bring(r) if self.dma && r.y == 300 => self.form_in_view = false,
             Act::Bring(_) => return Err("nothing to scroll at this point".into()),
             Act::Unfold { .. } => self.groups_open = true,
             Act::Refresh(on) => self.no_refresh = !on,
@@ -1539,6 +1569,8 @@ fn a_mode_places_the_signals_that_have_one_pin() {
     let v = send(&mut w, &mut s, "new STM32F429ZIT6\npin PB1=SPI1_SCK\nSPI1: Mode=Full-Duplex Master");
     let did: Vec<&str> = steps(&v).into_iter().filter(|s| s.contains("SPI1")).collect();
     assert!(v["status"] == "applied" && did == ["applied: SPI1: Mode=Full-Duplex Master", "applied: pin PB1=SPI1_SCK"], "{v:#}");
+    let v = send(&mut w, &mut s, "pin PB1=SPI1_SCK\nSPI1: Mode=Full-Duplex Master");
+    assert!(steps(&v) == ["already_set: SPI1: Mode=Full-Duplex Master", "already_set: pin PB1=SPI1_SCK"], "{v:#}");
     // without the mode in the plan, or with a second pin that can have it, the pin comes first as before
     chip.pins[1].2.push("SPI1_SCK".into());
     assert!(!one_place(&chip, &step("pin PB1=SPI1_SCK")));
@@ -2182,7 +2214,7 @@ fn a_notice_is_no_question() {
     w.dialogs.push_back(("Configuration warning", "The write FIFO enable/disable feature applies to all NOR/PSRAM banks.", &["OK"]));
     let v = send(&mut w, &mut s, "TSC: Width=8 bits");
     assert!(v["status"] == "applied" && w.pressed == ["Configuration warning: OK"] && steps(&v).iter().any(|s| s.contains("CubeMX said: Configuration warning") && s.contains("all NOR/PSRAM banks")), "{v:#}");
-    for (title, text, buttons) in [("Warning", "The pin conflict cannot be solved", &["OK"][..]), ("Warning", "Your pins will be reset", &["OK"]), ("Warning", "Go on with the other pins?", &["OK", "Cancel"]), ("Update", "A new package was installed", &["OK"])] {
+    for (title, text, buttons) in [("Warning", "The pin conflict cannot be solved", &["OK"][..]), ("Warning", "Your pins will be reset", &["OK"]), ("Warning", "Go on with the other pins?", &["OK", "Cancel"]), ("Update", "A new package was installed", &["OK"]), ("Warning", "Two banks are used", &["OK", "Finish"]), ("Warning", "", &["OK"])] {
         w.dialogs.push_back((title, text, buttons));
         let v = send(&mut w, &mut s, "TSC: Width=24 bits");
         assert!(v["status"] == "needs_user_decision" && w.dialogs.len() == 1, "{v:#}");
@@ -2253,7 +2285,8 @@ fn ambiguous_rows_in_a_section_and_unknown_clock_options_fail_instead_of_guessin
     // Unknown clock option (typo) must fail instead of returning applied
     let v = send(&mut w, &mut s, "new STM32F429ZIT6\nclock hcl=84");
     assert!(v["status"] == "not_applied" && v["not_done"].to_string().contains("Unknown clock option"), "{v:#}");
-    // Peripheral clock mux works and sets its radio button
+    // Peripheral clock mux works and sets its radio button, also when it is out of view
+    w.clock_cut = true;
     let v = send(&mut w, &mut s, "clock lptim1=LSE");
     assert!(v["status"] == "applied" && w.set.get("lptim1_mux").map(String::as_str) == Some("LSE"), "{v:#}");
     // Ambiguous partial name inside a section must fail instead of silently picking the first row
@@ -2796,9 +2829,22 @@ fn a_dma_request_out_of_view_is_scrolled_to_and_never_added_twice() {
     // the row and its form are both out of view
     assert_eq!(r.set_dma("REQ18", "Mode", "Circular").ok(), Some(DONE));
     assert_eq!((r.w.get("TIM2", "REQ0").as_str(), r.w.get("TIM2", "REQ18").as_str()), ("", "Circular"));
-    assert!(matches!(r.dma_row("REQ99"), Ok(None)));
-    // "there is no such row" would press Add again
+    // now the form is in view, and the Add button is not
+    assert_eq!(r.add_dma("TIM2", "NEW").ok(), Some(DONE));
+    assert_eq!((r.w.pins.len(), r.w.pins[20]), (21, "NEW"));
+    // a row that cannot be shown is there all the same
     (r.w.stuck, r.w.pins_up) = (true, 0);
     r.seen.clear();
-    assert!(matches!(r.dma_row("REQ18"), Err(Stop::Fail(why)) if why.contains("could not be scrolled into view")));
+    assert_eq!((r.add_dma("TIM2", "NEW").ok(), r.w.pins.len()), (Some(SAME), 21));
+    assert!(matches!(r.set_dma("NEW", "Mode", "Circular"), Err(Stop::Fail(why)) if why.contains("could not be scrolled into view")));
+}
+
+/// The form of a DMA request that is scrolled up has its place behind the Mode pane.
+#[test]
+fn a_hidden_control_is_none_of_the_mode_pane() {
+    let mut w = Fake { page: "SPI1".into(), ..Fake::new() };
+    w.more = vec![el("combo box", "Mode", "Normal", [600, 300, 100, 20])];
+    w.more[0].states.push("hidden".into());
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.in_mode().is_ok_and(|all| all.iter().filter(|e| e.name == "Mode").count() == 1));
 }

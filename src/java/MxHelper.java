@@ -706,16 +706,23 @@ public final class MxHelper {
     private static void handleShow(HttpExchange ex) throws IOException {
         act(ex, q -> {
             Rectangle r = new Rectangle(parseInt(q.get("x"), -1), parseInt(q.get("y"), -1), parseInt(q.get("width"), 1), parseInt(q.get("height"), 1));
-            javax.swing.JComponent at = "1".equals(q.get("exact")) ? placed(keyWindow(), r)
-                    : rowsAt(keyWindow(), "1".equals(q.get("tree")) ? JTree.class : JTable.class, r.x, r.y + r.height / 2);
-            if (at == null) return "nothing to scroll at this point";
-            Point o = at.getLocationOnScreen();
-            // first with its neighbours, then itself in case the pane is too low for them
-            for (Rectangle part : new Rectangle[] {r, new Rectangle(r.x, r.y + r.height / 2 - 8, r.width, 16)}) {
-                part.translate(-o.x, -o.y);
-                // one pane may be in another, and Swing scrolls only the inner one
-                for (Component c = at.getParent(); c != null; c = c.getParent()) {
-                    if (c instanceof JViewport) ((JViewport) c).scrollRectToVisible(SwingUtilities.convertRectangle(at, part, c));
+            boolean exact = "1".equals(q.get("exact"));
+            List<Component> all = exact ? placed(keyWindow(), r) : rowsAt(keyWindow(), "1".equals(q.get("tree")) ? JTree.class : JTable.class, r.x, r.y + r.height / 2);
+            if (all.isEmpty()) return "nothing to scroll at this point";
+            // first with its neighbours, then just the middle in case the pane is too small for them
+            int x = r.x + r.width / 2 - 8, more = exact ? 40 : 0;
+            Rectangle wide = new Rectangle(x, r.y - more, 16, r.height + 2 * more), mid = new Rectangle(x, r.y + r.height / 2 - 8, 16, 16);
+            List<Point> from = new ArrayList<>();
+            for (Component at : all) from.add(at.getLocationOnScreen());
+            for (int i = 0; i < all.size(); i++) {
+                Component at = all.get(i);
+                for (Rectangle part : new Rectangle[] {wide, mid}) {
+                    // a table from its left end, where the names are
+                    Rectangle in = new Rectangle(at instanceof JTable ? 0 : part.x - from.get(i).x, part.y - from.get(i).y, part.width, part.height);
+                    // one pane may be in another, and Swing scrolls only the inner one
+                    for (Component c = at.getParent(); c != null; c = c.getParent()) {
+                        if (c instanceof JViewport) ((JViewport) c).scrollRectToVisible(SwingUtilities.convertRectangle(at, in, c));
+                    }
                 }
             }
             return "";
@@ -725,9 +732,11 @@ public final class MxHelper {
     /** Open every group of the tree at this point, if there is one. */
     private static void handleUnfold(HttpExchange ex) throws IOException {
         act(ex, q -> {
-            JTree tree = (JTree) rowsAt(keyWindow(), JTree.class, parseInt(q.get("x"), -1), parseInt(q.get("y"), -1));
-            for (int i = 0; tree != null && i < tree.getRowCount() && i < MAX_TREE_ROWS; i++) {
-                if (tree.isCollapsed(i)) tree.expandRow(i);
+            for (Component at : rowsAt(keyWindow(), JTree.class, parseInt(q.get("x"), -1), parseInt(q.get("y"), -1))) {
+                JTree tree = (JTree) at;
+                for (int i = 0; i < tree.getRowCount() && i < MAX_TREE_ROWS; i++) {
+                    if (tree.isCollapsed(i)) tree.expandRow(i);
+                }
             }
             return "";
         });
@@ -758,37 +767,31 @@ public final class MxHelper {
     /** Our own mark; CubeMX itself writes 1 or 3 after a download, and asks only for 0. */
     private static final int HELD = 9;
 
-    /** The table or tree that this point belongs to, whether that part of it is in view or not: one with a part in view goes first. */
-    private static javax.swing.JComponent rowsAt(Component c, Class<?> kind, int px, int py) {
-        javax.swing.JComponent at = rowsAt(c, kind, px, py, true);
-        return at != null ? at : rowsAt(c, kind, px, py, false);
+    /**
+     * The tables or trees that this point belongs to, whether that part of them is in view or not; those with a part in
+     * view go first. A long table reaches under the next one, so there can be two, and scrolling both does no harm.
+     */
+    private static List<Component> rowsAt(Component c, Class<?> kind, int px, int py) {
+        List<Component> all = showing(c, x -> kind.isInstance(x) && screenBounds(x) != null && screenBounds(x).contains(px, py));
+        List<Component> seen = new ArrayList<>(all);
+        seen.removeIf(x -> ((JComponent) x).getVisibleRect().isEmpty());
+        return seen.isEmpty() ? all : seen;
     }
 
-    private static javax.swing.JComponent rowsAt(Component c, Class<?> kind, int px, int py, boolean inView) {
-        if (c == null || !c.isShowing()) return null;
-        if (kind.isInstance(c)) {
-            Rectangle all = screenBounds(c), seen = ((javax.swing.JComponent) c).getVisibleRect();
-            return all != null && all.contains(px, py) && !(inView && seen.isEmpty()) ? (javax.swing.JComponent) c : null;
-        }
-        if (c instanceof Container) {
-            for (Component in : ((Container) c).getComponents()) {
-                javax.swing.JComponent at = rowsAt(in, kind, px, py, inView);
-                if (at != null) return at;
-            }
-        }
-        return null;
+    /** The control with just this place. */
+    private static List<Component> placed(Component c, Rectangle r) {
+        List<Component> all = showing(c, x -> x instanceof JComponent && r.equals(screenBounds(x)));
+        return all.isEmpty() ? all : all.subList(0, 1);
     }
 
-    private static javax.swing.JComponent placed(Component c, Rectangle r) {
-        if (c == null || !c.isShowing()) return null;
-        if (c instanceof javax.swing.JComponent && r.equals(screenBounds(c))) return (javax.swing.JComponent) c;
+    private static List<Component> showing(Component c, java.util.function.Predicate<Component> is) {
+        List<Component> to = new ArrayList<>();
+        if (c == null || !c.isShowing()) return to;
+        if (is.test(c)) to.add(c);
         if (c instanceof Container) {
-            for (Component in : ((Container) c).getComponents()) {
-                javax.swing.JComponent at = placed(in, r);
-                if (at != null) return at;
-            }
+            for (Component in : ((Container) c).getComponents()) to.addAll(showing(in, is));
         }
-        return null;
+        return to;
     }
 
     private static void handleType(HttpExchange ex) throws IOException {
@@ -2181,7 +2184,7 @@ public final class MxHelper {
 
         for (int r = firstRow; r <= lastRow && counts[0] < maxElements; r++) {
             Rectangle rowCheck = table.getCellRect(r, 0, false);
-            // a click goes to the middle of a row; when that is hidden it would hit what lies over it
+            // a click goes to the middle of a cell; when that is hidden it would hit what lies over it
             if (!visRect.contains(visRect.x, rowCheck.y + rowCheck.height / 2)) continue;
             String rowLabel = "";
             for (int c = 0; c < colCount && counts[0] < maxElements; c++) {
@@ -2189,7 +2192,8 @@ public final class MxHelper {
                 if (c == 0) {
                     rowLabel = !cd.name.isEmpty() ? cd.name : cd.value;
                 }
-                if (scopeRect != null && !cd.physRect.intersects(scopeRect)) {
+                Rectangle cell = table.getCellRect(r, c, false);
+                if (!visRect.contains(cell.x + cell.width / 2, visRect.y) || scopeRect != null && !cd.physRect.intersects(scopeRect)) {
                     continue;
                 }
                 String colHeader = headers[c];

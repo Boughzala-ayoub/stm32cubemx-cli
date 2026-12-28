@@ -118,6 +118,53 @@ public class HangTest {
         ask("show?exact=1&x=" + p.x + "&y=" + p.y + "&width=90&height=20");
         SwingUtilities.invokeAndWait(() -> {});
         ok &= !ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").matches(hidden);
+        ok &= far.getVisibleRect().height == 20;
+        // the list of tasks is long and reaches under the list of queues
+        JTable tasks = new JTable(50, 1), queues = new JTable(50, 1);
+        JComboBox<String> wide = new JComboBox<>(new String[] {"wide"});
+        SwingUtilities.invokeAndWait(() -> {
+            JPanel both = new JPanel(null), form = new JPanel(null);
+            JScrollPane top = new JScrollPane(tasks), low = new JScrollPane(queues), side = new JScrollPane(form);
+            top.setBounds(0, 0, 180, 100);
+            low.setBounds(0, 110, 180, 100);
+            side.setBounds(0, 220, 180, 60);
+            form.setPreferredSize(new java.awt.Dimension(900, 30));
+            wide.setBounds(0, 0, 800, 20);
+            form.add(wide);
+            both.setPreferredSize(new java.awt.Dimension(180, 290));
+            both.add(top);
+            both.add(low);
+            both.add(side);
+            f.setContentPane(both);
+            f.pack();
+        });
+        pause(500);
+        p = queues.getLocationOnScreen();
+        ask("show?x=" + (p.x + 5) + "&y=" + (p.y + 20 * queues.getRowHeight()) + "&width=10&height=" + queues.getRowHeight());
+        p = wide.getLocationOnScreen();
+        ask("show?exact=1&x=" + p.x + "&y=" + p.y + "&width=800&height=20");
+        SwingUtilities.invokeAndWait(() -> {});
+        ok &= queues.getVisibleRect().contains(5, 20 * queues.getRowHeight() + 8) && wide.getVisibleRect().contains(400, 10);
+        // a pane that was scrolled to the side: the names are out of view and come back with their row
+        JTable table2 = new JTable(5, 2);
+        JScrollPane pane = new JScrollPane(table2);
+        SwingUtilities.invokeAndWait(() -> {
+            table2.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+            for (int i = 0; i < 2; i++) table2.getColumnModel().getColumn(i).setPreferredWidth(150);
+            table2.setValueAt("name", 1, 0);
+            table2.setValueAt("other", 1, 1);
+            table2.setPreferredScrollableViewportSize(new java.awt.Dimension(200, 90));
+            f.setContentPane(pane);
+            f.pack();
+            pane.getViewport().setViewPosition(new java.awt.Point(100, 0));
+        });
+        pause(500);
+        seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
+        ok &= !seen.contains("\"name\":\"name\"") && seen.contains("\"name\":\"other\"");
+        p = pane.getLocationOnScreen();
+        ask("show?x=" + (p.x + 40) + "&y=" + (table2.getLocationOnScreen().y + table2.getRowHeight()) + "&width=10&height=" + table2.getRowHeight());
+        SwingUtilities.invokeAndWait(() -> {});
+        ok &= ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").contains("\"name\":\"name\"");
         SwingUtilities.invokeAndWait(f::dispose);
         return ok;
     }
