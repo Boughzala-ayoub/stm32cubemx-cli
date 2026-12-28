@@ -134,6 +134,8 @@ struct Fake {
     no_refresh: bool,
     /// When set, Pinout view shows Best fit and paints a chip box here; Best fit resets it to [1231, 333, 1799, 901].
     chip_rect: Option<[i32; 4]>,
+    /// Optional synthetic 1920x1080 RGB picture used by picture() instead of the default chip_rect border.
+    custom_rgb: Option<Vec<u8>>,
     /// Number of snapshots a HCLK search keeps a modal "Searching..." dialog open before updating hz.
     search_ticks: u32,
     pending_hz: Option<String>,
@@ -663,6 +665,9 @@ impl World for Fake {
         Ok(())
     }
     fn picture(&mut self) -> Option<Picture> {
+        if let Some(rgb) = &self.custom_rgb {
+            return Some(Picture { ox: 0, oy: 0, w: 1920, h: 1080, rgb: rgb.clone() });
+        }
         let mut rgb = vec![255; 1920 * 1080 * 3];
         if let Some(tab) = self.elements().iter().find(|e| self.red_clock && self.tab != "LPBAM" && e.role == "page tab" && e.name == TOPS[1]) {
             for y in tab.rect.y..tab.rect.bottom() {
@@ -2251,4 +2256,94 @@ fn new_fails_clearly_when_old_project_stays_open() {
     r.starting_old = Some(("STM32CubeMX old.ioc: STM32F446RETx".into(), Some("gen3".into())));
     let step = parse_plan("new STM32F429ZIT6; trustzone=on").unwrap().remove(0);
     assert_eq!(r.new_loads("STM32F429ZIT6", &step).ok(), Some(DONE));
+}
+
+/// QFN packages (UFQFPN/VFQFPN/UQFN/VQFPN) mix pin colours with the grey body (never matching PIN_COLOURS) and paint
+/// signal/user labels outside all four edges. pin_spot must still recognise the chip square and hit pins on all 4 sides.
+#[test]
+fn qfn_chip_box_finds_blended_pins_and_ignores_outside_labels() {
+    let chip = Chip {
+        part: "STM32WBA52CGUx".into(),
+        package: "UFQFPN48".into(),
+        pins: vec![
+            ("PB12".into(), "1".into(), vec!["GPIO_Output".into()]),
+            ("PA0".into(), "13".into(), vec!["GPIO_Output".into()]),
+            ("PA15".into(), "25".into(), vec!["GPIO_Output".into()]),
+            ("PA10".into(), "45".into(), vec!["GPIO_Output".into()]),
+        ],
+        ..Default::default()
+    };
+    let mut rgb = vec![255; 1920 * 1080 * 3];
+    let mut put = |x: i32, y: i32, c: [u8; 3]| {
+        let i = ((y * 1920 + x) * 3) as usize;
+        rgb[i..i + 3].copy_from_slice(&c);
+    };
+    // Draw a synthetic 410x410 UFQFPN48 chip at [1308, 412, 1718, 822]: grey body, blended gradient pins, white ST logo in center, 1px fringe.
+    for y in 412..822 {
+        for x in 1308..1718 {
+            let border = y == 412 || y == 821 || x == 1308 || x == 1717;
+            let logo = (1450..1580).contains(&x) && (560..670).contains(&y);
+            let pin_band = !(1354..1672).contains(&x) || !(458..776).contains(&y);
+            let c = if border {
+                [28, 29, 30]
+            } else if logo {
+                [255, 255, 255]
+            } else if pin_band {
+                [159 - ((y - 412) / 40) as u8, 168 - ((y - 412) / 40) as u8, 173 - ((y - 412) / 40) as u8]
+            } else {
+                [120, 126, 130]
+            };
+            put(x, y, c);
+        }
+    }
+    // 1px anti-aliased light grey fringe around the chip border (like CubeMX paints)
+    for x in 1307..1719 {
+        put(x, 411, [242, 242, 242]);
+        put(x, 822, [243, 243, 243]);
+    }
+    for y in 411..823 {
+        put(1307, y, [240, 240, 240]);
+        put(1718, y, [236, 236, 236]);
+    }
+    // Draw pin labels ("LED_A", "GPIO_Output") outside all four sides of the QFN chip
+    for dx in 0..70 {
+        for dy in 0..9 {
+            if dx % 6 < 4 && dy % 3 != 1 {
+                put(1225 + dx, 467 + dy, [20, 20, 20]); // left label
+                put(1730 + dx, 758 + dy, [20, 20, 20]); // right label
+            }
+        }
+    }
+    for dy in 0..55 {
+        for dx in 0..9 {
+            if dy % 6 < 4 && dx % 3 != 1 {
+                put(1365 + dx, 834 + dy, [20, 20, 20]); // bottom label
+                put(1490 + dx, 345 + dy, [20, 20, 20]); // top label
+            }
+        }
+    }
+    let mut w = Fake {
+        title: "STM32CubeMX Untitled: STM32WBA52CGUx".into(),
+        chip: Some(chip),
+        chip_rect: Some([1308, 412, 1718, 822]),
+        custom_rgb: Some(rgb),
+        ..Fake::new()
+    };
+    let mut r = Runner::new(&mut w, Session::default());
+    assert!(r.refresh().is_ok());
+    // All four sides must resolve cleanly with exact QFN geometry (pitch = 410 / 15.5 = 26.45, depth = 46.29)
+    let (pb12, _) = r.pin_spot("PB12", false).ok().expect("left QFN pin PB12 must be found");
+    let (pa0, _) = r.pin_spot("PA0", false).ok().expect("bottom QFN pin PA0 must be found");
+    let (pa15, _) = r.pin_spot("PA15", false).ok().expect("right QFN pin PA15 must be found");
+    let (pa10, _) = r.pin_spot("PA10", false).ok().expect("top QFN pin PA10 must be found");
+    assert!((pb12.cx() - 1331).abs() <= 2 && (pb12.cy() - 472).abs() <= 2, "PB12={pb12:?}");
+    assert!((pa0.cx() - 1368).abs() <= 2 && (pa0.cy() - 799).abs() <= 2, "PA0={pa0:?}");
+    assert!((pa15.cx() - 1695).abs() <= 2 && (pa15.cy() - 762).abs() <= 2, "PA15={pa15:?}");
+    assert!((pa10.cx() - 1447).abs() <= 2 && (pa10.cy() - 435).abs() <= 2, "PA10={pa10:?}");
+    for pkg in ["UFQFPN20", "UFQFPN48", "VFQFPN68", "UQFN32", "VQFPN68"] {
+        assert!(is_qfn(pkg), "{pkg}");
+    }
+    for pkg in ["LQFP144", "TFBGA240", "SO8N", "WLCSP64"] {
+        assert!(!is_qfn(pkg), "{pkg}");
+    }
 }
