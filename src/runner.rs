@@ -142,6 +142,7 @@ pub struct Runner<'a, W: World> {
     round: Round,
     defer_mode: bool,
     fit: Fit, // of the control that mode_control found last
+    setting: u64, // the number of the one at work
     main: Win,
     nvic: String,
     widened: bool,
@@ -188,6 +189,7 @@ impl<'a, W: World> Runner<'a, W> {
             round: Round::First,
             defer_mode: false,
             fit: Fit::Sure,
+            setting: 0,
             main: Win::default(),
             nvic: String::new(),
             widened: false,
@@ -1023,10 +1025,6 @@ impl<'a, W: World> Runner<'a, W> {
         }
     }
 
-    fn redo_of(&mut self, target: &str, key: &str, val: &str) -> Step {
-        Step { id: self.s.id(), kind: "set".into(), line: format!("{target}: {key}={val}"), target: target.into(), opts: vec![(key.into(), val.into())], rank: 3.0, learned: vec![] }
-    }
-
     fn op(&mut self, step: &Step) -> R {
         loop {
             let n = self.receipts.len();
@@ -1081,30 +1079,33 @@ impl<'a, W: World> Runner<'a, W> {
         // channel only, and with all of them on it is clear that the line does not say which
         let st = self.names_of(&target)?;
         let is_value = |k: &str| bare(k) == k && st.as_ref().is_some_and(|n| !n.has_field(k) && n.has_param(k.rsplit('>').next().unwrap_or(k)));
-        step.opts.sort_by_key(|(k, _)| (norm(k) != "context", is_value(k)));
+        let mut opts: Vec<(u64, &(String, String))> = (step.id..).zip(&step.opts).collect();
+        opts.sort_by_key(|(_, (k, _))| (norm(k) != "context", is_value(k)));
         let mut modes = self.round == Round::First;
-        for (idx, (key, val)) in step.opts.iter().enumerate() {
+        for (idx, (id, (key, val))) in opts.iter().enumerate() {
+            if modes && is_value(key) {
+                modes = false;
+                self.modes_again(&target)?;
+            }
             // an unclear line stays so in the second pass, and the group of those after it is not clear either
-            let line = format!("{target}: {key}={val}");
-            let no_group = !bare(key).contains('>') && !st.as_ref().is_some_and(|n| n.is_one(bare(key)));
+            let no_group = match st.as_ref().map_or(0, |n| n.groups(bare(key))) {
+                0 => !bare(key).contains('>'),
+                groups => groups > 1,
+            };
             let unclear = |r: &Receipt| r.status == BAD && r.message.contains(UNCLEAR) && r.step.split_once(": ").is_some_and(|(page, _)| norm(page) == norm(&target));
-            let why = match self.s.twins.unclear.get(&line) {
+            let why = match self.s.twins.unclear.get(id) {
                 Some(why) => why.clone(),
                 None if no_group && self.receipts.iter().any(unclear) => format!("Not tried: another line for {target} {UNCLEAR}, so it is not clear where this one belongs."),
                 None => String::new(),
             };
             if !why.is_empty() {
-                self.receipts.push(Receipt { step: line, status: BAD, message: why });
+                self.receipts.push(Receipt { step: format!("{target}: {key}={val}"), status: BAD, message: why });
                 continue;
             }
-            if modes && is_value(key) {
-                modes = false;
-                self.modes_again(&target)?;
-            }
             let rule = step.learned.iter().find(|l| l.key == *key && l.val == *val).cloned();
-            let more_modes = modes && !is_value(key) && step.opts[idx + 1..].iter().any(|(k, _)| !is_value(k));
+            let more_modes = modes && !is_value(key) && opts[idx + 1..].iter().any(|(_, (k, _))| !is_value(k));
             self.defer_mode = more_modes;
-            let res = self.one_line(&target, key, val, if rule.is_some() { " (learned)" } else { "" });
+            let res = self.one_line(*id, &target, key, val, if rule.is_some() { " (learned)" } else { "" });
             self.defer_mode = false;
             res?;
             if let Some(l) = rule
@@ -1114,11 +1115,11 @@ impl<'a, W: World> Runner<'a, W> {
                 if (&l.was_key, &l.was_val) != (key, val) {
                     self.receipts.pop();
                     self.s.failed.pop();
-                    self.one_line(&target, &l.was_key, &l.was_val, "")?;
+                    self.one_line(*id, &target, &l.was_key, &l.was_val, "")?;
                 }
             }
             if let Some(r) = self.receipts.last().filter(|r| r.status == BAD && r.message.contains(UNCLEAR)) {
-                self.s.twins.unclear.insert(line, r.message.clone());
+                self.s.twins.unclear.insert(*id, r.message.clone());
             }
         }
         if modes && step.opts.len() > 1 {
@@ -1137,10 +1138,11 @@ impl<'a, W: World> Runner<'a, W> {
         done.map(|_| ())
     }
 
-    fn one_line(&mut self, target: &str, key: &str, val: &str, note: &str) -> R {
-        let redo = self.redo_of(target, key, val);
+    fn one_line(&mut self, id: u64, target: &str, key: &str, val: &str, note: &str) -> R {
+        let redo = Step { id, kind: "set".into(), line: format!("{target}: {key}={val}"), target: target.into(), opts: vec![(key.into(), val.into())], rank: 3.0, learned: vec![] };
         self.todo(&format!("{}{note}", redo.line), Some(&redo), &mut |r| {
             r.open_page(target)?;
+            r.setting = id;
             r.one_setting(key, val)
         })
     }
@@ -1160,8 +1162,11 @@ impl<'a, W: World> Runner<'a, W> {
         // folded away it must not lose against parameters with a longer name, such as 'Audio Mode' for 'Mode'
         let sure = self.names()?.is_some_and(|n| n.has_field(key) && !n.has_param(key.rsplit('>').next().unwrap_or(key)));
         // a line keeps to the group that it took, whatever the others have by now
-        let id = [&page, &norm(key), &norm(val)].map(String::as_str).join("|");
-        let at = self.s.twins.took.get(&id).map_or(key.to_string(), |(group, _)| in_group(group, key));
+        let id = format!("{}|{}", self.setting, norm(key));
+        let at = self.s.twins.took.get(&id).map_or(key.to_string(), |(group, _)| if group.is_empty() { String::new() } else { in_group(group, key) });
+        if at.is_empty() {
+            return Ok(SAME); // it had nothing to do in the first pass
+        }
         let mut found = self.mode_control(&at, val, sure)?;
         if found.is_none() && norm(key) == "debug" && page == "sys" {
             self.open_page("DEBUG")?; // H7 and U5 have it on a page of its own
@@ -1345,23 +1350,35 @@ impl<'a, W: World> Runner<'a, W> {
         let (page, group) = (self.page()?, e.col_header.clone());
         let place = in_group(&group, label(&e));
         let at = format!("{page}|{}", norm(&place));
-        let took = match self.fit {
+        if self.fit == Fit::Any && !group.is_empty() && holds(&e, val) {
+            self.s.twins.took.insert(id, Default::default());
+            return Ok(SAME);
+        }
+        let how = match self.fit {
             _ if group.is_empty() => None,
             Fit::Only => Some(""),
             Fit::There => Some("one in use was taken"),
             Fit::Guess => Some("first free place was used"),
-            Fit::Sure | Fit::No => None,
+            Fit::Sure | Fit::Any => None,
         };
-        let took = self.s.twins.took.get(&id).cloned().or(took.map(|how| (group, how.to_string())));
-        if took.is_some() && !holds(&e, val) && self.s.twins.set.get(&at).is_some_and(|v| *v != norm(val)) {
+        let known = self.s.twins.took.get(&id).cloned();
+        let twin = known.is_some() || how.is_some();
+        // with the value that another line has put there it means another group, or it would not be in the plan
+        let second = known.is_none() && self.fit == Fit::There && holds(&e, val);
+        if self.s.twins.set.get(&at).is_some_and(|v| second || twin && !holds(&e, val) && *v != norm(val)) {
             return fail(format!("{} {UNCLEAR}, and this plan has set {} already. For another one write 'Group > Name=...'.", q(key), q(&place)));
         }
+        let took = known.or(how.map(|how| (group.clone(), how.to_string())));
         if let Some(took) = &took {
             self.s.twins.took.insert(id, took.clone());
         }
+        // what is switched off without a group is free again
+        let claims = if twin { !is_off(val) } else { !group.is_empty() };
         let done = self.set_mode(e, key, val)?;
-        self.s.twins.set.insert(at, norm(val));
-        if let Some((group, how)) = took.filter(|(_, how)| how.starts_with("one") || how.starts_with("first") && done == DONE) {
+        if claims {
+            self.s.twins.set.insert(at, norm(val));
+        }
+        if let Some((group, how)) = took.filter(|(_, how)| !how.is_empty()) {
             let step = format!("{page}: the name is there more than once, so the {how}: {}. For another one write 'Group > Name=...'", q(&group));
             if !self.receipts.iter().any(|r| r.step == step) {
                 self.receipts.push(Receipt { step, status: "ok", message: String::new() });
@@ -2150,7 +2167,8 @@ impl<'a, W: World> Runner<'a, W> {
     fn op_gpdma(&mut self, step: &Step) -> R {
         let (req, context) = (step.target.clone(), step.opt("context").map(String::from));
         if let Some(c) = &context {
-            self.one_line("GPDMA1", "Context", c, "")?;
+            let id = self.s.id();
+            self.one_line(id, "GPDMA1", "Context", c, "")?;
         }
         let mut n = 0;
         self.todo(&format!("dma {req}"), Some(step), &mut |r| {
@@ -3583,6 +3601,7 @@ impl<'a, W: World> Runner<'a, W> {
                 continue; // without ST's files that would be the whole plan again
             }
             self.sign(&s.line, 15);
+            self.setting = s.id;
             match self.open_page(&s.target).and_then(|_| self.one_setting(key, val)) {
                 Ok(DONE) => {
                     reset = true;
@@ -3866,23 +3885,29 @@ impl<'a, W: World> Runner<'a, W> {
             let line: Vec<Failed> = self.s.failed.iter().filter(|x| x.redo.id == f.redo.id && !x.tried).cloned().collect(); // one line, several receipts
             self.s.failed.retain(|x| !line.contains(x));
             let was = |r: &Receipt| r.status == BAD && line.iter().any(|x| x.step == r.step);
-            if self.receipts[n..].iter().any(|r| r.status == BAD) {
-                if self.receipts[..n].iter().any(was) {
-                    self.receipts.truncate(n); // said already
+            let bad = self.receipts[n..].iter().any(|r| r.status == BAD);
+            // by now it can fit several groups, and that is what the lines after it have to know
+            let unclear = self.receipts[n..].iter().find(|r| r.message.contains(UNCLEAR)).map(|r| r.message.clone());
+            if !bad {
+                for r in &mut self.receipts[n..] {
+                    r.step += " (worked at the end)";
                 }
+            }
+            if !bad || unclear.is_some() {
+                let mut i = 0;
+                self.receipts.retain(|r| {
+                    i += 1;
+                    i > n || !was(r)
+                });
+            } else if self.receipts[..n].iter().any(was) {
+                self.receipts.truncate(n); // said already
+            }
+            if bad {
                 if !self.s.failed.iter().any(|x| x.tried && x.step == f.step) {
-                    self.s.failed.push(Failed { tried: true, ..f });
+                    self.s.failed.push(Failed { tried: true, why: unclear.unwrap_or(f.why.clone()), ..f });
                 }
                 continue;
             }
-            for r in &mut self.receipts[n..] {
-                r.step += " (worked at the end)";
-            }
-            let mut i = 0;
-            self.receipts.retain(|r| {
-                i += 1;
-                i > n || !was(r)
-            });
             for x in &line {
                 self.solved(x.log, "worked after the rest of the plan");
             }
@@ -4020,6 +4045,7 @@ impl<'a, W: World> Runner<'a, W> {
         let mut steps = learn::apply(steps, &chip, &learn::rules());
         for s in &mut steps {
             s.id = self.s.id(); // a line that a rule has split is two steps
+            self.s.ids += s.opts.len() as u64; // and each of its settings has a number: that of the line and its place in it
         }
         self.keep_plan(&steps);
         (self.s.reopened, self.s.restarts) = (false, 0);
@@ -4389,8 +4415,8 @@ enum Fit {
     There,
     /// The first of several that are free.
     Guess,
-    /// It does not offer the value, or all of them are greyed out.
-    No,
+    /// It makes no difference: none offers the value, all are greyed out, or all have the value.
+    Any,
 }
 
 fn label(e: &El) -> &str {
@@ -4399,7 +4425,7 @@ fn label(e: &El) -> &str {
 
 /// Does this control show the value already?
 fn holds(e: &El, val: &str) -> bool {
-    if has_list(e) { same_value(&e.value, val) || is_off(val) && is_off(&e.value) || best(&e.items, val).is_ok_and(|i| same_value(&e.items[i], &e.value)) } else { (e.checked_state == "true") != is_off(val) }
+    if has_list(e) { same_value(&e.value, val) || best(&e.items, val).is_ok_and(|i| same_value(&e.items[i], &e.value)) } else { (e.checked_state == "true") != is_off(val) }
 }
 
 fn unclear<T>(rows: &[El], key: &str, hits: &[usize]) -> R<T> {
@@ -4417,8 +4443,9 @@ fn one_of(rows: &[El], key: &str, val: &str, hits: Vec<usize>) -> R<Option<(usiz
     Ok(Some(match (&hits[..], &free[..], there) {
         ([], ..) => return Ok(None),
         ([i], ..) => (*i, Fit::Sure),
-        (_, [i, ..], there) if on.is_empty() => (*there.unwrap_or(i), Fit::No),
+        (_, [i, ..], there) if on.is_empty() => (*there.unwrap_or(i), Fit::Any),
         (_, [i], _) => (*i, Fit::Only),
+        (_, [i, ..], _) if free.iter().all(|i| holds(&rows[*i], val)) => (*i, Fit::Any),
         (.., Some(i)) => (*i, Fit::There),
         (_, [i, ..], _) if used.is_empty() => (*i, Fit::Guess),
         _ => return unclear(rows, key, free),
@@ -4442,7 +4469,7 @@ fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option
     }
     let offers = |e: &El| !has_list(e) || e.items.is_empty() || val.is_empty() || is_off(val) || best(&e.items, val).is_ok();
     let offered = one_of(rows, key, val, hits.iter().copied().filter(|i| offers(&rows[*i])).collect())?;
-    Ok(offered.or(hits.first().map(|i| (*i, Fit::No))))
+    Ok(offered.or(hits.first().map(|i| (*i, Fit::Any))))
 }
 
 /// The tab of one DMA channel.

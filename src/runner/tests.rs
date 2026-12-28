@@ -2353,6 +2353,19 @@ fn a_line_without_its_bank_harms_no_other_bank() {
         (&["Chip Select=NE1; Wait=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
         (&["Chip Select=NE1; Wait=Asynchronous", "Wait=Disable"], ["NE1", "Disable", "Disable"], off, 0),
         (&["Bank 1 > Chip Select=NE1; Bank 1 > Wai=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
+        // greyed out at first, it fits two banks when it is tried again: the lines after it wait
+        (&["Data=16 bits; Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2\nFMC: Wait=Asynchronous"], ["NE1", "8 bits", "Disable"], ["NE2", "Disable", "Disable"], 2),
+        (&["Data=16 bits\nFMC: Wait=Asynchronous\nFMC: Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits\nFMC: Bank 2 > Chip Select=NE2"], ["NE1", "8 bits", "Disable"], ["NE2", "Disable", "Disable"], 2),
+        // the same words twice, on two lines or on one, are about two banks
+        (&["Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Bank 2 > Chip Select=NE2; Data=16 bits"], ["NE1", "16 bits", "Disable"], ["NE2", "Disable", "Disable"], 1),
+        (&["Bank 1 > Chip Select=NE1; Data=16 bits; Bank 2 > Chip Select=NE2; Data=16 bits"], ["NE1", "16 bits", "Disable"], ["NE2", "Disable", "Disable"], 1),
+        (&["Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Bank 1 > Chip Select=Disable\nFMC: Bank 2 > Chip Select=NE2; Data=16 bits"], ["Disable", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
+        // where both have it there is nothing to ask
+        (&["Bank 1 > Chip Select=NE1; Data=16 bits; Bank 2 > Chip Select=NE2; Bank 2 > Data=16 bits; Data=16 bits"], ["NE1", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
+        // off first, then on
+        (&["Chip Select=Disable\nFMC: Chip Select=NE1"], ["NE1", "Disable", "Disable"], off, 0),
+        (&["Chip Select=NE1", "Chip Select=Disable\nFMC: Chip Select=NE2"], ["NE2", "Disable", "Disable"], off, 0),
+        (&["Bank 1 > Chip Select=Disable\nFMC: Chip Select=NE1"], off, off, 1),
     ] {
         let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
         let v = plans.iter().map(|p| send(&mut w, &mut s, &format!("FMC: {p}"))).last().unwrap();
@@ -2373,17 +2386,15 @@ fn a_line_without_its_bank_harms_no_other_bank() {
 #[test]
 fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
     let own = own_folder();
-    for (lost, seconds) in [(false, 0.01), (true, 600.0), (true, 0.01)] {
+    for lost in [false, true] {
         let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
-        let name = format!("{lost}{}", seconds as u32);
-        let file = own.0.join(format!("{name}/{name}.ioc"));
+        let file = own.0.join(format!("{lost}/{lost}.ioc"));
         send(&mut w, &mut s, &format!("{PLAN}\nsave {}", file.display()));
-        (w.lost_track, w.page) = (lost, "SYS".into());
-        let plan = format!("FMC: Chip Select=Disable\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits\nSPI1: Data Size=8\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nsave {}", file.display());
+        let plan = format!("FMC: Chip Select=Disable\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
         let (mut text, mut cuts) = (plan.as_str(), 0);
         let v = loop {
             let mut r = Runner::new(&mut w, std::mem::take(&mut s));
-            let done = r.run(text, seconds);
+            let done = r.run(text, 0.01);
             let v = r.answer(done, 1.0);
             s = r.s;
             if v["status"] != "not_finished" {
@@ -2391,8 +2402,11 @@ fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
             }
             (cuts, text) = (cuts + 1, "continue");
             assert!(cuts < 99, "{v:#}");
+            if lost && !s.reopened && s.rest.as_ref().is_some_and(|(rest, _)| rest.len() == 2) {
+                (w.lost_track, w.page) = (true, "SYS".into()); // the FMC is done, SPI1 and the save are left
+            }
         };
-        assert!((cuts > 1) == (seconds < 1.0) && s.reopened == lost, "{cuts} {v:#}");
+        assert!(cuts > 1 && s.reopened == lost, "{cuts} {v:#}");
         let left: Vec<&str> = v["not_done"].as_array().unwrap().iter().filter_map(|n| n["step"].as_str()).collect();
         assert_eq!(left, ["FMC: Chip Select=NE2", "FMC: Data=8 bits", "fmc: Wait=Asynchronous"], "{v:#}");
         assert_eq!([1, 2].map(|n| ["Chip Select", "Data", "Wait"].map(|k| w.get("FMC", &format!("Bank {n} > {k}")))), [["NE1", "16 bits", "Disable"], ["NE2", "Disable", "Disable"]]);
@@ -2433,10 +2447,10 @@ fn a_group_is_found_by_all_its_headings() {
     assert_eq!(at(&rows, "MSC"), Some((3, Fit::Only)));
     // all of them greyed out: the answer is that, and not a question
     rows.iter_mut().for_each(|r| (r.states, r.checked_state) = (vec![], "true".into()));
-    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::No))));
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::Any))));
     rows.iter_mut().take(3).for_each(|r| r.checked_state = "false".into());
     assert_eq!(at(&rows, "HS > MSC"), Some((3, Fit::Sure)));
-    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((3, Fit::No)))); // the one that is on
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((3, Fit::Any)))); // the one that is on
 }
 
 /// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.

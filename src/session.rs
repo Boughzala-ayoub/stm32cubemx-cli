@@ -68,12 +68,13 @@ pub struct Run {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Twins {
-    /// The group that a line took which names none, and why that one. By page, name and value.
+    /// The group that a line took which names none, and why that one. By the number of the setting and its name. Without
+    /// a group all of them had the value already.
     pub took: BTreeMap<String, (String, String)>,
     /// What this pass through the plan has set. By page, group and name.
     pub set: BTreeMap<String, String>,
-    /// Lines that fit several controls, and what was said about them.
-    pub unclear: BTreeMap<String, String>,
+    /// Settings that fit several controls, by number, and what was said about them.
+    pub unclear: BTreeMap<u64, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
