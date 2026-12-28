@@ -404,7 +404,7 @@ public final class MxHelper {
 
     private static void handlePing(HttpExchange ex) throws IOException {
         if (!checkAuth(ex)) return;
-        String body = "{\"ok\":true,\"version\":\"3.12\",\"pid\":" + ProcessHandle.current().pid()
+        String body = "{\"ok\":true,\"version\":\"3.13\",\"pid\":" + ProcessHandle.current().pid()
                 + ",\"port\":" + BOUND_PORT + ",\"user_ms\":" + (System.nanoTime() - userNs) / 1_000_000
                 + ",\"touched\":" + touched
                 + ",\"freed\":" + freed + ",\"silent_ms\":" + (queueReady ? (System.nanoTime() - aliveNs) / 1_000_000 : 0) + "}";
@@ -702,27 +702,28 @@ public final class MxHelper {
         });
     }
 
-    /** Scroll to a row of a table or tree, or to the control with just this place. What is out of view has a place on the screen too, outside its pane. */
+    /**
+     * Scroll to a cell of the table with this number, to a row of the tree at this point, or to the control with just this
+     * place. What is out of view has a place on the screen too, outside its pane.
+     */
     private static void handleShow(HttpExchange ex) throws IOException {
         act(ex, q -> {
             Rectangle r = new Rectangle(parseInt(q.get("x"), -1), parseInt(q.get("y"), -1), parseInt(q.get("width"), 1), parseInt(q.get("height"), 1));
-            boolean exact = "1".equals(q.get("exact"));
-            List<Component> all = exact ? placed(keyWindow(), r) : rowsAt(keyWindow(), "1".equals(q.get("tree")) ? JTree.class : JTable.class, r.x, r.y + r.height / 2);
+            int table = parseInt(q.get("table"), 0);
+            List<Component> all = table != 0 ? showing(keyWindow(), c -> c instanceof JTable && System.identityHashCode(c) == table)
+                    : "1".equals(q.get("tree")) ? treesAt(keyWindow(), r.x, r.y + r.height / 2)
+                    : showing(keyWindow(), c -> c instanceof JComponent && r.equals(screenBounds(c)));
             if (all.isEmpty()) return "nothing to scroll at this point";
+            Component at = all.get(0);
+            Point o = at.getLocationOnScreen();
+            Rectangle me = table != 0 ? ((JTable) at).getCellRect(parseInt(q.get("row"), 0), parseInt(q.get("col"), 0), false)
+                    : new Rectangle(r.x - o.x, r.y - o.y, r.width, r.height);
             // first with its neighbours, then just the middle in case the pane is too small for them
-            int x = r.x + r.width / 2 - 8, more = exact ? 40 : 0;
-            Rectangle wide = new Rectangle(x, r.y - more, 16, r.height + 2 * more), mid = new Rectangle(x, r.y + r.height / 2 - 8, 16, 16);
-            List<Point> from = new ArrayList<>();
-            for (Component at : all) from.add(at.getLocationOnScreen());
-            for (int i = 0; i < all.size(); i++) {
-                Component at = all.get(i);
-                for (Rectangle part : new Rectangle[] {wide, mid}) {
-                    // a table from its left end, where the names are
-                    Rectangle in = new Rectangle(at instanceof JTable ? 0 : part.x - from.get(i).x, part.y - from.get(i).y, part.width, part.height);
-                    // one pane may be in another, and Swing scrolls only the inner one
-                    for (Component c = at.getParent(); c != null; c = c.getParent()) {
-                        if (c instanceof JViewport) ((JViewport) c).scrollRectToVisible(SwingUtilities.convertRectangle(at, in, c));
-                    }
+            Rectangle wide = new Rectangle(me.x, me.y - 40, me.width, me.height + 80), mid = new Rectangle(me.x + me.width / 2 - 8, me.y + me.height / 2 - 8, 16, 16);
+            for (Rectangle part : new Rectangle[] {wide, mid}) {
+                // one pane may be in another, and Swing scrolls only the inner one
+                for (Component c = at.getParent(); c != null; c = c.getParent()) {
+                    if (c instanceof JViewport) ((JViewport) c).scrollRectToVisible(SwingUtilities.convertRectangle(at, part, c));
                 }
             }
             return "";
@@ -732,7 +733,7 @@ public final class MxHelper {
     /** Open every group of the tree at this point, if there is one. */
     private static void handleUnfold(HttpExchange ex) throws IOException {
         act(ex, q -> {
-            for (Component at : rowsAt(keyWindow(), JTree.class, parseInt(q.get("x"), -1), parseInt(q.get("y"), -1))) {
+            for (Component at : treesAt(keyWindow(), parseInt(q.get("x"), -1), parseInt(q.get("y"), -1))) {
                 JTree tree = (JTree) at;
                 for (int i = 0; i < tree.getRowCount() && i < MAX_TREE_ROWS; i++) {
                     if (tree.isCollapsed(i)) tree.expandRow(i);
@@ -768,20 +769,14 @@ public final class MxHelper {
     private static final int HELD = 9;
 
     /**
-     * The tables or trees that this point belongs to, whether that part of them is in view or not; those with a part in
-     * view go first. A long table reaches under the next one, so there can be two, and scrolling both does no harm.
+     * The trees that this point belongs to, whether that part of them is in view or not. A long one reaches under what
+     * comes after it, so those with a part in view go first.
      */
-    private static List<Component> rowsAt(Component c, Class<?> kind, int px, int py) {
-        List<Component> all = showing(c, x -> kind.isInstance(x) && screenBounds(x) != null && screenBounds(x).contains(px, py));
+    private static List<Component> treesAt(Component c, int px, int py) {
+        List<Component> all = showing(c, x -> x instanceof JTree && screenBounds(x) != null && screenBounds(x).contains(px, py));
         List<Component> seen = new ArrayList<>(all);
         seen.removeIf(x -> ((JComponent) x).getVisibleRect().isEmpty());
         return seen.isEmpty() ? all : seen;
-    }
-
-    /** The control with just this place. */
-    private static List<Component> placed(Component c, Rectangle r) {
-        List<Component> all = showing(c, x -> x instanceof JComponent && r.equals(screenBounds(x)));
-        return all.isEmpty() ? all : all.subList(0, 1);
     }
 
     private static List<Component> showing(Component c, java.util.function.Predicate<Component> is) {
@@ -1738,7 +1733,7 @@ public final class MxHelper {
             try {
                 Rectangle rr = tree.getRowBounds(row);
                 if (rr == null || rr.width <= 0 || rr.height <= 0) continue;
-                if (!outOfViewToo && !rr.intersects(visRect)) continue;
+                if (!outOfViewToo && !visRect.contains(visRect.x, rr.y + rr.height / 2)) continue; // see emitTableElements
                 Rectangle physRow = new Rectangle(
                         origin.x + rr.x,
                         origin.y + rr.y,
@@ -2193,7 +2188,7 @@ public final class MxHelper {
                     rowLabel = !cd.name.isEmpty() ? cd.name : cd.value;
                 }
                 Rectangle cell = table.getCellRect(r, c, false);
-                if (!visRect.contains(cell.x + cell.width / 2, visRect.y) || scopeRect != null && !cd.physRect.intersects(scopeRect)) {
+                if (scopeRect != null && !cd.physRect.intersects(scopeRect)) {
                     continue;
                 }
                 String colHeader = headers[c];
@@ -2209,6 +2204,7 @@ public final class MxHelper {
                 if (cd.selected) states.add("selected");
                 if ("true".equals(cd.checked)) states.add("checked");
                 if (table.isCellEditable(r, c)) states.add("editable");
+                if (!visRect.contains(cell.x + cell.width / 2, visRect.y)) states.add("hidden"); // to the side
 
                 emitElement(elementsBuf, counts, cd.role, displayName, cd.value, cd.tip,
                         cd.physRect, states, cd.checked, r, c, colHeader, rowLabel, null, -1, false);
@@ -2221,6 +2217,11 @@ public final class MxHelper {
 
     private static void appendTableJson(StringBuilder sb, JTable table, int maxRows, Rectangle scopeRect) {
         Rectangle tableBounds = screenBounds(table);
+        // its full height, but no wider than the panes around it: the caller tells by this which pane it is in
+        for (Container c = table.getParent(); tableBounds != null && c != null; c = c.getParent()) {
+            Rectangle in = screenBounds(c);
+            if (in != null) tableBounds = tableBounds.intersection(new Rectangle(in.x, tableBounds.y, in.width, tableBounds.height));
+        }
         int rowCount = table.getRowCount();
         int colCount = Math.min(table.getColumnCount(), MAX_TABLE_COLS_DEFAULT);
         String[] headers = readTableHeaders(table, colCount);
@@ -2259,7 +2260,8 @@ public final class MxHelper {
                 CellData cd = inspectTableCell(table, r, c, origin);
                 if (c == 0) rowLabel = !cd.name.isEmpty() ? cd.name : cd.value;
                 String cellText = !cd.value.isEmpty() ? cd.value : cd.name;
-                sb.append("{\"row\":").append(r)
+                sb.append("{\"table\":").append(System.identityHashCode(table)) // for /show
+                  .append(",\"row\":").append(r)
                   .append(",\"col\":").append(c)
                   .append(",\"col_header\":").append(js(headers[c]))
                   .append(",\"row_label\":").append(js(rowLabel))

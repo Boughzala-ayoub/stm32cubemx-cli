@@ -175,6 +175,8 @@ struct Fake {
     /// The list is one of DMA requests. Their form is out of view until it is asked for.
     dma: bool,
     form_in_view: bool,
+    /// That list is scrolled to its right columns, and the names are out of view.
+    side: bool,
     /// The list cannot be scrolled.
     stuck: bool,
     /// The right part of the clock page is out of view.
@@ -289,6 +291,10 @@ impl Fake {
         if self.dma { "DMA Request" } else { "Pin Name" }
     }
 
+    fn priority(&self, pin: &str) -> String {
+        Some(self.get(&self.page, &format!("{pin} Priority"))).filter(|p| !p.is_empty()).unwrap_or("Low".into())
+    }
+
     /// The GPIO list as the helper gives it: a row is there when its middle is in view.
     fn pin_list(&self) -> Vec<El> {
         let (top, foot) = (self.divider + 60, self.divider + 300);
@@ -296,7 +302,12 @@ impl Fake {
         for (i, pin) in self.pins.iter().enumerate() {
             let mut e = El { col_header: self.list_head().into(), row_label: pin.to_string(), row: i as i32, col: 0, ..el("table cell", pin, "", [400, top + 20 * i as i32 - self.pins_up, 300, 20]) };
             e.states.extend((self.pin == *pin).then(|| "selected".into()));
-            out.extend((top..foot).contains(&e.rect.cy()).then_some(e));
+            let mut last = El { col_header: "Priority".into(), col: 2, rect: Rect { x: 700, ..e.rect }, name: self.priority(pin), states: vec!["enabled".into()], ..e.clone() };
+            (if self.side { &mut e } else { &mut last }).states.push("hidden".into());
+            if (top..foot).contains(&e.rect.cy()) {
+                out.push(e);
+                out.extend(self.dma.then_some(last));
+            }
         }
         if self.dma && !self.pin.is_empty() {
             let val = Some(self.get(&self.page, self.pin)).filter(|v| !v.is_empty()).unwrap_or("Normal".into());
@@ -307,7 +318,9 @@ impl Fake {
             let mut tab = el("page tab", "DMA Settings", "", [400, self.divider + 25, 190, 20]);
             tab.states.push("selected".into());
             out.extend([add, tab]);
-            if self.list == "Select" {
+            if self.list.ends_with(" Priority") {
+                out.extend(["Low", "High"].iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
+            } else if self.list == "Select" {
                 out.push(el("list item", "NEW", "", [1100, 300, 200, 20]));
             } else if self.list == self.pin {
                 out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
@@ -394,7 +407,7 @@ impl Fake {
         // the box is 360 wide, but the pane beside it covers all of it that is right of 194
         let items = if self.search.is_empty() { PAGES.map(String::from).to_vec() } else { vec![] };
         out.push(El { items, ..el("combo box", "FindPeripheralComboBox", &self.search, [34, 180, 360, 20]) });
-        let hits = PAGES.iter().filter(|p| self.focus == "search" && !self.search.is_empty() && p.starts_with(&self.search));
+        let hits = PAGES.iter().filter(|p| self.focus == "search" && !self.search.is_empty() && p.to_lowercase().starts_with(&self.search.to_lowercase()));
         out.extend(hits.enumerate().map(|(i, p)| El { row: i as i32, ..el("list item", p, "", [34, 200 + 20 * i as i32, 150, 20]) }));
         let pw = if self.pane_width > 0 { self.pane_width } else { 640 };
         out.push(el("label", &format!("{} Mode and Configuration", self.page), "", [400, 180, pw, 20]));
@@ -613,7 +626,12 @@ impl Fake {
                 }
                 self.search = String::new();
             }
+            "table cell" if e.col_header == "Priority" => {
+                assert!(!e.is("hidden"), "a click on nothing");
+                self.list = format!("{} Priority", e.row_label);
+            }
             "table cell" if e.col_header == self.list_head() => {
+                assert!(!e.is("hidden"), "a click on nothing");
                 self.pin = self.pins[e.row as usize];
                 self.list = if self.pin == "Select" { "Select".into() } else { String::new() };
             }
@@ -735,7 +753,7 @@ impl World for Fake {
                 let val = key.map_or(String::new(), |k| self.shows(k));
                 let name = self.starred(name, key);
                 let locked = key == Some("Timing") && self.get("SPI1", "Mode") == "Disable";
-                vec![Cell { name: name.clone(), text: name, screen_y: y, ..Default::default() }, Cell { text: val.clone(), value: val, editable: key.is_some() && !locked, screen_y: y, ..Default::default() }]
+                vec![Cell { name: name.clone(), text: name, screen_y: y, row: i as i32, ..Default::default() }, Cell { text: val.clone(), value: val, editable: key.is_some() && !locked, screen_y: y, row: i as i32, col: 1, ..Default::default() }]
             };
             s.tables = vec![Table { table_rect: Rect { x: 400, y: self.divider + 60, width: 600, height: 400 }, rows: self.params().into_iter().enumerate().map(cells).collect(), ..Default::default() }];
             if self.page == "GPIO" && self.get("SPI1", "Mode") != "Disable" {
@@ -743,12 +761,13 @@ impl World for Fake {
                 s.tables.push(Table { headers: vec!["Pin Name".into()], rows: vec![vec![cell("Pin Name", "PB1"), cell("Signal on Pin", "SPI1_SCK")]], ..s.tables[0].clone() });
             }
             if !self.pins.is_empty() {
-                let cell = |i: usize, head: &str, text: String| Cell { col_header: head.into(), name: text, selected: self.pin == self.pins[i], screen_y: self.divider + 70 + 20 * i as i32 - self.pins_up, ..Default::default() };
-                let rows = (0..self.pins.len()).map(|i| vec![cell(i, self.list_head(), self.pins[i].into()), cell(i, "User Label", self.get("GPIO", self.pins[i]))]).collect();
-                let mut rect = s.tables[0].table_rect;
-                rect.x -= if self.form_in_view { 100 } else { 0 }; // its pane was scrolled to the side too
-                s.tables = vec![Table { headers: vec![self.list_head().into(), "User Label".into()], rows, table_rect: rect }];
+                let cell = |i: usize, head: &str, text: String| Cell { col_header: head.into(), name: text, selected: self.pin == self.pins[i], screen_y: self.divider + 70 + 20 * i as i32 - self.pins_up, row: i as i32, ..Default::default() };
+                let rows = (0..self.pins.len()).map(|i| vec![cell(i, self.list_head(), self.pins[i].into()), cell(i, "User Label", self.get("GPIO", self.pins[i])), Cell { col: 2, ..cell(i, "Priority", self.priority(self.pins[i])) }]).collect();
+                s.tables = vec![Table { headers: vec![self.list_head().into(), "User Label".into()], rows, table_rect: s.tables[0].table_rect }];
             }
+            // the list on the left reaches under the pane
+            let cell = |text: &str| Cell { name: text.into(), text: text.into(), editable: true, ..Default::default() };
+            s.tables.push(Table { table_rect: Rect { x: 300, y: 220, width: 300, height: 700 }, rows: vec![vec![cell("Baud Rate"), cell("1")]], ..Default::default() });
         }
         Some(s)
     }
@@ -802,16 +821,18 @@ impl World for Fake {
                     self.chip_rect = Some([l + 20, t + 15, r - 20, b - 15]);
                 }
             }
-            Act::Show { tree: false, rect } => {
-                let (top, foot) = (self.divider + 60, self.divider + 300);
-                self.pins_up += if self.pins.is_empty() || self.stuck { 0 } else { (rect.bottom() - foot).max(0) + (rect.y - top).min(0) };
+            Act::ShowCell { row, col, .. } => {
+                self.side = self.dma && !self.stuck && *col == 2;
+                let (top, foot, y) = (self.divider + 60, self.divider + 300, self.divider + 60 + 20 * row - self.pins_up);
+                self.pins_up += if self.pins.is_empty() || self.stuck { 0 } else { (y + 60 - foot).max(0) + (y - 40 - top).min(0) }; // with its neighbours
                 self.pins_up = self.pins_up.max(0);
             }
-            Act::Show { rect, .. } => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
-            Act::Bring(r) if self.dma && r.y == 1200 => self.form_in_view = true,
-            Act::Bring(r) if self.clock_cut && r.x == 1425 => self.clock_cut = false,
-            Act::Bring(r) if self.dma && r.y == 300 => self.form_in_view = false,
-            Act::Bring(_) => return Err("nothing to scroll at this point".into()),
+            Act::ShowRow(rect) => self.scrolled += (rect.bottom() + 25 - self.divider).max(0) + (rect.y - 230).min(0),
+            Act::Show(r) if self.more.iter().any(|e| e.rect == *r) => self.more.iter_mut().for_each(|e| (e.rect.x, e.states) = (600, vec!["enabled".into()])),
+            Act::Show(r) if self.dma && r.y == 1200 => self.form_in_view = true,
+            Act::Show(r) if self.clock_cut && r.x == 1425 => self.clock_cut = false,
+            Act::Show(r) if self.dma && r.y == 300 => self.form_in_view = false,
+            Act::Show(_) => return Err("nothing to scroll at this point".into()),
             Act::Unfold { .. } => self.groups_open = true,
             Act::Refresh(on) => self.no_refresh = !on,
             Act::Type(text) => {
@@ -1571,6 +1592,12 @@ fn a_mode_places_the_signals_that_have_one_pin() {
     assert!(v["status"] == "applied" && did == ["applied: SPI1: Mode=Full-Duplex Master", "applied: pin PB1=SPI1_SCK"], "{v:#}");
     let v = send(&mut w, &mut s, "pin PB1=SPI1_SCK\nSPI1: Mode=Full-Duplex Master");
     assert!(steps(&v) == ["already_set: SPI1: Mode=Full-Duplex Master", "already_set: pin PB1=SPI1_SCK"], "{v:#}");
+    // another value of the peripheral puts no signal on a pin; its mode does, however the plan spells its name
+    let v = send(&mut w, &mut s, "pin PB1=SPI1_SCK\nSPI1: Mode=Full-Duplex Master; Data Size=16 Bits");
+    assert!(steps(&v).ends_with(&["applied: SPI1: Data Size=16 Bits", "already_set: pin PB1=SPI1_SCK"]), "{v:#}");
+    let (mut w, mut s) = (Fake { chip: Some(chip.clone()), ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "new STM32F429ZIT6\npin PB1=SPI1_SCK\nspi1: Mode=Full-Duplex Master");
+    assert!(steps(&v).ends_with(&["applied: spi1: Mode=Full-Duplex Master", "applied: pin PB1=SPI1_SCK"]), "{v:#}");
     // without the mode in the plan, or with a second pin that can have it, the pin comes first as before
     chip.pins[1].2.push("SPI1_SCK".into());
     assert!(!one_place(&chip, &step("pin PB1=SPI1_SCK")));
@@ -2829,6 +2856,10 @@ fn a_dma_request_out_of_view_is_scrolled_to_and_never_added_twice() {
     // the row and its form are both out of view
     assert_eq!(r.set_dma("REQ18", "Mode", "Circular").ok(), Some(DONE));
     assert_eq!((r.w.get("TIM2", "REQ0").as_str(), r.w.get("TIM2", "REQ18").as_str()), ("", "Circular"));
+    // a column on the right, and then the names again
+    assert_eq!(r.set_dma("REQ18", "Priority", "High").ok(), Some(DONE));
+    assert_eq!((r.w.priority("REQ18").as_str(), r.w.priority("REQ0").as_str(), r.w.side), ("High", "Low", true));
+    assert_eq!(r.set_dma("REQ2", "Mode", "Circular").ok(), Some(DONE));
     // now the form is in view, and the Add button is not
     assert_eq!(r.add_dma("TIM2", "NEW").ok(), Some(DONE));
     assert_eq!((r.w.pins.len(), r.w.pins[20]), (21, "NEW"));
@@ -2845,6 +2876,10 @@ fn a_hidden_control_is_none_of_the_mode_pane() {
     let mut w = Fake { page: "SPI1".into(), ..Fake::new() };
     w.more = vec![el("combo box", "Mode", "Normal", [600, 300, 100, 20])];
     w.more[0].states.push("hidden".into());
+    w.more.push(El { rect: Rect { x: 1100, y: 900, width: 100, height: 20 }, name: "Far".into(), ..w.more[0].clone() });
     let mut r = Runner::new(&mut w, Session::default());
+    r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
     assert!(r.in_mode().is_ok_and(|all| all.iter().filter(|e| e.name == "Mode").count() == 1));
+    // one to the right of its pane is brought back
+    assert!(r.reveal("combo box", None, &mut |_, e| Ok(e.name == "Far")).is_ok_and(|e| e.is_some_and(|e| e.rect.x == 600)));
 }

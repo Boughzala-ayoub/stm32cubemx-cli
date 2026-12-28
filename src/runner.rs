@@ -140,6 +140,8 @@ pub struct Runner<'a, W: World> {
     target: String,
     round: Round,
     defer_mode: bool,
+    /// The pages with a mode that this run has changed, in capitals.
+    modes_set: BTreeSet<String>,
     main: Win,
     nvic: String,
     widened: bool,
@@ -185,6 +187,7 @@ impl<'a, W: World> Runner<'a, W> {
             target: String::new(),
             round: Round::First,
             defer_mode: false,
+            modes_set: BTreeSet::new(),
             main: Win::default(),
             nvic: String::new(),
             widened: false,
@@ -1294,12 +1297,21 @@ impl<'a, W: World> Runner<'a, W> {
         // a list with one choice left is a tick box with the name of the choice
         let as_box = |k: &str| rows.iter().position(|e| e.role == "check box" && norm(&e.name) == norm(val)).filter(|_| names.as_ref().is_some_and(|n| n.is_choice(k, val))).map(|i| (i, true));
         let Some((i, _)) = control(&rows, key, val, names.as_deref())?.or_else(|| as_box(key)) else { return Ok(near.map(|(i, _)| seen.swap_remove(i))) };
-        self.act(Act::Show { rect: rows[i].rect, tree: true })?;
+        self.act(Act::ShowRow(rows[i].rect))?;
         let now = self.look("", true)?.rows.iter().find(|e| (&e.role, &e.name, &e.row_label, e.row) == (&rows[i].role, &rows[i].name, &rows[i].row_label, rows[i].row)).cloned();
         Ok(now)
     }
 
     fn set_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
+        let done = self.change_mode(e, key, val)?;
+        if done == DONE {
+            let page = self.page()?.to_uppercase();
+            self.modes_set.insert(page);
+        }
+        Ok(done)
+    }
+
+    fn change_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
         if has_list(&e) {
             if same_value(&e.value, val) {
                 return Ok(SAME);
@@ -1368,19 +1380,18 @@ impl<'a, W: World> Runner<'a, W> {
         let snap = self.look("", true)?;
         let mine = snap.tables.iter().filter(|t| {
             let r = t.table_rect;
-            // its middle: the pane of the DMA requests can be scrolled to the side
-            r.cx() > conf.x && r.right() <= conf.right() + 40 && r.right() > conf.x + 100 && (header.is_empty() || t.headers.iter().any(|h| h == header))
+            r.x >= conf.x - 5 && r.right() <= conf.right() + 40 && r.right() > conf.x + 100 && (header.is_empty() || t.headers.iter().any(|h| h == header))
         });
         Ok(mine.flat_map(|t| t.rows.iter().filter(|r| !r.is_empty()).cloned()).collect())
     }
 
     /// Scroll the Configuration pane until the element is inside the window.
-    /// `at` is where a row of a table is now when that is known: then it is shown at once.
-    fn reveal(&mut self, over: &str, at: Option<i32>, want: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
+    /// `at` is the cell of a table that it is, when that is known: then it is shown at once.
+    fn reveal(&mut self, over: &str, at: Option<&Cell>, want: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
         let conf = self.panes()?.1;
         let form = over == "combo box"; // the pin form scrolls in a small box of its own under the table
         let foot = self.main.rect.bottom();
-        let mut at = at.map(|y| Act::Show { rect: Rect { x: conf.x + 40, y: y - 50, width: 10, height: 100 }, tree: false }); // with its neighbours
+        let mut at = at.map(|c| Act::ShowCell { table: c.table, row: c.row, col: c.col });
         let mut asked = !form;
         for way in [3, -3, 3] {
             let mut before: Vec<(String, i32)> = vec![];
@@ -1396,10 +1407,10 @@ impl<'a, W: World> Runner<'a, W> {
                     }
                 }
                 if !std::mem::replace(&mut asked, true) {
-                    // the wheel does not move the form of a DMA request; what is scrolled away has its place over or beside the pane
-                    for e in all.iter().filter(|e| in_pane(e) || e.is("hidden") && e.rect.x < conf.right()) {
+                    // the wheel does not move the form of a DMA request; what is scrolled away has its place outside the pane
+                    for e in all.iter().filter(|e| in_pane(e) || e.is("hidden")) {
                         if want(self, e)? {
-                            at = Some(Act::Bring(e.rect));
+                            at = Some(Act::Show(e.rect));
                             break;
                         }
                     }
@@ -1499,17 +1510,17 @@ impl<'a, W: World> Runner<'a, W> {
 
     /// The cell of a value. One that CubeMX marks as wrong is no more than a pink cross: then there is only the name before it.
     fn value_cell(&mut self, key: &str, cell: &mut dyn FnMut(&mut Self, &El) -> R<bool>) -> R<Option<El>> {
-        let y = self.param(key)?.map(|(_, c)| c.screen_y);
-        let mut at = self.reveal("table cell", y, cell)?;
+        let value = self.param(key)?.map(|(_, c)| c);
+        let mut at = self.reveal("table cell", value.as_ref(), cell)?;
         if let Some(name) = at.as_mut().filter(|e| e.col == 0) {
             (name.rect.x, name.rect.width) = (name.rect.right(), 32); // its own width is not known
         }
         Ok(at)
     }
 
-    /// Where the row with such a cell is, also out of view.
-    fn row_y(&mut self, want: &dyn Fn(&Cell) -> bool) -> R<Option<i32>> {
-        Ok(self.table_rows("")?.iter().flatten().find(|c| want(c)).map(|c| c.screen_y))
+    /// The first such cell, also out of view.
+    fn cell(&mut self, want: &dyn Fn(&Cell) -> bool) -> R<Option<Cell>> {
+        Ok(self.table_rows("")?.into_iter().flatten().find(|c| want(c)))
     }
 
     /// The first click may open a help box over the foot of the list, which moves the rows: type only when the
@@ -1656,7 +1667,7 @@ impl<'a, W: World> Runner<'a, W> {
             let y = r.table_rows("")?.iter().filter(|c| c.len() == 2 && c[0].title() == name && c[1].shown() == shown).nth(before).map_or(-1, |c| c[0].screen_y);
             Ok((e.rect.cy() - y).abs() < 6)
         };
-        let Some(at) = self.reveal("table cell", Some(row[0].screen_y), &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
+        let Some(at) = self.reveal("table cell", Some(&row[0]), &mut hit)? else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
         self.click_at(at.rect.x + 8, at.rect.cy(), 1)
     }
 
@@ -1921,7 +1932,7 @@ impl<'a, W: World> Runner<'a, W> {
                     return r.pin_menu(&pin, &func);
                 }
                 // by the mode in this very plan, or was it there before?
-                Ok(if r.receipts.iter().any(|x| x.status == DONE && check::is_of(&func, x.step.split(':').next().unwrap_or(""))) { DONE } else { SAME })
+                Ok(if r.modes_set.iter().any(|ip| check::is_of(&func.to_uppercase(), ip)) { DONE } else { SAME })
             })?;
             if self.first_failed(step) {
                 return Ok(());
@@ -1983,8 +1994,8 @@ impl<'a, W: World> Runner<'a, W> {
         if same_value(&self.gpio_shows(pin, &col)?, &val) {
             return Ok(SAME);
         }
-        let y = self.row_y(&|c| c.col_header == "Pin Name" && pin_of(c.label()) == pin)?;
-        let hit = self.reveal("table cell", y, &mut |_, e| Ok(e.role == "table cell" && e.col_header == "Pin Name" && pin_of(&e.name) == pin))?;
+        let name = self.cell(&|c| c.col_header == "Pin Name" && pin_of(c.label()) == pin)?;
+        let hit = self.reveal("table cell", name.as_ref(), &mut |_, e| Ok(e.role == "table cell" && e.col_header == "Pin Name" && pin_of(&e.name) == pin))?;
         let Some(at) = hit else { return fail(format!("{pin} could not be scrolled into view.")) };
         self.select_row(&at)?;
         self.until(1.0, |r| Ok(!r.named("combo box", "GPIO mode")?.is_empty() || !r.named("label", "User Label")?.is_empty()))?;
@@ -2145,15 +2156,16 @@ impl<'a, W: World> Runner<'a, W> {
         Ok(())
     }
 
-    /// Where the row of this request is, also out of view.
-    fn dma_y(&mut self, req: &str) -> R<Option<i32>> {
-        self.row_y(&|c| c.col_header == "DMA Request" && norm(c.title()) == norm(req))
+    /// The row of this request, also out of view; empty when there is none.
+    fn dma_cells(&mut self, req: &str) -> R<Vec<Cell>> {
+        Ok(self.table_rows("DMA Request")?.into_iter().find(|r| norm(r[0].title()) == norm(req)).unwrap_or_default())
     }
 
-    /// The row of this request, scrolled into view.
+    /// The first cell of this request, scrolled into view.
     fn dma_row(&mut self, req: &str) -> R<El> {
-        let Some(y) = self.dma_y(req)? else { return fail(format!("There is no DMA row for {req}.")) };
-        let hit = self.reveal("table cell", Some(y), &mut |_, e| Ok(e.role == "table cell" && e.col_header == "DMA Request" && norm(&e.name) == norm(req)))?;
+        let cells = self.dma_cells(req)?;
+        let Some(first) = cells.first() else { return fail(format!("There is no DMA row for {req}.")) };
+        let hit = self.reveal("table cell", Some(first), &mut |_, e| Ok(e.role == "table cell" && e.col_header == "DMA Request" && norm(&e.name) == norm(req)))?;
         hit.map_or_else(|| fail(format!("{req} could not be scrolled into view.")), Ok)
     }
 
@@ -2162,21 +2174,21 @@ impl<'a, W: World> Runner<'a, W> {
         if !self.tab("DMA Settings")? {
             return fail(format!("{ip} has no DMA Settings tab."));
         }
-        if self.dma_y(req)?.is_some() {
+        if !self.dma_cells(req)?.is_empty() {
             return Ok(SAME);
         }
         // the row may be there, left by a try that stopped
-        if self.dma_y("Select")?.is_none() {
+        if self.dma_cells("Select")?.is_empty() {
             let Some(add) = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "push button" && e.name == "Add"))? else { return fail("The DMA Add button is not on screen.") };
             self.click(&add)?;
-            if !self.until(1.0, |r| Ok(r.dma_y("Select")?.is_some()))? {
+            if !self.until(1.0, |r| Ok(!r.dma_cells("Select")?.is_empty()))? {
                 return fail("Add did not create a DMA row.");
             }
         }
         let cell = self.dma_row("Select")?;
         self.pick(&cell, req, false)?;
         self.guard(&[])?;
-        if !self.until(1.0, |r| Ok(r.dma_y(req)?.is_some()))? {
+        if !self.until(1.0, |r| Ok(!r.dma_cells(req)?.is_empty()))? {
             return fail(format!("The DMA request did not become {}.", q(req)));
         }
         Ok(DONE)
@@ -2186,21 +2198,23 @@ impl<'a, W: World> Runner<'a, W> {
         let row = self.dma_row(req)?;
         self.select_row(&row)?;
         let conf = self.panes()?.1;
-        let cells = self.all("", |e| e.role == "table cell" && e.row_label == row.row_label && (e.rect.y - row.rect.y).abs() < 4)?;
+        let cells = self.dma_cells(req)?;
         let below = self.all("", |e| e.role == "combo box" && e.rect.y > row.rect.bottom())?;
-        let mut cell = cells.iter().find(|e| norm(&e.col_header) == norm(key)).cloned();
-        if cell.is_none() && below.iter().any(|e| norm(&e.name) == norm(key)) {
-            cell = self.reveal("combo box", None, &mut |_, e| Ok(e.role == "combo box" && norm(&e.name) == norm(key)))?;
-        }
-        let Some(cell) = cell else {
-            let has: Vec<&str> = cells.iter().map(|e| e.col_header.as_str()).chain(below.iter().map(|e| e.name.as_str())).collect();
+        let column = cells.iter().find(|c| norm(&c.col_header) == norm(key));
+        let hit = if let Some(c) = column {
+            self.reveal("table cell", column, &mut |_, e| Ok(e.role == "table cell" && e.row == c.row && e.col_header == c.col_header))?
+        } else if below.iter().any(|e| norm(&e.name) == norm(key)) {
+            self.reveal("combo box", None, &mut |_, e| Ok(e.role == "combo box" && norm(&e.name) == norm(key)))?
+        } else {
+            let has: Vec<&str> = cells.iter().map(|c| c.col_header.as_str()).chain(below.iter().map(|e| e.name.as_str())).collect();
             return fail(format!("DMA has no {}. It has: {}", q(key), list(&has)));
         };
+        let Some(cell) = hit else { return fail(format!("DMA {key} could not be scrolled into view.")) };
         let shown = |r: &mut Self| -> R<String> {
-            if cell.role == "combo box" {
+            if column.is_none() {
                 return Ok(r.all("", |e| e.role == "combo box" && e.rect.y > conf.bottom() && norm(&e.name) == norm(key))?.first().map_or(String::new(), |e| e.value.clone()));
             }
-            Ok(r.all("", |e| e.role == "table cell" && e.row_label == row.row_label && norm(&e.col_header) == norm(key))?.first().map_or(String::new(), |e| e.name.clone()))
+            Ok(r.dma_cells(req)?.iter().find(|c| norm(&c.col_header) == norm(key)).map_or(String::new(), |c| c.title().to_string()))
         };
         if same_value(&shown(self)?, val) {
             return Ok(SAME);
@@ -2288,7 +2302,7 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(SAME);
         }
         let label = row[0].label().to_string();
-        let hit = self.reveal("table cell", Some(row[0].screen_y), &mut |_, e| Ok(e.role == "check box" && e.row_label == label))?;
+        let hit = self.reveal("table cell", row.get(1), &mut |_, e| Ok(e.role == "check box" && e.row_label == label))?;
         let Some(at) = hit else { return fail(format!("{} could not be scrolled into view.", q(&label))) };
         for _ in 0..2 {
             // the first click on another row may only select it
@@ -2308,9 +2322,9 @@ impl<'a, W: World> Runner<'a, W> {
         if same_value(&shown(self)?, val) {
             return Ok(SAME);
         }
-        let first = self.find_irq(name)?.swap_remove(0);
-        let label = first.label().to_string();
-        let hit = self.reveal("table cell", Some(first.screen_y), &mut |_, e| Ok(e.col_header == col && e.row_label == label))?;
+        let row = self.find_irq(name)?;
+        let label = row[0].label().to_string();
+        let hit = self.reveal("table cell", row.iter().find(|c| c.col_header == col), &mut |_, e| Ok(e.col_header == col && e.row_label == label))?;
         let Some(at) = hit else { return fail(format!("{} could not be scrolled into view.", q(&label))) };
         self.pick(&at, val, false)?;
         self.guard(&[])?;
@@ -2356,8 +2370,8 @@ impl<'a, W: World> Runner<'a, W> {
             return Ok(SAME);
         }
         if !have.is_empty() {
-            let y = self.row_y(&|c| c.col_header == column && c.label() == name)?;
-            let hit = self.reveal("table cell", y, &mut |_, e| Ok(e.role == "table cell" && e.name == name && e.col_header == column))?;
+            let at = self.cell(&|c| c.col_header == column && c.label() == name)?;
+            let hit = self.reveal("table cell", at.as_ref(), &mut |_, e| Ok(e.role == "table cell" && e.name == name && e.col_header == column))?;
             let Some(at) = hit else { return fail(format!("{} could not be scrolled into view.", q(&name))) };
             self.click_at(at.rect.cx(), at.rect.cy(), 2)?;
             self.settle(0.03)?;
@@ -2574,7 +2588,7 @@ impl<'a, W: World> Runner<'a, W> {
         }
         // peripheral muxes sit further down the clock tree, and in a small window to the right; scroll into view before clicking
         if at.is("hidden") {
-            self.show(Act::Bring(at.rect))?;
+            self.show(Act::Show(at.rect))?;
             head = self.mux(names)?.unwrap_or(head);
             at = self.mux_radio(&head, source)?.unwrap_or(at);
         }

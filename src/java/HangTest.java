@@ -115,7 +115,7 @@ public class HangTest {
         String hidden = "(?s).*\"far\"[^]]*\"hidden\".*";
         ok &= far.isShowing() && ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").matches(hidden);
         java.awt.Point p = far.getLocationOnScreen();
-        ask("show?exact=1&x=" + p.x + "&y=" + p.y + "&width=90&height=20");
+        ask("show?x=" + p.x + "&y=" + p.y + "&width=90&height=20");
         SwingUtilities.invokeAndWait(() -> {});
         ok &= !ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").matches(hidden);
         ok &= far.getVisibleRect().height == 20;
@@ -139,13 +139,31 @@ public class HangTest {
             f.pack();
         });
         pause(500);
-        p = queues.getLocationOnScreen();
-        ask("show?x=" + (p.x + 5) + "&y=" + (p.y + 20 * queues.getRowHeight()) + "&width=10&height=" + queues.getRowHeight());
+        showCell(queues, 20, 0);
         p = wide.getLocationOnScreen();
-        ask("show?exact=1&x=" + p.x + "&y=" + p.y + "&width=800&height=20");
+        ask("show?x=" + p.x + "&y=" + p.y + "&width=800&height=20");
         SwingUtilities.invokeAndWait(() -> {});
-        ok &= queues.getVisibleRect().contains(5, 20 * queues.getRowHeight() + 8) && wide.getVisibleRect().contains(400, 10);
-        // a pane that was scrolled to the side: the names are out of view and come back with their row
+        ok &= inView(queues, 20, 0) && tasks.getVisibleRect().y == 0 && wide.getVisibleRect().contains(400, 10);
+        // both in a pane that shows only one of them
+        SwingUtilities.invokeAndWait(() -> {
+            JPanel both = new JPanel(null);
+            JScrollPane top = new JScrollPane(tasks), low = new JScrollPane(queues);
+            top.setBounds(0, 0, 180, 150);
+            low.setBounds(0, 160, 180, 150);
+            both.setPreferredSize(new java.awt.Dimension(180, 310));
+            both.add(top);
+            both.add(low);
+            JScrollPane around = new JScrollPane(both);
+            around.setPreferredSize(new java.awt.Dimension(200, 130));
+            f.setContentPane(around);
+            f.pack();
+        });
+        pause(500);
+        for (JTable t : new JTable[] {queues, tasks, queues}) {
+            showCell(t, 30, 0);
+            ok &= inView(t, 30, 0);
+        }
+        // a pane that was scrolled to the side: the names are hidden and come back when asked for, and so does the last column
         JTable table2 = new JTable(5, 2);
         JScrollPane pane = new JScrollPane(table2);
         SwingUtilities.invokeAndWait(() -> {
@@ -159,14 +177,43 @@ public class HangTest {
             pane.getViewport().setViewPosition(new java.awt.Point(100, 0));
         });
         pause(500);
+        String away = "(?s).*\"name\":\"name\"[^]]*\"hidden\".*", right = "(?s).*\"name\":\"other\"[^]]*\"hidden\".*";
+        seen = ask("snapshot?include_tables=1&interactive_only=0&window_title=Rows");
+        ok &= seen.matches(away) && !seen.matches(right);
+        // its place is no wider than the pane, but as high as all its rows
+        p = pane.getViewport().getLocationOnScreen();
+        ok &= seen.contains("\"table_rect\":{\"x\":" + p.x + ",\"y\":" + table2.getLocationOnScreen().y + ",\"width\":" + pane.getViewport().getWidth() + ",\"height\":" + table2.getHeight() + "}");
+        showCell(table2, 1, 0);
         seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
-        ok &= !seen.contains("\"name\":\"name\"") && seen.contains("\"name\":\"other\"");
-        p = pane.getLocationOnScreen();
-        ask("show?x=" + (p.x + 40) + "&y=" + (table2.getLocationOnScreen().y + table2.getRowHeight()) + "&width=10&height=" + table2.getRowHeight());
-        SwingUtilities.invokeAndWait(() -> {});
-        ok &= ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows").contains("\"name\":\"name\"");
+        ok &= inView(table2, 1, 0) && !seen.matches(away) && seen.matches(right);
+        showCell(table2, 1, 1);
+        ok &= inView(table2, 1, 1);
+        // a row of a tree is there when its middle is in view, whatever covers the rest
+        JTree tree = new JTree(new Object[] {"leaf0", "leaf1", "leaf2", "leaf3", "leaf4"});
+        tree.setRowHeight(20);
+        for (int height : new int[] {64, 71, 78}) {
+            SwingUtilities.invokeAndWait(() -> {
+                JScrollPane in = new JScrollPane(tree);
+                in.setPreferredSize(new java.awt.Dimension(150, height));
+                f.setContentPane(in);
+                f.pack();
+            });
+            pause(300);
+            seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
+            for (int i = 0; i < 5; i++) ok &= seen.contains("\"leaf" + i + "\"") == (20 * i + 10 < tree.getVisibleRect().height);
+        }
         SwingUtilities.invokeAndWait(f::dispose);
         return ok;
+    }
+
+    static void showCell(JTable table, int row, int col) throws Exception {
+        String said = ask("show?table=" + System.identityHashCode(table) + "&row=" + row + "&col=" + col);
+        if (!said.contains("true")) System.out.println(said);
+        SwingUtilities.invokeAndWait(() -> {});
+    }
+
+    static boolean inView(JTable table, int row, int col) {
+        return table.getVisibleRect().contains(table.getCellRect(row, col, false));
     }
 
     static void pause(int ms) {
