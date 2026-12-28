@@ -506,6 +506,9 @@ impl Fake {
         let path = self.file.clone();
         let own: String = self.set.iter().filter(|(k, _)| self.forgets == 0 || !k.ends_with(".Data Size")).map(|(k, v)| format!("{k}={v}\n")).collect();
         self.forgets = self.forgets.saturating_sub(1);
+        // the modes of the SAI have the names that ST's file gives them
+        let modes = [("SAI A > Mode=Master", "A1"), ("SAI A > Mode=Slave", "A2"), ("SAI A > Basic=true", "AB"), ("SAI B > Mode=Master", "B1"), ("SAI B > Mode=Slave", "B2"), ("SAI B > Basic=true", "BB")];
+        let own: String = own.lines().map(|l| modes.iter().find(|(m, _)| l.strip_prefix("SAI1.") == Some(m)).map_or(format!("{l}\n"), |(_, name)| format!("{l}\nSAI1.VirtualMode-{name}={name}\n"))).collect();
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
         let clock = if self.old_clock > 0 { "RCC.HCLKFreq_Value=160000000\nRCC.APB1Freq_Value=80000000\n" } else { "" };
         std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nMcu.IP2=SAI1\nMcu.IP3=FMC\nPA13.Signal=SWDIO\n{own}")).unwrap();
@@ -2442,10 +2445,10 @@ fn a_line_does_not_count_as_done_by_the_group_of_another_line() {
         assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["step"] == bad) && w.get(page, key) == val, "{v:#}");
     }
     // all was off, so the first line had nothing to do: the check of the saved file does not switch off what a later one has set
-    let chip = Some(Chip { ips: vec![("SAI1".into(), "x".into())], ..Default::default() });
-    let mut w = Fake { chip, ..Fake::new() };
-    let v = send(&mut w, &mut Session::default(), &format!("SAI1: Mode=Disable\nSAI1: SAI B > Mode=Slave\nsave {}", own.0.join("s/s.ioc").display()));
-    assert!(v["status"] == "applied" && w.get("SAI1", "SAI B > Mode") == "Slave" && !v["steps"].to_string().contains("again"), "{v:#}");
+    let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
+    let mut w = Fake { chip, divider: 480, ..Fake::new() };
+    let v = send(&mut w, &mut Session::default(), &format!("FMC: Wait=Disable\nFMC: Bank 2 > Chip Select=NE2\nFMC: Bank 2 > Wait=Asynchronous\nsave {}", own.0.join("s/s.ioc").display()));
+    assert!(v["status"] == "applied" && w.get("FMC", "Bank 2 > Wait") == "Asynchronous" && !v["steps"].to_string().contains("had reset it"), "{v:#}");
     // every bank is off and has the old value: it is set in the bank that is switched on after it
     let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
     let (mut w, mut s) = (Fake { chip, divider: 480, ..Fake::new() }, Session::default());
@@ -2522,6 +2525,12 @@ fn the_group_that_a_line_took_outlives_a_crash_and_the_save() {
     for at in 0..=all {
         assert_eq!(run(at).1, 2, "crash at {at}");
     }
+    // that the file does not have what an earlier plan was refused is no news
+    let (mut w, mut s) = (Fake { chip: chip(), ..Fake::new() }, Session::default());
+    send(&mut w, &mut s, "new STM32F429ZIT6\nSAI1: Mode=Master\nSAI1: Mode=Slave");
+    w.health = Some(Health::Gone);
+    let v = send(&mut w, &mut s, &format!("SAI1: Data Size=16\nsave {}", own.0.join("n/n.ioc").display()));
+    assert!(v["status"] == "applied" && w.get("SAI1", "SAI A > Mode") == "Master", "{v:#}");
     // a line that failed in the plan before is not taken for the one with the same words
     let (mut w, mut s) = (Fake { divider: 330, chip: chip(), ..Fake::new() }, Session::default());
     send(&mut w, &mut s, "new STM32F429ZIT6\nFMC: Data=16 bits");
