@@ -64,12 +64,16 @@ pub struct Run {
     pub failed: Vec<Entry>,
 }
 
-/// Where a line of a plan belongs that does not name the group.
+/// Settings of the Mode pane with a twin, such as the two halves of a SAI. All of it is about the plan at work.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Place {
-    pub group: String,
-    pub guess: bool,
-    pub done: bool,
+#[serde(default)]
+pub struct Twins {
+    /// The group that a line took which names none, and why that one. By page, name and value.
+    pub took: BTreeMap<String, (String, String)>,
+    /// What this pass through the plan has set. By page, group and name.
+    pub set: BTreeMap<String, String>,
+    /// Lines that fit several controls, and what was said about them.
+    pub unclear: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -99,10 +103,7 @@ pub struct Session {
     pub pages: Vec<String>,
     /// Those with a mode that the plan at work has changed, in capitals.
     pub modes_set: BTreeSet<String>,
-    /// The group of the Mode pane that each line took (page, name and value). From earlier plans only those that failed.
-    pub groups: BTreeMap<String, Place>,
-    /// Controls of the Mode pane that the plan at work has set: page, group and name.
-    pub placed: BTreeSet<String>,
+    pub twins: Twins,
     pub failed: Vec<Failed>,
     pub reopened: bool,
     pub restarts: u32,

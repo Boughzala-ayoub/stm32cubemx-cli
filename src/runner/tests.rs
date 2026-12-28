@@ -2322,7 +2322,7 @@ fn a_line_keeps_to_the_group_that_it_took() {
     // the second bank is not named: nothing of its lines goes to the first one
     let plan = "FMC: Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits; Wait=Asynchronous\nFMC: Data=8 bits";
     let v = send(&mut w, &mut s, plan);
-    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 4) && all(&v).contains("Not tried: 'Chip Select' of this line matches several controls"), "{v:#}");
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 4) && all(&v).matches("Not tried: another line for FMC matches several controls").count() == 3, "{v:#}");
     assert_eq!([of(&w, 1), of(&w, 2)], [["NE1", "16 bits", "Disable"], ["Disable"; 3]]);
     // a later plan may change the only bank that is on
     assert!(send(&mut w, &mut s, "FMC: Data=8 bits")["status"] == "applied" && of(&w, 1)[1] == "8 bits");
@@ -2336,6 +2336,69 @@ fn a_line_keeps_to_the_group_that_it_took() {
     }
 }
 
+/// Plans for an FMC that do not say everywhere which bank is meant. No bank gets what may be meant for another one.
+#[test]
+fn a_line_without_its_bank_harms_no_other_bank() {
+    let _own = own_folder();
+    let off = ["Disable"; 3];
+    // each plan, what the first and the second bank have then, and how many lines are not done
+    for (plans, first, second, bad) in [
+        // greyed out at first: it goes to the bank that is switched on after it
+        (&["Data=16 bits; Bank 2 > Chip Select=NE2"][..], off, ["NE2", "16 bits", "Disable"], 0),
+        // a plan that failed has no say in the next one
+        (&["Data=16 bits", "Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits\nFMC: Bank 2 > Chip Select=NE2\nFMC: Data=16 bits"], ["NE1", "8 bits", "Disable"], ["NE2", "Disable", "Disable"], 1),
+        // each on a line of its own, and a parameter
+        (&["Chip Select=NE1\nFMC: Data=16 bits\nFMC: Chip Select=NE2\nFMC: Data=8 bits\nFMC: Mode > Wait=Asynchronous\nFMC: Setup time=9"], ["NE1", "16 bits", "Disable"], off, 4),
+        // off for the second bank is not off for the first one
+        (&["Chip Select=NE1; Wait=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
+        (&["Chip Select=NE1; Wait=Asynchronous", "Wait=Disable"], ["NE1", "Disable", "Disable"], off, 0),
+        (&["Bank 1 > Chip Select=NE1; Bank 1 > Wai=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
+    ] {
+        let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
+        let v = plans.iter().map(|p| send(&mut w, &mut s, &format!("FMC: {p}"))).last().unwrap();
+        assert_eq!([1, 2].map(|n| ["Chip Select", "Data", "Wait"].map(|k| w.get("FMC", &format!("Bank {n} > {k}")))), [first, second], "{v:#}");
+        assert_eq!(v["not_done"].as_array().map_or(0, Vec::len), bad, "{v:#}");
+    }
+    // a name that is only too short holds nothing else back
+    let chip = Some(Chip { ips: vec![("TSC".into(), "x".into())], ..Default::default() });
+    let (mut w, mut s) = (Fake { chip, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "TSC: S=on\nTSC: Filter=on");
+    assert!(v["not_done"].to_string().contains("'S' matches several names: ['Sampling', 'Shield', 'Software NSS']") && w.get("TSC", "Filter") == "true", "{v:#}");
+    // nor does a list with a twin hold back what is there only once
+    let v = send(&mut w, &mut s, "TSC: Group 1 > Sampling=G1_IO2; Group 4 > Sampling=G4_IO1\nTSC: Sampling=Disable\nTSC: Filter=off");
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1) && w.get("TSC", "Group 1 > Sampling") == "G1_IO2" && w.get("TSC", "Filter") == "false", "{v:#}");
+}
+
+/// The same when the plan is cut in pieces, and when CubeMX has to open the saved project and every line is read again.
+#[test]
+fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
+    let own = own_folder();
+    for (lost, seconds) in [(false, 0.01), (true, 600.0), (true, 0.01)] {
+        let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
+        let name = format!("{lost}{}", seconds as u32);
+        let file = own.0.join(format!("{name}/{name}.ioc"));
+        send(&mut w, &mut s, &format!("{PLAN}\nsave {}", file.display()));
+        (w.lost_track, w.page) = (lost, "SYS".into());
+        let plan = format!("FMC: Chip Select=Disable\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits\nSPI1: Data Size=8\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nsave {}", file.display());
+        let (mut text, mut cuts) = (plan.as_str(), 0);
+        let v = loop {
+            let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+            let done = r.run(text, seconds);
+            let v = r.answer(done, 1.0);
+            s = r.s;
+            if v["status"] != "not_finished" {
+                break v;
+            }
+            (cuts, text) = (cuts + 1, "continue");
+            assert!(cuts < 99, "{v:#}");
+        };
+        assert!((cuts > 1) == (seconds < 1.0) && s.reopened == lost, "{cuts} {v:#}");
+        let left: Vec<&str> = v["not_done"].as_array().unwrap().iter().filter_map(|n| n["step"].as_str()).collect();
+        assert_eq!(left, ["FMC: Chip Select=NE2", "FMC: Data=8 bits", "fmc: Wait=Asynchronous"], "{v:#}");
+        assert_eq!([1, 2].map(|n| ["Chip Select", "Data", "Wait"].map(|k| w.get("FMC", &format!("Bank {n} > {k}")))), [["NE1", "16 bits", "Disable"], ["NE2", "Disable", "Disable"]]);
+    }
+}
+
 /// CubeMX refuses the half that a line took: that half is named and tried again, whatever the other one has.
 #[test]
 fn a_refused_half_is_not_taken_for_the_other_one() {
@@ -2346,10 +2409,11 @@ fn a_refused_half_is_not_taken_for_the_other_one() {
         let v = send(&mut w, &mut s, "SAI1: Mode=Master; SAI B > Mode=Master");
         assert!(v["not_done"].to_string().contains(&format!("CubeMX refused 'Master' (it shows '{old}')")), "{v:#}");
         assert_eq!(["SAI A > Mode", "SAI B > Mode"].map(|k| w.get("SAI1", k)), [old, "Master"]);
-        // sent again once nothing is in the way
+        // sent again on its own it is there already, and the answer says where
         w.revert_on_ok = None;
         let v = send(&mut w, &mut s, "SAI1: Mode=Master");
-        assert!(v["steps"].to_string().contains("applied: SAI1: Mode=Master") && w.get("SAI1", "SAI A > Mode") == "Master", "{v:#}");
+        assert!(v["steps"].to_string().contains("so the one in use was taken: 'SAI B'") && w.get("SAI1", "SAI A > Mode") == old, "{v:#}");
+        send(&mut w, &mut s, "SAI1: SAI A > Mode=Disable; SAI B > Mode=Disable");
         // a tick box with the name of a choice, the beginning of a name, and a page without ST's names
         (w.groups_open, w.scrolled) = (true, 120);
         let v = send(&mut w, &mut s, "SAI1: Basic=on");
@@ -2369,7 +2433,10 @@ fn a_group_is_found_by_all_its_headings() {
     assert_eq!(at(&rows, "MSC"), Some((3, Fit::Only)));
     // all of them greyed out: the answer is that, and not a question
     rows.iter_mut().for_each(|r| (r.states, r.checked_state) = (vec![], "true".into()));
-    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::Sure))));
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::No))));
+    rows.iter_mut().take(3).for_each(|r| r.checked_state = "false".into());
+    assert_eq!(at(&rows, "HS > MSC"), Some((3, Fit::Sure)));
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((3, Fit::No)))); // the one that is on
 }
 
 /// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.
