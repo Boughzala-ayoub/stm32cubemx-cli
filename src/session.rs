@@ -9,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     hash::{Hash, Hasher},
     path::Path,
@@ -64,19 +64,6 @@ pub struct Run {
     pub failed: Vec<Entry>,
 }
 
-/// Settings of the Mode pane with a twin, such as the two halves of a SAI. All of it is about the plan at work.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Twins {
-    /// The group that a line took which names none, and why that one. By the number of the setting and its name. Without
-    /// a group all of them had the value already.
-    pub took: BTreeMap<String, (String, String)>,
-    /// What this pass through the plan has set. By page, group and name.
-    pub set: BTreeMap<String, String>,
-    /// Settings that fit several controls, by number, and what was said about them.
-    pub unclear: BTreeMap<u64, String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -97,14 +84,15 @@ pub struct Session {
     pub ours: bool,
     /// What `run continue` still has to do, and where the plan saves.
     pub rest: Option<(Vec<Step>, String)>,
-    /// Every line of the plan at work, and those of earlier plans since the last save.
+    /// Every line of the plan at work, and those of earlier plans since the last save. The lines of the plan at work have
+    /// a number from `first` on.
     pub all: Vec<Step>,
+    pub first: u64,
     pub seen: Vec<Step>,
     /// Peripherals set in the open project.
     pub pages: Vec<String>,
     /// Those with a mode that the plan at work has changed, in capitals.
     pub modes_set: BTreeSet<String>,
-    pub twins: Twins,
     pub failed: Vec<Failed>,
     pub reopened: bool,
     pub restarts: u32,

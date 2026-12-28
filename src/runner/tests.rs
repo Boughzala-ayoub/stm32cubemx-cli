@@ -65,6 +65,7 @@ const SETTINGS: &[Setting] = &[
     ("SAI1", "SAI B > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
     ("SAI1", "SAI B > Basic", Tick, "false", None),
     ("SAI1", "Audio Mode", Param, "Master", Some(("SAI1", "SAI A > Mode"))),
+    ("SAI1", "Data Size", Param, "8", None),
     ("SAI1", "Output Mode", Param, "Stereo", Some(("SAI1", "SAI A > Mode"))),
     ("TIM2", "Channel1", List(&["Disable", "Indirect"]), "Disable", Some(("TIM2", "Channel2"))),
     ("TIM2", "Channel2", List(&["Disable", "Direct"]), "Disable", None),
@@ -121,7 +122,7 @@ struct Fake {
     acts: usize,
     snaps: usize,
     lose: Vec<&'static str>,
-    /// So many saves leave the data size of the SPI out of the file.
+    /// So many saves leave the data size out of the file.
     forgets: u32,
     crash_at: Vec<usize>,
     health: Option<Health>,
@@ -494,11 +495,11 @@ impl Fake {
 
     fn save(&mut self) {
         let path = self.file.clone();
-        let own: String = self.set.iter().filter(|(k, _)| self.forgets == 0 || *k != "SPI1.Data Size").map(|(k, v)| format!("{k}={v}\n")).collect();
+        let own: String = self.set.iter().filter(|(k, _)| self.forgets == 0 || !k.ends_with(".Data Size")).map(|(k, v)| format!("{k}={v}\n")).collect();
         self.forgets = self.forgets.saturating_sub(1);
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
         let clock = if self.old_clock > 0 { "RCC.HCLKFreq_Value=160000000\nRCC.APB1Freq_Value=80000000\n" } else { "" };
-        std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nPA13.Signal=SWDIO\n{own}")).unwrap();
+        std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nMcu.IP2=SAI1\nPA13.Signal=SWDIO\n{own}")).unwrap();
         // two saves within one tick of the real clock would have the same time
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs_f64(self.t);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
@@ -2329,7 +2330,7 @@ fn a_line_keeps_to_the_group_that_it_took() {
     // the second bank is not named: nothing of its lines goes to the first one
     let plan = "FMC: Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits; Wait=Asynchronous\nFMC: Data=8 bits";
     let v = send(&mut w, &mut s, plan);
-    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 4) && all(&v).matches("Not tried: another line for FMC matches several controls").count() == 3, "{v:#}");
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 3) && all(&v).matches("Not tried: another line for FMC matches several controls").count() == 2, "{v:#}");
     assert_eq!([of(&w, 1), of(&w, 2)], [["NE1", "16 bits", "Disable"], ["Disable"; 3]]);
     // a later plan may change the only bank that is on
     assert!(send(&mut w, &mut s, "FMC: Data=8 bits")["status"] == "applied" && of(&w, 1)[1] == "8 bits");
@@ -2359,7 +2360,7 @@ fn a_line_without_its_bank_harms_no_other_bank() {
         // off for the second bank is not off for the first one
         (&["Chip Select=NE1; Wait=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
         (&["Chip Select=NE1; Wait=Asynchronous", "Wait=Disable"], ["NE1", "Disable", "Disable"], off, 0),
-        (&["Bank 1 > Chip Select=NE1; Bank 1 > Wai=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
+        (&["Bank 1 > Chip Select=NE1; Bank 1 > Wait=Asynchronous\nFMC: Wait=Disable"], ["NE1", "Disable", "Asynchronous"], off, 1),
         // greyed out at first, it fits two banks when it is tried again: the lines after it wait
         (&["Data=16 bits; Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2\nFMC: Wait=Asynchronous"], ["NE1", "8 bits", "Disable"], ["NE2", "Disable", "Disable"], 2),
         (&["Data=16 bits\nFMC: Wait=Asynchronous\nFMC: Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits\nFMC: Bank 2 > Chip Select=NE2"], ["NE1", "8 bits", "Disable"], ["NE2", "Disable", "Disable"], 2),
@@ -2369,10 +2370,12 @@ fn a_line_without_its_bank_harms_no_other_bank() {
         (&["Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Bank 1 > Chip Select=Disable\nFMC: Bank 2 > Chip Select=NE2; Data=16 bits"], ["Disable", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
         // where both have it there is nothing to ask
         (&["Bank 1 > Chip Select=NE1; Data=16 bits; Bank 2 > Chip Select=NE2; Bank 2 > Data=16 bits; Data=16 bits"], ["NE1", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
+        // the old value of a bank that is off is no answer
+        (&["Bank 1 > Chip Select=NE1; Bank 1 > Data=16 bits", "Bank 1 > Chip Select=Disable", "Data=16 bits; Bank 2 > Chip Select=NE2"], ["Disable", "16 bits", "Disable"], ["NE2", "16 bits", "Disable"], 0),
         // off first, then on
         (&["Chip Select=Disable\nFMC: Chip Select=NE1"], ["NE1", "Disable", "Disable"], off, 0),
         (&["Chip Select=NE1", "Chip Select=Disable\nFMC: Chip Select=NE2"], ["NE2", "Disable", "Disable"], off, 0),
-        (&["Bank 1 > Chip Select=Disable\nFMC: Chip Select=NE1"], off, off, 1),
+        (&["Bank 1 > Chip Select=Disable\nFMC: Chip Select=NE1"], ["NE1", "Disable", "Disable"], off, 0),
     ] {
         let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
         let v = plans.iter().map(|p| send(&mut w, &mut s, &format!("FMC: {p}"))).last().unwrap();
@@ -2391,6 +2394,7 @@ fn a_line_without_its_bank_harms_no_other_bank() {
     for (page, plan, untouched) in [
         ("USBX", "FS > HID > MOUSE=on; HS > HID > MOUSE=on\nUSBX: HID > MOUSE=off\nUSBX: HID > KEYBOARD=on", ["FS > HID > KEYBOARD", "HS > HID > KEYBOARD"]),
         ("FMC", "Data=16 bits; Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Bank 1 > Wait", "Bank 2 > Data"]),
+        ("FMC", "Data=16 bits\nfmc: Bank 1 > Chip Select=NE1; Bank 1 > Data=8 bits; Bank 2 > Chip Select=NE2; Late=9", ["Bank 1 > Wait", "Bank 2 > Data"]),
     ] {
         let chip = Some(Chip { ips: vec![(page.into(), "x".into())], ..Default::default() });
         let (mut w, mut s) = (Fake { chip, divider: 480, ..Fake::new() }, Session::default());
@@ -2431,6 +2435,49 @@ fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
     }
 }
 
+/// What a line without its group took is in the plan, so a start after a crash and the check of the saved file mean the same.
+#[test]
+fn the_group_that_a_line_took_outlives_a_crash_and_the_save() {
+    let own = own_folder();
+    let chip = || Some(Chip { ips: vec![("SAI1".into(), "x".into()), ("USBX".into(), "x".into())], ..Default::default() });
+    // CubeMX is gone before the second plan begins, or at one of its clicks. The first plan is not saved
+    let run = |at: usize| {
+        let file = own.0.join(format!("g{at}/g{at}.ioc"));
+        let (mut w, mut s) = (Fake { divider: 330, chip: chip(), ..Fake::new() }, Session::default());
+        send(&mut w, &mut s, "new STM32F429ZIT6\nFMC: Chip Select=NE1; Data=16 bits\nSAI1: Mode=Master");
+        let begun = w.acts;
+        w.health = (at == 0).then_some(Health::Gone);
+        w.crash_at = vec![begun + at];
+        let v = send(&mut w, &mut s, &format!("FMC: Data=8 bits\nFMC: Bank 2 > Chip Select=NE2; Bank 2 > Data=16 bits\nFMC: Chip Select=NE2\nFMC: Wait=Asynchronous\nSAI1: SAI B > Mode=Slave\nsave {}", file.display()));
+        let banks = [1, 2].map(|n| ["Chip Select", "Data", "Wait"].map(|k| w.get("FMC", &format!("Bank {n} > {k}"))));
+        assert_eq!(banks, [["NE1", "8 bits", "Disable"], ["NE2", "16 bits", "Disable"]], "crash at {at}: {v:#}");
+        assert_eq!(["SAI A > Mode", "SAI B > Mode"].map(|k| w.get("SAI1", k)), ["Master", "Slave"], "crash at {at}: {v:#}");
+        assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 2 && a[0]["step"] == "FMC: Chip Select=NE2" && a[1]["step"] == "FMC: Wait=Asynchronous"), "crash at {at}: {v:#}");
+        (w.acts - begun, w.starts)
+    };
+    let (all, starts) = run(usize::MAX / 2); // no crash
+    assert!(all > 10 && starts == 1);
+    for at in 0..=all {
+        assert_eq!(run(at).1, 2, "crash at {at}");
+    }
+    // both halves had it, and a later line takes it from one of them
+    let file = own.0.join("h/h.ioc").display().to_string();
+    let (mut w, mut s) = (Fake { chip: chip(), ..Fake::new() }, Session::default());
+    send(&mut w, &mut s, "SAI1: SAI A > Mode=Master; SAI B > Mode=Master");
+    w.resets = Some(("SAI B > Basic", "SAI A > Mode"));
+    let v = send(&mut w, &mut s, &format!("SAI1: Mode=Master\nSAI1: SAI B > Basic=on\nsave {file}"));
+    assert!(v["status"] == "applied" && w.get("SAI1", "SAI A > Mode") == "Master", "{v:#}");
+    // an unclear line does not hold back the repair of the saved file
+    (w.resets, w.forgets) = (None, 1);
+    let v = send(&mut w, &mut s, &format!("SAI1: Data Size=16\nSAI1: Mode=Slave\nsave {file}"));
+    assert!(v["not_done"].as_array().is_some_and(|a| a.len() == 1 && a[0]["step"] == "SAI1: Mode=Slave"), "{v:#}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("SAI1.Data Size=16"), "{v:#}");
+    // both boxes are ticked, and no value of a box is wrong because of that
+    send(&mut w, &mut s, "USBX: FS > HID > MOUSE=on; HS > HID > MOUSE=on");
+    let v = send(&mut w, &mut s, "USBX: HID > MOUSE=Disable_Mouse");
+    assert!(v["not_done"].to_string().contains("Disable_Mouse") && w.get("USBX", "FS > HID > MOUSE") == "true", "{v:#}");
+}
+
 /// CubeMX refuses the half that a line took: that half is named and tried again, whatever the other one has.
 #[test]
 fn a_refused_half_is_not_taken_for_the_other_one() {
@@ -2465,10 +2512,10 @@ fn a_group_is_found_by_all_its_headings() {
     assert_eq!(at(&rows, "MSC"), Some((3, Fit::Only)));
     // all of them greyed out: the answer is that, and not a question
     rows.iter_mut().for_each(|r| (r.states, r.checked_state) = (vec![], "true".into()));
-    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::Any))));
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((1, Fit::No))));
     rows.iter_mut().take(3).for_each(|r| r.checked_state = "false".into());
     assert_eq!(at(&rows, "HS > MSC"), Some((3, Fit::Sure)));
-    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((3, Fit::Any)))); // the one that is on
+    assert!(control(&rows, "MSC", "off", None).is_ok_and(|c| c == Some((3, Fit::No)))); // the one that is on
 }
 
 /// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.

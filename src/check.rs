@@ -814,8 +814,7 @@ pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
     let same = |a: &Step, b: &Step| a.kind == b.kind && norm(&about(a)) == norm(&about(b)) && !(a.kind == "set" && names.apart(a, b));
     for s in steps.iter().filter(|s| ["new", "pin", "set", "irq", "dma", "task", "queue", "clock", "toolchain"].contains(&s.kind.as_str())) {
         let gpio = s.func().is_empty() || ["gpio", "input", "output", "analog", "exti"].iter().any(|f| norm(s.func()).starts_with(f));
-        let own = |(i, (k, v)): (usize, &(String, String))| Step {
-            id: s.id + i as u64,
+        let own = |(k, v): &(String, String)| Step {
             line: if s.kind == "set" { format!("{}: {k}={v}", s.target) } else { format!("pin {}; {k}={v}", s.name()) },
             target: if s.kind == "set" { s.target.clone() } else { s.name().into() },
             opts: vec![(k.clone(), v.clone())],
@@ -823,9 +822,9 @@ pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
             ..s.clone()
         };
         let mut lines: Vec<Step> = match s.kind.as_str() {
-            "set" => s.opts.iter().enumerate().map(own).collect(),
+            "set" => s.opts.iter().map(own).collect(),
             // the pin of a peripheral has the context of the peripheral
-            "pin" => s.opts.iter().enumerate().filter(|(_, (k, _))| gpio || norm(k) != "context").map(own).collect(),
+            "pin" => s.opts.iter().filter(|(k, _)| gpio || norm(k) != "context").map(own).collect(),
             _ => vec![s.clone()],
         };
         if s.kind == "pin" && !s.func().is_empty() {
