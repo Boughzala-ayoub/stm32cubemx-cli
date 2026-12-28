@@ -1687,10 +1687,12 @@ impl<'a, W: World> Runner<'a, W> {
         let crop = Rect { x: area[0].max(0), y: area[1].max(0), width: self.main.rect.width - area[0].max(0), height: area[3] - area[1].max(0) };
         let mut img = self.picture_in(Some(crop))?;
         let balls = ball(&place).is_some();
+        let qfn = !balls && is_qfn(&chip.package);
+        let find_box = |pic: &Picture, a: [i32; 4]| if qfn { qfn_box(pic, a) } else { chip_box(pic, a, balls) };
         let cached = (!fresh).then(|| self.chip_box.as_ref().filter(|(p, a, b, _)| p == &chip.part && *a == area && *b == balls).map(|(.., d)| *d)).flatten();
         let mut drawn = match cached {
             Some(d) => Some(d),
-            None => chip_box(&img, area, balls),
+            None => find_box(&img, area),
         };
         let needs_fit = allow_fit && (fresh || drawn.is_none_or(|d| chip_clipped(&chip, area, d, balls)));
         if needs_fit
@@ -1703,7 +1705,7 @@ impl<'a, W: World> Runner<'a, W> {
                 let a = r.canvas()?;
                 let c = Rect { x: a[0].max(0), y: a[1].max(0), width: r.main.rect.width - a[0].max(0), height: a[3] - a[1].max(0) };
                 let pic = r.picture_in(Some(c))?;
-                let now = chip_box(&pic, a, balls);
+                let now = find_box(&pic, a);
                 if let Some(d) = now {
                     if !chip_clipped(&chip, a, d, balls) && prev == Some(d) {
                         settled = Some((a, d, pic));
@@ -4251,6 +4253,43 @@ fn chip_box(img: &Picture, [x0, y0, x1, y1]: [i32; 4], balls: bool) -> Option<[i
         b = (t..b).rev().find(|y| !white(l + 3, *y))? + 1; // the name of the package stands below it
     }
     (r > 0).then_some([l, t, r, b])
+}
+
+/// Packages whose pins are drawn on the grey chip body (UFQFPN, VFQFPN, UQFN, VQFPN) rather than outside it.
+fn is_qfn(package: &str) -> bool {
+    package.contains("QFN") || package.contains("QFPN")
+}
+
+/// The square body of a QFN chip. Its pins mix their colour with the grey body while signal names and user labels
+/// sit as text outside the square, so we keep rows and columns with a long unbroken run of non-white pixels.
+fn qfn_box(img: &Picture, [x0, y0, x1, y1]: [i32; 4]) -> Option<[i32; 4]> {
+    let ink = |x, y| img.at(x, y).iter().any(|c| *c < 235);
+    let row_run = |y| {
+        let (mut best, mut cur) = (0, 0);
+        for x in x0..x1 {
+            cur = if ink(x, y) { cur + 1 } else { 0 };
+            best = best.max(cur);
+        }
+        best
+    };
+    let col_run = |x| {
+        let (mut best, mut cur) = (0, 0);
+        for y in y0..y1 {
+            cur = if ink(x, y) { cur + 1 } else { 0 };
+            best = best.max(cur);
+        }
+        best
+    };
+    let rows: Vec<i32> = (y0..y1).map(row_run).collect();
+    let cols: Vec<i32> = (x0..x1).map(col_run).collect();
+    let (mr, mc) = (rows.iter().copied().max().unwrap_or(0), cols.iter().copied().max().unwrap_or(0));
+    if mr < 8 || mc < 8 {
+        return None;
+    }
+    let (rt, ct) = ((mr / 2).max(8), (mc / 2).max(8));
+    let (t, b) = (rows.iter().position(|r| *r >= rt)? as i32 + y0, rows.iter().rposition(|r| *r >= rt)? as i32 + y0 + 1);
+    let (l, r) = (cols.iter().position(|c| *c >= ct)? as i32 + x0, cols.iter().rposition(|c| *c >= ct)? as i32 + x0 + 1);
+    Some([l, t, r, b])
 }
 
 /// Row and column of a ball: `B12`.
