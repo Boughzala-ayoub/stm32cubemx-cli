@@ -65,7 +65,7 @@ const SETTINGS: &[Setting] = &[
     ("GPDMA1", "CH1 > Source Address Increment After Transfer", Param, "Disabled", None),
 ];
 const CHANNEL: Kind = List(&["Disable", "Standard Request Mode"]);
-const PAGES: [&str; 9] = ["ADC1", "GPDMA1", "GPIO", "PWR", "RCC", "SPI1", "SYS", "TIM2", "TSC"];
+const PAGES: [&str; 10] = ["ADC1", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SPI1", "SYS", "TIM2", "TSC"];
 
 #[derive(Default)]
 struct Fake {
@@ -2909,4 +2909,21 @@ fn a_hidden_control_is_none_of_the_mode_pane() {
     // one to the right of its pane is brought back
     assert!(r.reveal("combo box", None, &mut |_, e| Ok(e.name == "Far")).is_ok_and(|e| e.is_some_and(|e| e.rect.x == 600)));
     assert!(crate::target(&mut *r.w, &Session::default(), "Far").is_ok());
+}
+
+/// FREERTOS has two buttons 'Add', one under the list of tasks and one under that of queues.
+#[test]
+fn of_two_buttons_with_one_name_the_right_one_is_clicked_or_none() {
+    let mut w = Fake { page: "FREERTOS".into(), ..Fake::new() };
+    let add = |y, state: &str| El { states: vec!["enabled".into(), state.into()], ..el("push button", "Add", "", [600, y, 60, 20]) };
+    w.more = vec![add(700, "showing"), add(1200, "hidden")];
+    let s = Session { elements: w.more.clone(), ..Default::default() };
+    assert!(crate::target(&mut w, &s, "1").is_ok_and(|e| e.rect.y == 700));
+    assert!(crate::target(&mut w, &s, "2").is_err_and(|e| e.contains("not in view")));
+    let mut r = Runner::new(&mut w, Session::default());
+    r.main.rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+    // the click on Add is made, once it is in view; there is no dialog in this small CubeMX
+    let queue = parse_plan("queue rx; size=4").unwrap().remove(0);
+    assert!(matches!(r.rtos_item(1, "Queue Name", &queue), Err(Stop::Fail(why)) if why == "The Queue dialog did not open."));
+    assert_eq!(r.w.pins, ["Select"]);
 }

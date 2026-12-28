@@ -96,7 +96,8 @@ public class HangTest {
         });
         pause(500);
         String seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
-        boolean ok = seen.contains("\"row1\"") && !seen.contains("\"row2\"") && seen.matches("(?s).*\"role\":\"table\"[^}]*\"height\":48}.*");
+        boolean ok = seen.contains("\"row1\"") && !seen.contains("\"row2\"") && seen.matches("(?s).*\"role\":\"table\"[^}]*\"height\":48}.*")
+                && !seen.matches("(?s).*\"role\":\"table\"[^]]*\"hidden\".*");
         // the same with a form in a pane in a pane: what is out of view is hidden, until it is asked for
         JButton far = new JButton("far");
         SwingUtilities.invokeAndWait(() -> {

@@ -2162,8 +2162,10 @@ public final class MxHelper {
 
         // Emit the table element itself: the part in view, because another pane may be where the rest of it would be
         Rectangle inView = new Rectangle(tableBounds.x + visRect.x, tableBounds.y + visRect.y, visRect.width, visRect.height);
+        List<String> tableStates = basicStates(table);
+        tableStates.remove("hidden");
         emitElement(elementsBuf, counts, "table", cleanText(table.getName()), "", cleanText(table.getToolTipText()),
-                inView, basicStates(table), "unknown", -1, -1, "", "", null, -1, false);
+                inView, tableStates, "unknown", -1, -1, "", "", null, -1, false);
 
         if (rowCount <= 0) return;
 

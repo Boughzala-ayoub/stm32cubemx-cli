@@ -1929,6 +1929,7 @@ impl<'a, W: World> Runner<'a, W> {
                     return r.pin_menu(&pin, &func);
                 }
                 // by the mode in this very plan, or was it there before?
+                // ponytail: by peripheral, so another mode of the same one counts too; keep the pins of the file at the start if that matters
                 Ok(if r.s.modes_set.iter().any(|ip| check::is_of(&func.to_uppercase(), ip)) { DONE } else { SAME })
             })?;
             if self.first_failed(step) {
@@ -2374,8 +2375,12 @@ impl<'a, W: World> Runner<'a, W> {
             self.click_at(at.rect.cx(), at.rect.cy(), 2)?;
             self.settle(0.03)?;
         } else {
-            let adds = self.named("push button", "Add")?;
-            let Some(add) = adds.get(which).filter(|_| adds.len() >= 2) else { return fail("The FreeRTOS Add buttons are not on screen; enable FREERTOS Interface first.") };
+            let mut adds = self.named("push button", "Add")?;
+            if let Some(add) = adds.get(which).filter(|a| a.is("hidden")) {
+                self.show(Act::Show(add.rect))?;
+                adds = self.named("push button", "Add")?;
+            }
+            let Some(add) = adds.get(which).filter(|a| adds.len() >= 2 && !a.is("hidden")) else { return fail("The FreeRTOS Add buttons are not on screen; enable FREERTOS Interface first.") };
             let add = add.clone();
             self.click(&add)?;
         }
