@@ -2408,7 +2408,7 @@ fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
         let (mut w, mut s) = (Fake { divider: 330, ..Fake::new() }, Session::default());
         let file = own.0.join(format!("{lost}/{lost}.ioc"));
         send(&mut w, &mut s, &format!("{PLAN}\nsave {}", file.display()));
-        let plan = format!("FMC: Chip Select=Disable\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
+        let plan = format!("FMC: Chip Select=Disable\nFMC: Chip Select=NE2\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
         let (mut text, mut cuts) = (plan.as_str(), 0);
         let v = loop {
             let mut r = Runner::new(&mut w, std::mem::take(&mut s));
