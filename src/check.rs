@@ -201,9 +201,12 @@ impl Names {
         self.fields(key).len() == 1
     }
 
-    /// In how many groups of the Mode pane is this name?
+    /// In how many groups of the Mode pane is this name? A tick box can have the name of a choice.
     pub fn groups(&self, key: &str) -> usize {
-        self.fields(key).iter().map(|f| &f.under).collect::<BTreeSet<_>>().len()
+        let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
+        let boxes = |f: &&Field| !self.has_param(name) && f.choices.iter().any(|(l, _)| norm(l) == norm(name));
+        let fields = Some(self.fields(key)).filter(|f| !f.is_empty()).unwrap_or_else(|| self.inside(above).filter(boxes).collect());
+        fields.iter().map(|f| &f.under).collect::<BTreeSet<_>>().len()
     }
 
     /// Has a table of the page something with just this name?
@@ -811,10 +814,20 @@ pub fn about(s: &Step) -> String {
     }
 }
 
-/// Each setting of a plan as a line of its own; of two for the same thing the last one counts.
+/// Of two lines for the same thing the last one counts.
 pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
     let mut out: Vec<Step> = vec![];
     let same = |a: &Step, b: &Step| a.kind == b.kind && norm(&about(a)) == norm(&about(b)) && !(a.kind == "set" && names.apart(a, b));
+    for line in each(steps) {
+        out.retain(|o| !same(o, &line));
+        out.push(line);
+    }
+    out
+}
+
+/// Each setting of a plan as a line of its own.
+pub fn each(steps: &[Step]) -> Vec<Step> {
+    let mut out: Vec<Step> = vec![];
     for s in steps.iter().filter(|s| ["new", "pin", "set", "irq", "dma", "task", "queue", "clock", "toolchain"].contains(&s.kind.as_str())) {
         let gpio = s.func().is_empty() || ["gpio", "input", "output", "analog", "exti"].iter().any(|f| norm(s.func()).starts_with(f));
         let own = |(i, (k, v)): (usize, &(String, String))| Step {
@@ -834,10 +847,7 @@ pub fn single(steps: &[Step], names: &Dictionary) -> Vec<Step> {
         if s.kind == "pin" && !s.func().is_empty() {
             lines.insert(0, Step { line: format!("pin {}", s.target), opts: vec![], ..s.clone() });
         }
-        for line in lines {
-            out.retain(|o| !same(o, &line));
-            out.push(line);
-        }
+        out.extend(lines);
     }
     out
 }

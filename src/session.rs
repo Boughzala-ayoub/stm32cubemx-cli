@@ -88,8 +88,8 @@ pub struct Session {
     /// that of the line and its place in it. The plan at work has those from `first` on.
     pub all: Vec<Step>,
     pub first: u64,
-    /// The settings that had their turn, by number: why it was refused as unclear, or nothing. When the lines are done again
-    /// after a crash, each of them has the same answer.
+    /// By number: why a setting was refused as unclear, or nothing for one that worked. When the lines are done again after a
+    /// crash, each of them has the same answer. Also why one of an earlier plan failed: that one is not done again.
     pub judged: BTreeMap<u64, String>,
     pub seen: Vec<Step>,
     /// Peripherals set in the open project.

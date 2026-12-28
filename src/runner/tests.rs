@@ -506,9 +506,12 @@ impl Fake {
         let path = self.file.clone();
         let own: String = self.set.iter().filter(|(k, _)| self.forgets == 0 || !k.ends_with(".Data Size")).map(|(k, v)| format!("{k}={v}\n")).collect();
         self.forgets = self.forgets.saturating_sub(1);
-        // the modes of the SAI have the names that ST's file gives them
-        let modes = [("SAI A > Mode=Master", "A1"), ("SAI A > Mode=Slave", "A2"), ("SAI A > Basic=true", "AB"), ("SAI B > Mode=Master", "B1"), ("SAI B > Mode=Slave", "B2"), ("SAI B > Basic=true", "BB")];
-        let own: String = own.lines().map(|l| modes.iter().find(|(m, _)| l.strip_prefix("SAI1.") == Some(m)).map_or(format!("{l}\n"), |(_, name)| format!("{l}\nSAI1.VirtualMode-{name}={name}\n"))).collect();
+        // the modes have the names that ST's file gives them
+        let sai = [("SAI A > Mode=Master", "A1"), ("SAI A > Mode=Slave", "A2"), ("SAI A > Basic=true", "AB"), ("SAI B > Mode=Master", "B1"), ("SAI B > Mode=Slave", "B2"), ("SAI B > Basic=true", "BB")];
+        let mut modes: Vec<(String, &str, String)> = sai.iter().map(|(m, name)| (format!("SAI1.{m}"), "SAI1", name.to_string())).collect();
+        let fmc = [("Chip Select", ["NE1", "NE2"]), ("Data", ["8 bits", "16 bits"]), ("Wait", ["Asynchronous", ""]), ("Lines", ["4 bits", "5 bits"])];
+        modes.extend((1..4).flat_map(|b| fmc.iter().flat_map(move |(k, vals)| (0..2).map(move |i| (format!("FMC.Bank {b} > {k}={}", vals[i]), "FMC", format!("{}{b}{i}", &k[..1]))))));
+        let own: String = own.lines().map(|l| modes.iter().find(|(m, ..)| l == m).map_or(format!("{l}\n"), |(_, ip, name)| format!("{l}\n{ip}.VirtualMode-{name}={name}\n"))).collect();
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
         let clock = if self.old_clock > 0 { "RCC.HCLKFreq_Value=160000000\nRCC.APB1Freq_Value=80000000\n" } else { "" };
         std::fs::write(&path, format!("{clock}Mcu.Family=STM32F4\nMcu.CPN=STM32F429ZIT6\nMxCube.Version=6.18.0\nMcu.IP0=SPI1\nMcu.IP1=TSC\nMcu.IP2=SAI1\nMcu.IP3=FMC\nPA13.Signal=SWDIO\n{own}")).unwrap();
@@ -1020,7 +1023,9 @@ impl World for Fake {
             <Mode Name="N" UserName="NSS Management"><Mode Name="N_soft" UserName="Software NSS"/><Mode Name="N_hard" UserName="Hardware NSS"/></Mode>
             <Mode Name="SA" UserName="SAI A"><Mode Name="AM" UserName="Mode"><Mode Name="A1" UserName="Master"/><Mode Name="A2" UserName="Slave"/></Mode><Mode Name="AP" UserName="I2S/PCM Protocol"><Mode Name="AB" UserName="Basic"/></Mode></Mode>
             <Mode Name="SB" UserName="SAI B"><Mode Name="BM" UserName="Mode"><Mode Name="B1" UserName="Master"/><Mode Name="B2" UserName="Slave"/></Mode><Mode Name="BP" UserName="I2S/PCM Protocol"><Mode Name="BB" UserName="Basic"/></Mode></Mode>
-            <Mode Name="L1" UserName="Bank 1"><Mode Name="L4" UserName="Lines"><Mode Name="L5" UserName="4 bits"/></Mode></Mode><Mode Name="L2" UserName="Bank 2"><Mode Name="L6" UserName="Lines"><Mode Name="L7" UserName="4 bits"/></Mode></Mode>
+            <Mode Name="K1" UserName="Bank 1"><Mode Name="C1" UserName="Chip Select"><Mode Name="C10" UserName="NE1"/><Mode Name="C11" UserName="NE2"/></Mode><Mode Name="D1" UserName="Data"><Mode Name="D10" UserName="8 bits"/><Mode Name="D11" UserName="16 bits"/></Mode><Mode Name="W1" UserName="Wait"><Mode Name="W10" UserName="Asynchronous"/></Mode><Mode Name="L1" UserName="Lines"><Mode Name="L10" UserName="4 bits"/><Mode Name="L11" UserName="5 bits"/></Mode></Mode>
+            <Mode Name="K2" UserName="Bank 2"><Mode Name="C2" UserName="Chip Select"><Mode Name="C20" UserName="NE1"/><Mode Name="C21" UserName="NE2"/></Mode><Mode Name="D2" UserName="Data"><Mode Name="D20" UserName="8 bits"/><Mode Name="D21" UserName="16 bits"/></Mode><Mode Name="W2" UserName="Wait"><Mode Name="W20" UserName="Asynchronous"/></Mode><Mode Name="L2" UserName="Lines"><Mode Name="L20" UserName="4 bits"/><Mode Name="L21" UserName="5 bits"/></Mode></Mode>
+            <Mode Name="K3" UserName="Bank 3"><Mode Name="C3" UserName="Chip Select"><Mode Name="C30" UserName="NE1"/><Mode Name="C31" UserName="NE2"/></Mode><Mode Name="D3" UserName="Data"><Mode Name="D30" UserName="8 bits"/><Mode Name="D31" UserName="16 bits"/></Mode><Mode Name="W3" UserName="Wait"><Mode Name="W30" UserName="Asynchronous"/></Mode><Mode Name="L3" UserName="Lines"><Mode Name="L30" UserName="4 bits"/><Mode Name="L31" UserName="5 bits"/></Mode></Mode>
             <Mode Name="F1" UserName="FS"><Mode Name="F2" UserName="HID"><Mode Name="F3" UserName="MOUSE"><Mode Name="F3"/></Mode><Mode Name="F4" UserName="KEYBOARD"><Mode Name="F4"/></Mode></Mode></Mode>
             <Mode Name="H1" UserName="HS"><Mode Name="H2" UserName="HID"><Mode Name="H3" UserName="MOUSE"><Mode Name="H3"/></Mode><Mode Name="H4" UserName="KEYBOARD"><Mode Name="H4"/></Mode></Mode></Mode>"#,
         )))
@@ -2488,7 +2493,7 @@ fn an_unclear_line_stays_unclear_to_the_end_of_the_plan() {
         let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
         let file = own.0.join(format!("{lost}/{lost}.ioc"));
         send(&mut w, &mut s, &format!("{PLAN}\nsave {}", file.display()));
-        let plan = format!("FMC: Chip Select=Disable\nFMC: Chip Select=NE2\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits; Lines=4 bits; Late=9\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
+        let plan = format!("FMC: Chip Select=Disable\nFMC: Bank 1 > Chip Select=NE1; Data=16 bits; Lines=4 bits; Late=9\nFMC: Chip Select=NE2; Data=8 bits\nTSC: Width=8 bits\nfmc: Bank 2 > Chip Select=NE2\nfmc: Wait=Asynchronous\nSPI1: Data Size=8\nsave {}", file.display());
         let (mut text, mut cuts) = (plan.as_str(), 0);
         let v = loop {
             let mut r = Runner::new(&mut w, std::mem::take(&mut s));
@@ -3310,8 +3315,9 @@ fn of_two_buttons_with_one_name_the_right_one_is_clicked_or_none() {
     assert_eq!(r.w.pins, ["Select"]);
 }
 
-/// Plans made at random from lines with and without a group. What a line with a group puts somewhere stays there or is said
-/// to be not done, also when the project has to be opened again. A crash changes neither the project nor the answer.
+/// Plans made at random from lines with and without a group. What counts as done is there at the end, and what a line with a
+/// group puts somewhere stays there or is said to be not done. A crash changes neither the project nor the answer. When the
+/// project has to be opened again, a setting that is different has a line that is not done.
 /// More of them: `PLANS=300 SEED=1000 cargo test --release random_plans`.
 #[test]
 fn random_plans_lose_nothing_and_end_the_same_after_a_crash() {
@@ -3337,24 +3343,45 @@ fn random_plans_lose_nothing_and_end_the_same_after_a_crash() {
             (0..n).map(|i| format!("{page}: {}{}\n", one(), if i % 3 == 1 { format!("; {}", one()) } else { String::new() })).collect::<String>()
         };
         let (first, second) = (format!("new STM32F429ZIT6\n{}", lines(seed as usize % 4)), lines(2 + seed as usize % 5));
-        // as it is, with a crash at an action (0: before the plan begins), or CubeMX loses track there
-        let run = |crash: Option<usize>, lost: Option<usize>| {
+        // CubeMX can have a tab with the name of a group, and leave a value out of the first save
+        let tab = El { states: vec!["enabled".into(), "showing".into()], ..el("page tab", if page == "FMC" { "Bank 1" } else { "SAI A" }, "", [600, 505, 90, 20]) };
+        let (more, forgets) = (if seed % 4 == 1 { vec![tab] } else { vec![] }, u32::from(seed % 5 < 2));
+        // as it is, with a crash at an action (0: before the plan begins), or CubeMX loses track there. `cut`: in many calls
+        let run = |crash: Option<usize>, lost: Option<usize>, cut: bool| {
             let _ = std::fs::remove_dir_all(&own.0); // what one run has learned must not reach the next one
             std::fs::create_dir_all(&own.0).unwrap();
             let chip = Some(Chip { ips: vec![(page.into(), "x".into())], ..Default::default() });
-            let (mut w, mut s) = (Fake { divider: 330, chip, ..Fake::new() }, Session::default());
-            let clean = send(&mut w, &mut s, &first)["status"] == "applied";
+            let (mut w, mut s) = (Fake { divider: 330, chip, more: more.clone(), forgets, ..Fake::new() }, Session::default());
+            send(&mut w, &mut s, &first);
             let begun = w.acts;
             w.crash_at = crash.map(|at| begun + at).into_iter().collect();
             w.lose_at = lost.map_or(0, |at| begun + at);
             w.health = (crash == Some(0)).then_some(Health::Gone);
             let plan = format!("{second}SPI1: Data Size=16\nsave {}", own.0.join("a/a.ioc").display());
-            let v = send(&mut w, &mut s, &plan);
+            let (mut text, mut calls) = (plan.as_str(), 0);
+            let v = loop {
+                calls += 1;
+                assert!(calls < 200, "no end: seed {seed}\n{first}--\n{second}");
+                let mut r = Runner::new(&mut w, std::mem::take(&mut s));
+                let end = r.run(text, if cut { 0.01 } else { 1000.0 });
+                let v = r.answer(end, 1.0);
+                s = r.s;
+                if v["status"] != "not_finished" {
+                    break v;
+                }
+                text = "continue";
+            };
             let state: BTreeSet<String> = SETTINGS.iter().filter(|s| s.0 == page).map(|s| format!("{}={}", s.1, w.get(page, s.1))).collect();
             let left: BTreeSet<String> = v["not_done"].as_array().into_iter().flatten().filter_map(|n| n["step"].as_str()).map(String::from).collect();
-            (clean, w.acts - begun, state, left, v)
+            let bad = |n: &u64| s.judged.get(n).is_some_and(|why| !why.is_empty()) || s.failed.iter().any(|f| !f.old && f.redo.id == *n);
+            let done = check::each(&s.all).into_iter().filter(|l| l.kind == "set" && l.id >= s.first && l.target == page && !bad(&l.id));
+            let done: BTreeMap<String, String> = done.map(|l| l.opts[0].clone()).filter(|(k, _)| SETTINGS.iter().any(|s| s.0 == page && s.1 == k)).collect();
+            let shown = |v: &str| if v == "on" { "true".into() } else if v == "off" { "false".into() } else { v.to_string() };
+            let done: BTreeSet<String> = done.into_iter().map(|(k, v)| format!("{k}={}", shown(&v))).collect();
+            let untrue: Vec<String> = done.difference(&state).cloned().collect();
+            (untrue, done, w.acts - begun, state, left, v)
         };
-        let (clean, acts, state, left, v) = run(None, None);
+        let (untrue, _, acts, state, left, v) = run(None, None, false);
         let mut last = BTreeMap::new();
         for (key, val) in second.lines().flat_map(|l| l.split_once(": ").unwrap().1.split("; ")).filter(|o| o.contains('>')).filter_map(|o| o.split_once('=')) {
             last.insert(key, (format!("{key}={}", if val == "on" { "true" } else { val }), format!("{page}: {key}={val}")));
@@ -3364,14 +3391,25 @@ fn random_plans_lose_nothing_and_end_the_same_after_a_crash() {
         if let Some((line, _)) = gone(&state, &left) {
             note(format!("{line} is lost"), &Value::Null);
         }
-        let (_, _, state2, left2, v2) = run(None, Some(1 + dice(acts)));
-        if let Some((line, _)) = gone(&state2, &left2) {
-            note(format!("{line} is lost when the project is opened again: {state2:?} {left2:?}"), &v2);
+        if !untrue.is_empty() {
+            note(format!("not there although it counts as done: {untrue:?}"), &Value::Null);
+        }
+        for (at, cut) in [(None, true), (Some(1 + dice(acts)), true), (Some(1 + dice(acts)), false), (Some(1 + dice(acts)), false)] {
+            let (untrue, done, _, state2, left2, v2) = run(None, at, cut);
+            let taken: Vec<String> = v2["steps"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).filter(|l| l.starts_with("ok: ")).map(String::from).collect();
+            let said = |setting: &&String| {
+                let (group, name) = setting.split_once('=').unwrap().0.rsplit_once(" > ").unwrap_or_default();
+                // the answers of the calls before are not looked at
+                cut && done.contains(*setting) || left2.iter().any(|l| l.contains(name)) || taken.iter().any(|l| l.contains(&format!("'{group}'")))
+            };
+            if let Some(what) = gone(&state2, &left2).map(|(line, _)| line).or(state2.difference(&state).find(|s| !said(s)).cloned()).or(untrue.first().cloned()) {
+                note(format!("{what} when it loses track at {at:?}, cut {cut}: {state2:?} {left2:?}"), &v2);
+            }
         }
         for crash in [0, 1 + dice(acts), 1 + dice(acts)] {
-            let (_, _, state2, left2, v2) = run(Some(crash), None);
-            if clean && (&state2, &left2) != (&state, &left) {
-                note(format!("other after a crash at {crash}: {state2:?} {left2:?}"), &v2);
+            let (untrue, _, _, state2, left2, v2) = run(Some(crash), None, false);
+            if (&state2, &left2) != (&state, &left) || !untrue.is_empty() {
+                note(format!("other after a crash at {crash}: {state2:?} {left2:?} {untrue:?}"), &v2);
             }
         }
     }
