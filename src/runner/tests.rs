@@ -2361,6 +2361,18 @@ fn a_line_keeps_to_the_group_that_it_took() {
     }
 }
 
+/// 'SDRAM 1' of an FMC is a group of the Mode pane and a tab with parameters.
+#[test]
+fn a_group_and_a_tab_can_have_the_same_name() {
+    let _own = own_folder();
+    let chip = Some(Chip { ips: vec![("FMC".into(), "x".into())], ..Default::default() });
+    let tab = El { states: vec!["enabled".into(), "showing".into()], ..el("page tab", "Bank 1", "", [600, 505, 90, 20]) };
+    let (mut w, mut s) = (Fake { more: vec![tab], chip, ..Fake::new() }, Session::default());
+    let v = send(&mut w, &mut s, "FMC: Chip Select=NE1; Bank 1 > Lines=4 bits; Bank 1 > Late=9");
+    assert!(v["status"] == "applied" && w.get("FMC", "Bank 1 > Lines") == "4 bits" && w.get("FMC", "Late") == "9", "{v:#}");
+    assert!(w.channel == "Bank 1"); // that is where 'Late' was looked for
+}
+
 /// Plans for an FMC that do not say everywhere which bank is meant. No bank gets what may be meant for another one.
 #[test]
 fn a_line_without_its_bank_harms_no_other_bank() {

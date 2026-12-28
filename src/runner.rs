@@ -1202,7 +1202,9 @@ impl<'a, W: World> Runner<'a, W> {
         if norm(key) == "context" {
             return self.set_context(val);
         }
-        if let Some((tab, rest)) = key.split_once('>')
+        // 'SDRAM 1' is a group of the Mode pane and a tab
+        let in_mode = self.names()?.is_some_and(|n| n.has_field(key));
+        if let Some((tab, rest)) = key.split_once('>').filter(|_| !in_mode)
             && self.tab(tab.trim())?
         {
             return self.set_param(rest.trim(), val);
