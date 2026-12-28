@@ -1728,6 +1728,7 @@ public final class MxHelper {
         }
         Point origin = tree.getLocationOnScreen();
         TreeCellRenderer renderer = tree.getCellRenderer();
+        Map<TreePath, String> known = new HashMap<>();
 
         for (int row = 0; row < rowCount && counts[0] < maxElements; row++) {
             try {
@@ -1748,6 +1749,8 @@ public final class MxHelper {
                 boolean selected = tree.isRowSelected(row);
                 boolean expanded = tree.isExpanded(row);
                 boolean leaf = tree.getModel().isLeaf(node);
+                // before the row itself: all rows are drawn by one component
+                String above = headings(tree, path.getParentPath(), known);
 
                 Component rc = null;
                 if (renderer != null) {
@@ -1758,7 +1761,7 @@ public final class MxHelper {
                 // JCheckBox, JRadioButton, JComboBox inside a JPanel row!).
                 if (rc != null) {
                     int emittedSub = emitRenderedRowControls(
-                            rc, physRow, row, selected, expanded, leaf, elementsBuf, counts, maxElements
+                            rc, physRow, row, above, selected, elementsBuf, counts, maxElements
                     );
                     if (emittedSub > 0) {
                         continue;
@@ -1776,7 +1779,7 @@ public final class MxHelper {
                 if (selected) states.add("selected");
                 if (!leaf) states.add(expanded ? "expanded" : "collapsed");
                 emitElement(elementsBuf, counts, "tree item", label, "", "",
-                        physRow, states, "unknown", row, 0, "", label, null, -1, false);
+                        physRow, states, "unknown", row, 0, above, label, null, -1, false);
             } catch (Throwable ignored) {
             }
         }
@@ -1785,13 +1788,29 @@ public final class MxHelper {
         }
     }
 
+    /** The headings above a row of a tree, the outermost first: two groups can have the same name. */
+    private static String headings(JTree tree, TreePath at, Map<TreePath, String> known) {
+        int row = at == null ? -1 : tree.getRowForPath(at);
+        if (row < 0) return ""; // the root, which is not shown
+        String all = known.get(at);
+        if (all == null) {
+            String above = headings(tree, at.getParentPath(), known);
+            Object node = at.getLastPathComponent();
+            Component rc = tree.getCellRenderer().getTreeCellRendererComponent(tree, node, false, true, false, row, false);
+            String own = rc == null ? "" : extractTextRecursive(rc);
+            if (own.isEmpty()) own = cleanText(String.valueOf(node));
+            all = above.isEmpty() ? own : above + " > " + own;
+            known.put(at, all);
+        }
+        return all;
+    }
+
     private static int emitRenderedRowControls(
             Component rc,
             Rectangle physRow,
             int row,
+            String above,
             boolean selected,
-            boolean expanded,
-            boolean leaf,
             StringBuilder elementsBuf,
             int[] counts,
             int maxElements
@@ -1807,7 +1826,7 @@ public final class MxHelper {
             if (b.isSelected()) states.add("checked");
             if (selected) states.add("selected");
             emitElement(elementsBuf, counts, role, label, "", cleanText(b.getToolTipText()),
-                    physRow, states, b.isSelected() ? "true" : "false", row, 0, "", label, null, -1, false);
+                    physRow, states, b.isSelected() ? "true" : "false", row, 0, above, label, null, -1, false);
             return 1;
         }
         if (rc instanceof JComboBox) {
@@ -1906,7 +1925,7 @@ public final class MxHelper {
             if (cb.isEnabled()) states.add("enabled");
             if (selected) states.add("selected");
             emitElement(elementsBuf, counts, "combo box", rowLabel, val, cleanText(cb.getToolTipText()),
-                    subPhys, states, "unknown", row, 1, "", rowLabel, items, cb.getSelectedIndex(), false);
+                    subPhys, states, "unknown", row, 1, above, rowLabel, items, cb.getSelectedIndex(), false);
             emitted++;
         }
 
@@ -1922,7 +1941,7 @@ public final class MxHelper {
             if (sp.isEnabled()) states.add("enabled");
             if (selected) states.add("selected");
             emitElement(elementsBuf, counts, "spin box", name, cleanText(String.valueOf(sp.getValue())), cleanText(sp.getToolTipText()),
-                    childPhysicalRect(cont, sp, physRow), states, "unknown", row, 1, "", name, items, -1, false);
+                    childPhysicalRect(cont, sp, physRow), states, "unknown", row, 1, above, name, items, -1, false);
             emitted++;
         }
 
@@ -1943,7 +1962,7 @@ public final class MxHelper {
                 if (sel) states.add("checked");
             }
             emitElement(elementsBuf, counts, role, bName, "", cleanText(b.getToolTipText()),
-                    subPhys, states, checked, row, 0, "", rowLabel.isEmpty() ? bName : rowLabel, null, -1, false);
+                    subPhys, states, checked, row, 0, above, rowLabel.isEmpty() ? bName : rowLabel, null, -1, false);
             emitted++;
         }
         return emitted;

@@ -86,7 +86,7 @@ const MADE: &str = "The chip and its security are chosen when a project is made"
 
 fn hopeless(why: &str) -> bool {
     !why.starts_with(REFUSED) && re!(
-        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|Unknown clock option|matches several muxes|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found|kept the previous project open|has TrustZone (?:on|off), not|not a new .* project"
+        r"does not open its page|not one clear|fits several rows|tab for each channel|cannot be |Pages: \[|chip has no pin|has no context|No PLL1 dividers|is not an input of|Unknown clock option|matches several|is a tick box|is another project|are chosen when a project is made|already has its own file|always saves as|is read-only now|marks a value as wrong|\d errors, \d|Not compiled|Not generated|Not saved|A lesson|a lesson|is not in the chip list|did not finish within|cannot be clicked by position|File not found|kept the previous project open|has TrustZone (?:on|off), not|not a new .* project"
     )
     .is_match(why)
 }
@@ -140,6 +140,7 @@ pub struct Runner<'a, W: World> {
     target: String,
     round: Round,
     defer_mode: bool,
+    guessed: bool, // the control is the first free one of several with its name
     main: Win,
     nvic: String,
     widened: bool,
@@ -185,6 +186,7 @@ impl<'a, W: World> Runner<'a, W> {
             target: String::new(),
             round: Round::First,
             defer_mode: false,
+            guessed: false,
             main: Win::default(),
             nvic: String::new(),
             widened: false,
@@ -1138,7 +1140,9 @@ impl<'a, W: World> Runner<'a, W> {
         {
             return self.set_param(rest.trim(), val);
         }
-        let mut found = self.mode_control(key, val, false)?;
+        // folded away it must not lose against parameters with a longer name, such as 'Audio Mode' for 'Mode'
+        let sure = self.names()?.is_some_and(|n| n.has_field(key) && !n.has_param(key.rsplit('>').next().unwrap_or(key)));
+        let mut found = self.mode_control(key, val, sure)?;
         if found.is_none() && norm(key) == "debug" && page == "sys" {
             self.open_page("DEBUG")?; // H7 and U5 have it on a page of its own
             found = self.wait(1.0, |r| r.mode_control(key, val, false))?;
@@ -1282,25 +1286,43 @@ impl<'a, W: World> Runner<'a, W> {
     /// The control of the Mode pane with this name, and `everywhere` also when it is folded away or out of view: then it
     /// is brought into view.
     fn mode_control(&mut self, key: &str, val: &str, everywhere: bool) -> R<Option<El>> {
+        self.guessed = false;
         let names = self.names()?;
         let mut seen = self.in_mode()?;
         let near = control(&seen, key, val, names.as_deref())?;
         match near {
-            Some((i, true)) => return Ok(Some(seen.swap_remove(i))),
+            // another one with this name may be folded away or out of view
+            Some((i, 1..)) if !names.as_ref().is_some_and(|n| n.several(key, val)) => return Ok(Some(seen.swap_remove(i))),
             None if !everywhere => return Ok(None),
             _ => {}
         }
         let rows = self.mode_rows()?;
         // a list with one choice left is a tick box with the name of the choice
-        let as_box = |k: &str| rows.iter().position(|e| e.role == "check box" && norm(&e.name) == norm(val)).filter(|_| names.as_ref().is_some_and(|n| n.is_choice(k, val))).map(|i| (i, true));
-        let Some((i, _)) = control(&rows, key, val, names.as_deref())?.or_else(|| as_box(key)) else { return Ok(near.map(|(i, _)| seen.swap_remove(i))) };
+        let found = match control(&rows, key, val, names.as_deref())? {
+            None if names.is_some_and(|n| n.is_choice(key, val)) => {
+                let above = key.rsplit_once('>').map_or("", |(above, _)| above);
+                one_of(&rows, key, val, (0..rows.len()).filter(|i| rows[*i].role == "check box" && norm(&rows[*i].name) == norm(val) && below(&rows[*i], above)).collect())?
+            }
+            found => found,
+        };
+        let Some((i, fit)) = found else { return Ok(near.map(|(i, _)| seen.swap_remove(i))) };
+        self.guessed = fit > 1;
         self.act(Act::ShowRow(rows[i].rect))?;
         let now = self.look("", true)?.rows.iter().find(|e| (&e.role, &e.name, &e.row_label, e.row) == (&rows[i].role, &rows[i].name, &rows[i].row_label, rows[i].row)).cloned();
         Ok(now)
     }
 
     fn set_mode(&mut self, e: El, key: &str, val: &str) -> R<Status> {
+        let group = std::mem::take(&mut self.guessed).then(|| e.col_header.clone()).filter(|g| !g.is_empty());
         let done = self.change_mode(e, key, val)?;
+        if done == DONE
+            && let Some(group) = group
+        {
+            let step = format!("{}: the name is there more than once, so the first free place was used: {}. For another one write 'Group > Name=...'", self.page()?, q(&group));
+            if !self.receipts.iter().any(|r| r.step == step) {
+                self.receipts.push(Receipt { step, status: "ok", message: String::new() });
+            }
+        }
         if done == DONE {
             let page = self.page()?.to_uppercase();
             self.s.modes_set.insert(page);
@@ -4288,13 +4310,39 @@ fn has_list(e: &El) -> bool {
     ["combo box", "spin box"].contains(&e.role.as_str())
 }
 
-/// The control that is meant among these rows of a Mode pane, and whether it has the value. `Group 4 > Sampling` stands
-/// below the heading 'Group 4'; of several with one name it is the first that offers the value.
-fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option<(usize, bool)>> {
+/// Does this row of a Mode pane stand below all of these headings? The helper gives them as `Group 4` or `HS > HID`.
+fn below(e: &El, above: &str) -> bool {
+    above.split('>').map(norm).filter(|a| !a.is_empty()).all(|a| e.col_header.split('>').any(|h| norm(h) == a))
+}
+
+fn unclear<T>(rows: &[El], key: &str, hits: &[usize]) -> R<T> {
+    let names = hits.iter().map(|i| &rows[*i]).map(|e| [e.col_header.as_str(), if has_list(e) { &e.row_label } else { &e.name }].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" > "));
+    fail(format!("{} matches several controls: {}", q(key), list(&names.collect::<Vec<_>>())))
+}
+
+/// The one that is meant of these controls, which can all take the value, and among how many it is a guess. While
+/// none is in use it is the first, such as the first bank of an FMC. What is in use is never overwritten by a guess.
+fn one_of(rows: &[El], key: &str, val: &str, mut hits: Vec<usize>) -> R<Option<(usize, usize)>> {
+    if hits.iter().any(|i| rows[*i].is("enabled")) {
+        hits.retain(|i| rows[*i].is("enabled"));
+    }
+    let has = |e: &El| !has_list(e) || same_value(&e.value, val) || best(&e.items, val).is_ok_and(|i| same_value(&e.items[i], &e.value));
+    let used: Vec<&usize> = hits.iter().filter(|i| if has_list(&rows[**i]) { !rows[**i].value.is_empty() && !is_off(&rows[**i].value) } else { rows[**i].checked_state == "true" }).collect();
+    match &used[..] {
+        _ if hits.len() < 2 => Ok(hits.first().map(|i| (*i, 1))),
+        [] => Ok(Some((hits[0], hits.len()))),
+        [one] if is_off(val) => Ok(Some((**one, 1))),
+        // it is there already, also when another place has something else
+        _ => used.iter().find(|i| !is_off(val) && has(&rows[***i])).map_or_else(|| unclear(rows, key, &hits), |i| Ok(Some((**i, 1)))),
+    }
+}
+
+/// The control that is meant among these rows of a Mode pane, and how many offer the value. `Group 4 > Sampling` stands
+/// below the heading 'Group 4'; of several with one name it is one that offers the value.
+fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option<(usize, usize)>> {
     let (above, name) = key.rsplit_once('>').unwrap_or(("", key));
-    let (above, k) = (norm(above.rsplit('>').next().unwrap_or("")), norm(name));
-    let below = |i: usize| above.is_empty() || rows[..i].iter().rev().find(|e| e.role == "tree item").is_some_and(|e| norm(&e.name) == above);
-    let of = |test: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..rows.len()).filter(|i| rows[*i].role != "tree item" && (test(&rows[*i].name) || test(&rows[*i].row_label)) && below(*i)).collect() };
+    let k = norm(name);
+    let of = |test: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..rows.len()).filter(|i| rows[*i].role != "tree item" && (test(&rows[*i].name) || test(&rows[*i].row_label)) && below(&rows[*i], above)).collect() };
     let mut hits = of(&|t| norm(t) == k);
     // not 'Address valid' for an 'Address' that CubeMX does not show now
     if hits.is_empty() && !names.is_some_and(|n| n.has_field(name)) {
@@ -4302,10 +4350,11 @@ fn control(rows: &[El], key: &str, val: &str, names: Option<&Names>) -> R<Option
     }
     let labels: BTreeSet<&str> = hits.iter().map(|i| if has_list(&rows[*i]) { rows[*i].row_label.as_str() } else { rows[*i].name.as_str() }).collect();
     if labels.len() > 1 {
-        return fail(format!("{} matches several controls: {}", q(key), list(&labels.into_iter().collect::<Vec<_>>())));
+        return unclear(rows, key, &hits);
     }
     let offers = |e: &El| !has_list(e) || e.items.is_empty() || val.is_empty() || is_off(val) || best(&e.items, val).is_ok();
-    Ok(hits.iter().find(|i| offers(&rows[**i])).map(|i| (*i, true)).or(hits.first().map(|i| (*i, false))))
+    let offered = one_of(rows, key, val, hits.iter().copied().filter(|i| offers(&rows[*i])).collect())?;
+    Ok(offered.or(hits.first().map(|i| (*i, 0))))
 }
 
 /// The tab of one DMA channel.

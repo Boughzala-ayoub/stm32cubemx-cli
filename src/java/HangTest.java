@@ -203,6 +203,24 @@ public class HangTest {
             seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
             for (int i = 0; i < 5; i++) ok &= seen.contains("\"leaf" + i + "\"") == (20 * i + 10 < tree.getVisibleRect().height);
         }
+        // two groups with one name: the headings above tell them apart
+        javax.swing.tree.DefaultMutableTreeNode root = new javax.swing.tree.DefaultMutableTreeNode("root");
+        for (String half : new String[] {"FS", "HS"}) {
+            javax.swing.tree.DefaultMutableTreeNode top = new javax.swing.tree.DefaultMutableTreeNode(half), group = new javax.swing.tree.DefaultMutableTreeNode("HID");
+            group.add(new javax.swing.tree.DefaultMutableTreeNode(half + "key"));
+            top.add(group);
+            root.add(top);
+        }
+        SwingUtilities.invokeAndWait(() -> {
+            JTree groups = new JTree(root);
+            groups.setRootVisible(false);
+            for (int i = 0; i < groups.getRowCount(); i++) groups.expandRow(i);
+            f.setContentPane(groups);
+            f.pack();
+        });
+        pause(300);
+        seen = ask("snapshot?include_tables=0&interactive_only=0&window_title=Rows");
+        for (String half : new String[] {"FS", "HS"}) ok &= seen.contains("\"col_header\":\"" + half + " > HID\",\"row_label\":\"" + half + "key\"");
         SwingUtilities.invokeAndWait(f::dispose);
         return ok;
     }

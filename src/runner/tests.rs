@@ -47,6 +47,12 @@ const SETTINGS: &[Setting] = &[
     ("TSC", "Width", Spin(&["Disable", "8 bits", "24 bits"]), "Disable", None),
     ("TSC", "Timing", Param, "0x10", Some(("SPI1", "Mode"))),
     ("TSC", "Timing Time (ns)", Param, "5", None),
+    ("SAI1", "SAI A > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
+    ("SAI1", "SAI A > Basic", Tick, "false", None),
+    ("SAI1", "SAI B > Mode", List(&["Disable", "Master", "Slave"]), "Disable", None),
+    ("SAI1", "SAI B > Basic", Tick, "false", None),
+    ("SAI1", "Audio Mode", Param, "Master", Some(("SAI1", "SAI A > Mode"))),
+    ("SAI1", "Output Mode", Param, "Stereo", Some(("SAI1", "SAI A > Mode"))),
     ("TIM2", "Channel1", List(&["Disable", "Indirect"]), "Disable", Some(("TIM2", "Channel2"))),
     ("TIM2", "Channel2", List(&["Disable", "Direct"]), "Disable", None),
     ("TIM2", "One > Polarity", Param, "Rising", Some(("TIM2", "Channel1"))),
@@ -65,7 +71,7 @@ const SETTINGS: &[Setting] = &[
     ("GPDMA1", "CH1 > Source Address Increment After Transfer", Param, "Disabled", None),
 ];
 const CHANNEL: Kind = List(&["Disable", "Standard Request Mode"]);
-const PAGES: [&str; 10] = ["ADC1", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SPI1", "SYS", "TIM2", "TSC"];
+const PAGES: [&str; 11] = ["ADC1", "FREERTOS", "GPDMA1", "GPIO", "PWR", "RCC", "SAI1", "SPI1", "SYS", "TIM2", "TSC"];
 
 #[derive(Default)]
 struct Fake {
@@ -185,6 +191,11 @@ struct Fake {
     more: Vec<El>,
 }
 
+/// The name of a row of the Mode pane in SETTINGS, with the heading above it.
+fn path(e: &El) -> String {
+    if e.col_header.is_empty() { e.name.clone() } else { format!("{} > {}", e.col_header, e.name) }
+}
+
 fn el(role: &str, name: &str, value: &str, [x, y, w, h]: [i32; 4]) -> El {
     El { role: role.into(), name: name.into(), value: value.into(), states: vec!["enabled".into()], rect: Rect { x, y, width: w, height: h }, row: -1, col: -1, ..Default::default() }
 }
@@ -243,7 +254,7 @@ impl Fake {
                 Spin(items) => El { row_label: name.into(), items: items.iter().map(|i| i.to_string()).collect(), ..el("spin box", name, &val, [500, 0, 300, 20]) },
                 _ => El { checked_state: val, ..el("check box", name, "", [500, 0, 300, 20]) },
             };
-            out.extend((above.is_empty() || self.groups_open).then(|| El { col_header: key.to_string(), ..e }));
+            out.extend((above.is_empty() || self.groups_open).then(|| El { col_header: above.into(), ..e }));
         }
         for (i, e) in out.iter_mut().enumerate() {
             (e.rect.y, e.row) = (240 + 30 * i as i32 - self.scrolled, i as i32);
@@ -429,7 +440,7 @@ impl Fake {
             out.push(el("radio button", "PA5 [Cortex-M33 non secure]", "", [20, 220, 140, 20]));
         }
         for e in self.mode_rows().into_iter().filter(|e| e.rect.y > 224 && e.rect.y + 20 < self.divider) {
-            if self.list == e.col_header && !self.list.is_empty() {
+            if self.list == path(&e) && !self.list.is_empty() {
                 out.extend(e.items.iter().enumerate().map(|(i, n)| El { row: i as i32, ..el("list item", n, "", [1100, 300 + 20 * i as i32, 200, 20]) }));
             }
             out.push(e);
@@ -583,8 +594,8 @@ impl Fake {
             }
             "text" => (self.focus, self.fresh) = (if e.name.is_empty() { "field".into() } else { e.name }, false),
             "combo box" if e.name == "FindPeripheralComboBox" => self.focus = if x < 194 { "search".into() } else { String::new() },
-            "combo box" => self.list = e.col_header,
-            "spin box" => (self.focus, self.typed) = (e.col_header, e.value),
+            "combo box" => self.list = if self.dma { e.col_header } else { path(&e) },
+            "spin box" => (self.focus, self.typed) = (path(&e), e.value),
             "radio button" if self.dialog().is_some() => self.typed = e.name,
             "radio button" => {
                 assert!(!e.is("hidden"), "a click on nothing");
@@ -599,10 +610,10 @@ impl Fake {
                 }
             }
             "check box" => {
-                let on = self.get(&self.page, &e.col_header) != "true";
+                let on = self.get(&self.page, &path(&e)) != "true";
                 let page = self.page.clone();
-                self.put(&page, &e.col_header, &on.to_string());
-                if let Some((p, k, old)) = self.revert_on_ok.filter(|(p, k, _)| *p == page && *k == e.col_header) {
+                self.put(&page, &path(&e), &on.to_string());
+                if let Some((p, k, old)) = self.revert_on_ok.filter(|(p, k, _)| *p == page && *k == path(&e)) {
                     self.pending_revert = Some((p, k, old));
                     self.dialogs.push_back(("Notice", "Reverted by CubeMX", &["OK"]));
                 }
@@ -780,7 +791,7 @@ impl World for Fake {
         Some(s)
     }
     fn focused(&mut self) -> Option<El> {
-        if let Some(e) = self.mode_rows().into_iter().find(|e| e.role == "spin box" && e.col_header == self.focus) {
+        if let Some(e) = self.mode_rows().into_iter().find(|e| e.role == "spin box" && path(e) == self.focus) {
             return Some(el("text", "", &self.typed, [e.rect.x, e.rect.y, 200, 20]));
         }
         let row = self.params().iter().position(|(_, k)| *k == Some(self.focus.as_str()))? as i32;
@@ -973,7 +984,9 @@ impl World for Fake {
         Some(Rc::new(check::Names::parse(
             r#"<RefParameter Name="Data Size" Comment="Data Size" DefaultValue="8" Type="integer"/><RefParameter Name="Late" Comment="Late" DefaultValue="8" Type="integer"/><RefParameter Name="Polarity" Comment="Polarity" DefaultValue="0" Type="integer"/>
             <Mode Name="F" UserName="Filter"><Mode Name="F_on" UserName="Activated"/></Mode><Mode Name="A" UserName="Address"><Mode Name="A8" UserName="8 bits"/></Mode>
-            <Mode Name="N" UserName="NSS Management"><Mode Name="N_soft" UserName="Software NSS"/><Mode Name="N_hard" UserName="Hardware NSS"/></Mode>"#,
+            <Mode Name="N" UserName="NSS Management"><Mode Name="N_soft" UserName="Software NSS"/><Mode Name="N_hard" UserName="Hardware NSS"/></Mode>
+            <Mode Name="SA" UserName="SAI A"><Mode Name="AM" UserName="Mode"><Mode Name="A1" UserName="Master"/><Mode Name="A2" UserName="Slave"/></Mode><Mode Name="AP" UserName="I2S/PCM Protocol"><Mode Name="AB" UserName="Basic"/></Mode></Mode>
+            <Mode Name="SB" UserName="SAI B"><Mode Name="BM" UserName="Mode"><Mode Name="B1" UserName="Master"/><Mode Name="B2" UserName="Slave"/></Mode><Mode Name="BP" UserName="I2S/PCM Protocol"><Mode Name="BB" UserName="Basic"/></Mode></Mode>"#,
         )))
     }
     fn compile(&mut self, _: &Path) -> Result<Built, String> {
@@ -2250,6 +2263,52 @@ fn of_several_lists_with_one_name_the_one_with_the_value_is_set() {
     assert!(send(&mut w, &mut s, "TSC: NSS Management=Hardware NSS")["not_done"].to_string().contains("no setting 'NSS Management' now"));
     let v = send(&mut w, &mut s, "TSC: Group 4 > Sampling=Disable");
     assert!(v["status"] == "applied" && [w.get("TSC", "Group 1 > Sampling"), w.get("TSC", "Group 4 > Sampling")] == ["G1_IO2", "Disable"], "{v:#}");
+}
+
+/// The two halves of a SAI have the same settings. A line without the half takes the first one, also when only the other is
+/// in view, and says so. What is in use is never overwritten by such a guess.
+#[test]
+fn of_two_halves_with_the_same_settings_none_is_overwritten() {
+    let _own = own_folder();
+    let (mut w, mut s) = (Fake { divider: 320, chip: Some(Chip { ips: vec![("SAI1".into(), "x".into())], ..Default::default() }), ..Fake::new() }, Session::default());
+    let halves = |w: &Fake| ["SAI A > Mode", "SAI B > Mode", "SAI A > Basic", "SAI B > Basic"].map(|k| w.get("SAI1", k));
+    let mut line = |w: &mut Fake, text: &str| {
+        let v = send(w, &mut s, &format!("SAI1: {text}"));
+        assert!(!v.to_string().contains("fits several rows"), "{v:#}");
+        (v["status"] == "applied", v["steps"].to_string() + &v["not_done"].to_string())
+    };
+    for (open, scrolled) in [(false, 0), (true, 0), (true, 120)] {
+        (w.groups_open, w.scrolled) = (open, scrolled);
+        let (done, said) = line(&mut w, "Mode=Master; I2S/PCM Protocol=Basic");
+        assert!(done && said.matches("the first free place was used: 'SAI A'").count() == 1 && halves(&w) == ["Master", "Disable", "true", "false"], "{said}");
+        let (done, said) = line(&mut w, "Mode=Slave");
+        assert!(!done && said.contains("matches several controls: ['SAI A > Mode', 'SAI B > Mode']") && halves(&w)[..2] == ["Master", "Disable"], "{said}");
+        assert!(line(&mut w, "Mode=Master").1.contains("already_set"));
+        assert!(line(&mut w, "SAI B > Mode=Slave; SAI B > I2S/PCM Protocol=Basic").0 && halves(&w) == ["Master", "Slave", "true", "true"]);
+        // folded again, as after the saved project was opened: each line of the plan is still seen as done
+        (w.groups_open, w.scrolled) = (open, scrolled);
+        for (text, there) in [("Mode=Master", true), ("Mode=Slave", true), ("SAI B > Mode=Slave", true), ("SAI B > Mode=Master", false)] {
+            assert_eq!(line(&mut w, text).1.contains("already_set"), there, "{text}");
+            (w.groups_open, w.scrolled) = (open, scrolled);
+        }
+        assert!(line(&mut w, "SAI B > Mode=Slave").0);
+        assert!(!line(&mut w, "Mode=Disable").0 && halves(&w)[..2] == ["Master", "Slave"]);
+        // one is on, so it is clear which one shall be off
+        assert!(line(&mut w, "SAI A > Mode=Disable").0 && line(&mut w, "Mode=Disable").0 && halves(&w)[..2] == ["Disable", "Disable"]);
+        assert!(line(&mut w, "SAI A > Basic=off; SAI B > Basic=off").0);
+    }
+}
+
+/// USBX has the group HID in both halves: every heading that a line names counts, not only the last one.
+#[test]
+fn a_group_is_found_by_all_its_headings() {
+    let row = |above: &str, name: &str| El { col_header: above.into(), ..el("check box", name, "", [0, 0, 9, 9]) };
+    let mut rows = [row("FS > Class FS > HID", "MOUSE"), row("FS > Class FS", "MSC"), row("HS > Class HS > HID", "MOUSE"), row("HS > Class HS", "MSC")];
+    let at = |rows: &[El], key: &str| control(rows, key, "on", None).ok().flatten();
+    assert_eq!(["HS > Class HS > HID > MOUSE", "HS > HID > MOUSE", "Class FS > HID > MOUSE", "Class HS > MSC", "FS > Class HS > MSC", "MSC"].map(|k| at(&rows, k)), [Some((2, 1)), Some((2, 1)), Some((0, 1)), Some((3, 1)), None, Some((1, 2))]);
+    // greyed out it cannot be the one, such as the settings of an FMC bank without a chip select
+    rows[1].states.clear();
+    assert_eq!(at(&rows, "MSC"), Some((3, 1)));
 }
 
 /// A message with nothing to choose from is read and passed on. One that tells of trouble still goes to the user.
